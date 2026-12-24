@@ -46,7 +46,7 @@ Phase 2 adds the **host-side telemetry adapters**, an **isolated red-team evalua
 - [ ] **Time-Window Correlation Engine:** Multi-event correlation in both Python and Rust (`R22` multi-VM fan-out, `R25` high-speed URI enumeration, etc.).
 - [ ] **Isolated Red-Team Evaluation Lab (Docker Compose):** Air-gapped container network with intentionally vulnerable target apps + mixed benign/attack traffic to score Recall, False Positives, and MTTD.
 - [ ] **GitHub Keyless Signing (`Sigstore` / `cosign` / Artifact Attestations):** Enable provenance signing upon public release without long-lived keys.
-- [ ] **Next-Priority Backlog (`O8` · `S4`):** AI agent/skill/MCP security auditor (`O8`) and follow-up response skill (`S4`).
+- [ ] **Next-Priority Backlog (`O8` · `S4`):** 30-minute read-only security check kit for small businesses (`O8`) and follow-up response skill (`S4`).
 
 ---
 
