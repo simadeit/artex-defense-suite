@@ -91,9 +91,18 @@ def load_thresholds(config_path: str | Path | None = None) -> dict[str, int]:
 
 
 def _normalize_command(text: str) -> str:
-    """명령어 문자열 정규화: 소문자화, 셸 따옴표(" / ') 제거, 연속 ASCII 공백 단일화."""
-    s = text.lower().replace('"', "").replace("'", "")
+    """명령어 문자열 정규화: 소문자화, 셸 따옴표(" / ') 제거, $IFS/${IFS} 공백 치환, 연속 ASCII 공백 단일화."""
+    s = text.lower().replace('"', "").replace("'", "").replace("${ifs}", " ").replace("$ifs", " ")
     return _WS_RE.sub(" ", s)
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    if value is None or isinstance(value, bool):
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
 
 
 def _parse_iso_epoch_seconds(ts: Any) -> int | None:
@@ -317,7 +326,7 @@ class SigmaDetector:
             # 특수 집계 룰 처리
             if rule_id == "R11":
                 min_bytes = self.thresholds["r11_outbound_bytes_min"]
-                over = [ev for ev in matched if int(ev.get("bytes_out", 0)) >= min_bytes]
+                over = [ev for ev in matched if _safe_int(ev.get("bytes_out"), 0) >= min_bytes]
                 for ev in over:
                     src = str(ev.get("src_ip", "unknown"))
                     fired_by_src[src].add(rule_id)
@@ -330,7 +339,7 @@ class SigmaDetector:
                             host=str(ev.get("host", "unknown")),
                             timestamp=str(ev.get("timestamp", "")),
                             matched_count=1,
-                            evidence_summary=f"서버 대역 대용량 외부 송신: {int(ev.get('bytes_out', 0)):,} bytes",
+                            evidence_summary=f"서버 대역 대용량 외부 송신: {_safe_int(ev.get('bytes_out'), 0):,} bytes",
                             recommended_action="외부 송신 세션 확인 및 아웃바운드 차단 검토(HITL 필수)",
                             requires_hitl=True,
                         )
@@ -347,14 +356,14 @@ class SigmaDetector:
                     bulk_dbs = [
                         e
                         for e in host_events
-                        if e.get("event_type") == "db_audit" and int(e.get("rows_returned", 0)) >= min_rows
+                        if e.get("event_type") == "db_audit" and _safe_int(e.get("rows_returned"), 0) >= min_rows
                     ]
                     if secret_reads and bulk_dbs:
                         w_secs, w_dbs = _filter_r18_window(secret_reads, bulk_dbs, win_secs)
                         if w_secs and w_dbs:
                             src = str(w_dbs[0].get("src_ip", w_secs[0].get("src_ip", "unknown")))
                             fired_by_src[src].add(rule_id)
-                            total_rows = sum(int(e.get("rows_returned", 0)) for e in w_dbs)
+                            total_rows = sum(_safe_int(e.get("rows_returned"), 0) for e in w_dbs)
                             alerts.append(
                                 Alert(
                                     rule_id=rule_id,

@@ -65,8 +65,8 @@ fn field_or<'a>(ev: &'a Json, key: &str) -> Option<&'a Json> {
 /// Python `int(ev.get(key, 0))`. 키가 있고 값이 None이면 오류(Python과 동일).
 fn field_int(ev: &Json, key: &str) -> Result<i128, String> {
     match ev.get(key) {
-        Some(v) => v.py_int(),
-        None => Ok(0),
+        Some(Json::Bool(_)) | Some(Json::Null) | None => Ok(0),
+        Some(v) => Ok(v.py_int().unwrap_or(0)),
     }
 }
 
@@ -226,12 +226,15 @@ pub fn load_thresholds(path: Option<&Path>) -> Result<BTreeMap<String, i64>, Str
 }
 
 fn normalize_command(text: &str) -> String {
-    let mut out = String::with_capacity(text.len());
+    let cleaned = text
+        .to_lowercase()
+        .replace('"', "")
+        .replace('\'', "")
+        .replace("${ifs}", " ")
+        .replace("$ifs", " ");
+    let mut out = String::with_capacity(cleaned.len());
     let mut prev_ws = false;
-    for ch in text.to_lowercase().chars() {
-        if ch == '"' || ch == '\'' {
-            continue;
-        }
+    for ch in cleaned.chars() {
         if matches!(ch, ' ' | '\t' | '\r' | '\n') {
             if !prev_ws {
                 out.push(' ');

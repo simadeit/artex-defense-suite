@@ -4,6 +4,8 @@
   - cloudtrail : AWS CloudTrail JSON (`{"Records": [...]}` · 배열 · JSONL) + Azure Activity Log / GCP Audit Log 레코드
   - k8s-audit  : Kubernetes Audit JSON (`EventList` · `Event` · JSONL) + 프라이빗 레지스트리 감사 레코드(JSONL)
   - web-access : Nginx/Apache Combined Log Format (Common Log Format 포함)
+  - railway-http : Railway 엣지 HTTP 액세스 로그 JSONL (railway_http 별칭 지원)
+  - railway-logs : Railway 앱 런타임 로그 JSONL (railway_logs 별칭 지원, Gunicorn/Flask stderr level 보정)
 
 출력 공통 필드: `event_type`, `approved`, `timestamp`, `actor`, `target`, `source_format`, `src_ip`, `host`.
 
@@ -27,7 +29,8 @@ from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import unquote_plus
 
-FORMATS = ("cloudtrail", "k8s-audit", "web-access")
+FORMATS = ("cloudtrail", "k8s-audit", "web-access", "railway-http", "railway-logs")
+FORMAT_ALIASES = {"railway_http": "railway-http", "railway_logs": "railway-logs"}
 REDACTED = "[REDACTED]"
 
 SENSITIVE_PARAM_RE = re.compile(
@@ -216,16 +219,22 @@ def detect_format(path: str | Path) -> str:
             return "k8s-audit"
         try:
             first = json.loads(text.strip().splitlines()[0])
-            if isinstance(first, dict) and ({"action", "operation"} & set(first)) and (
-                {"repository", "repo", "resource"} & set(first)
-            ):
-                return "k8s-audit"
+            if isinstance(first, list) and first and isinstance(first[0], dict):
+                first = first[0]
+            if isinstance(first, dict):
+                keys = set(first)
+                if ({"action", "operation"} & keys) and ({"repository", "repo", "resource"} & keys):
+                    return "k8s-audit"
+                if ({"http_status", "client_ua", "total_duration_ms"} & keys) and ({"path", "method"} & keys):
+                    return "railway-http"
+                if {"service", "level", "message"}.issubset(keys):
+                    return "railway-logs"
         except (json.JSONDecodeError, IndexError):
             pass
         return "cloudtrail"
     if COMBINED_LOG_RE.match(head.splitlines()[0] if head else ""):
         return "web-access"
-    raise ValueError("입력 형식을 자동 판별하지 못했습니다. --format 으로 cloudtrail|k8s-audit|web-access 를 지정하십시오.")
+    raise ValueError("입력 형식을 자동 판별하지 못했습니다. --format 으로 cloudtrail|k8s-audit|web-access|railway-http|railway-logs 를 지정하십시오.")
 
 
 # ---------------------------------------------------------------------------
@@ -653,6 +662,234 @@ def normalize_web_access(text: str, opts: NormalizeOptions | None = None) -> Nor
     return NormalizeResult(events, "web-access", total, skipped)
 
 
+
+# ---------------------------------------------------------------------------
+# 4) Railway 엣지 HTTP 액세스 로그 & 앱 런타임 로그 (JSONL)
+# ---------------------------------------------------------------------------
+
+QUERY_VALUE_RE = re.compile(r"(=)([^&]*)")
+EMBEDDED_LEVEL_RE = re.compile(
+    r"(?i)(?:^|[\s\[])(DEBUG|INFO|WARNING|WARN|ERROR|CRITICAL|FATAL)(?:\]|\s+in\s|\s*:)"
+)
+FLASK_REQ_RE = re.compile(r"Request:\s+(GET|POST|PUT|PATCH|DELETE|HEAD|OPTIONS)\s+([^\s]+)")
+FLASK_RESP_RE = re.compile(r"Response:\s+(\d{3})\b")
+
+
+def _redact_query_string(query: str) -> str:
+    if not query:
+        return ""
+    masked = QUERY_VALUE_RE.sub(lambda m: f"{m.group(1)}{REDACTED}", query)
+    return mask_sensitive_params(masked)
+
+
+def _parse_iso_epoch(ts: str) -> float | None:
+    s = ts.strip()
+    if len(s) < 19:
+        return None
+    if s.endswith("Z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+        if dt.tzinfo is None:
+            dt = dt.replace(tzinfo=timezone.utc)
+        return dt.timestamp()
+    except ValueError:
+        return None
+
+
+def _safe_int(value: Any, default: int = 0) -> int:
+    if isinstance(value, bool) or value is None:
+        return default
+    try:
+        return int(value)
+    except (TypeError, ValueError):
+        return default
+
+
+def normalize_railway_http(text: str, opts: NormalizeOptions | None = None) -> NormalizeResult:
+    """Railway RailQL/Edge HTTP 액세스 로그 JSONL을 정규화한다."""
+    opts = opts or NormalizeOptions()
+    records, skipped = _load_json_records(text, ("records", "rows", "logs"))
+    events: list[dict[str, Any]] = []
+    rows: list[dict[str, Any]] = []
+    total = len(records) + skipped
+
+    for rec in records:
+        if not isinstance(rec, dict) or not ({"method", "path", "http_status"} & set(rec)):
+            skipped += 1
+            continue
+        ts = _clean(rec.get("timestamp") or "", 64)
+        epoch = _parse_iso_epoch(ts)
+        method = _clean(rec.get("method") or "", 16).upper()
+        host = _clean(rec.get("host") or "railway-edge", 256) or "railway-edge"
+        raw_target = str(rec.get("path") or "")
+        raw_path, _, raw_query = raw_target.partition("?")
+        clean_path = _clean(mask_sensitive_params(raw_path), 512)
+        clean_query = _clean(_redact_query_string(raw_query), 512)
+        status_val = rec.get("http_status")
+        status = "" if status_val is None else _clean(str(status_val), 16)
+        tx_bytes = _safe_int(rec.get("tx_bytes"), 0)
+        rx_bytes = _safe_int(rec.get("rx_bytes"), 0)
+        duration_ms = _safe_int(rec.get("total_duration_ms"), 0)
+        src_ip = normalize_ip(rec.get("src_ip") or "")
+        ua = _clean(mask_sensitive_params(str(rec.get("client_ua") or "")), 256)
+        request_id = _clean(rec.get("request_id") or "", 128)
+        upstream_err = _clean(mask_sensitive_params(str(rec.get("upstream_errors") or "")), 512)
+
+        ev = _base_event(
+            opts,
+            event_type="web_access",
+            timestamp=ts,
+            actor="",
+            target=clean_path,
+            src_ip=src_ip,
+            host=host,
+            source_format="railway-http",
+        )
+        ev["method"] = method
+        ev["path"] = clean_path
+        ev["query"] = clean_query
+        ev["status_code"] = status
+        ev["response_bytes"] = tx_bytes
+        ev["bytes_sent"] = tx_bytes
+        ev["bytes_received"] = rx_bytes
+        ev["user_agent"] = ua
+        if request_id:
+            ev["request_id"] = request_id
+        ev["total_duration_ms"] = duration_ms
+        if upstream_err:
+            ev["upstream_errors"] = upstream_err
+
+        decoded = _unquote_iterative(raw_target, max_passes=5)
+        sqli = bool(SQLI_RE.search(decoded))
+        rows.append({"ev": ev, "epoch": epoch, "sqli": sqli, "path": clean_path, "status": status, "bytes": tx_bytes})
+        if opts.keep_unmatched:
+            events.append(ev)
+
+    # 기준 응답 크기: SQLi 징후가 없는 HTTP 200 응답의 중앙값
+    baseline = _median([r["bytes"] for r in rows if r["status"] == "200" and not r["sqli"]])
+    for r in rows:
+        if not r["sqli"] or r["status"] != "200":
+            continue
+        spike = r["bytes"] >= opts.sqli_spike_min_bytes and (baseline <= 0 or r["bytes"] >= baseline * opts.sqli_spike_ratio)
+        if spike:
+            ev = dict(r["ev"])
+            ev["event_type"] = "sqli_response_spike"
+            ev["baseline_bytes"] = int(baseline)
+            ev["sqli_indicator"] = True
+            events.append(ev)
+
+    # 동일 출발지 고속 URI 열거
+    by_src: dict[str, list[dict[str, Any]]] = {}
+    for r in rows:
+        by_src.setdefault(r["ev"]["src_ip"], []).append(r)
+    for src, items in by_src.items():
+        if not src:
+            continue
+        items = sorted(items, key=lambda r: (r["epoch"] is None, r["epoch"] or 0))
+        best: tuple[int, dict[str, Any]] | None = None
+        for i, start in enumerate(items):
+            uniq: set[str] = set()
+            for r in items[i:]:
+                if start["epoch"] is not None and r["epoch"] is not None and r["epoch"] - start["epoch"] > opts.uri_enum_window_seconds:
+                    break
+                uniq.add(r["path"])
+            if best is None or len(uniq) > best[0]:
+                best = (len(uniq), items[min(len(items) - 1, i)])
+        if best and best[0] >= opts.uri_enum_min_unique:
+            ev = dict(items[-1]["ev"])
+            ev["event_type"] = "uri_enumeration_burst"
+            ev["unique_uri_count"] = best[0]
+            ev["window_seconds"] = opts.uri_enum_window_seconds
+            events.append(ev)
+
+    return NormalizeResult(events, "railway-http", total, skipped)
+
+
+def normalize_railway_logs(text: str, opts: NormalizeOptions | None = None) -> NormalizeResult:
+    """Railway 앱 런타임 로그(stdout/stderr) JSONL을 정규화한다.
+
+    Gunicorn/Flask가 stderr로 INFO 로그를 출력해 Railway가 level="error"로 태깅하는
+    스트림 특성을 메시지 본문 내 실제 로그 레벨로 보정한다.
+    """
+    opts = opts or NormalizeOptions()
+    records, skipped = _load_json_records(text, ("records", "rows", "logs"))
+    events: list[dict[str, Any]] = []
+    warnings: list[str] = []
+    stderr_reclassified = 0
+    total = len(records) + skipped
+
+    for rec in records:
+        if not isinstance(rec, dict) or "message" not in rec:
+            skipped += 1
+            continue
+        ts = _clean(rec.get("timestamp") or "", 64)
+        service = _clean(rec.get("service") or "railway-service", 128) or "railway-service"
+        stream_level = _clean(rec.get("level") or "info", 32).lower()
+        raw_msg = str(rec.get("message") or "")
+        clean_msg = _clean(mask_sensitive_params(raw_msg), 512)
+
+        # 메시지 본문에 명시된 실제 레벨이 있으면 우선 적용 (Gunicorn/Flask stderr quirk 보정)
+        effective_level = stream_level
+        m_lvl = EMBEDDED_LEVEL_RE.search(raw_msg)
+        if m_lvl:
+            lvl = m_lvl.group(1).lower()
+            if lvl == "warn":
+                lvl = "warning"
+            elif lvl == "fatal":
+                lvl = "critical"
+            effective_level = lvl
+            if stream_level == "error" and effective_level in ("debug", "info"):
+                stderr_reclassified += 1
+
+        method = ""
+        path = ""
+        query = ""
+        status_code = ""
+        m_req = FLASK_REQ_RE.search(raw_msg)
+        if m_req:
+            method = m_req.group(1).upper()
+            raw_target = m_req.group(2)
+            raw_path, _, raw_query = raw_target.partition("?")
+            path = _clean(mask_sensitive_params(raw_path), 512)
+            query = _clean(_redact_query_string(raw_query), 512)
+        m_resp = FLASK_RESP_RE.search(raw_msg)
+        if m_resp:
+            status_code = m_resp.group(1)
+
+        ev = _base_event(
+            opts,
+            event_type="app_log",
+            timestamp=ts,
+            actor="",
+            target=path or service,
+            src_ip="",
+            host=service,
+            source_format="railway-logs",
+        )
+        ev["service"] = service
+        ev["level"] = effective_level
+        ev["stream_level"] = stream_level
+        ev["message"] = clean_msg
+        if method:
+            ev["method"] = method
+        if path:
+            ev["path"] = path
+        if query:
+            ev["query"] = query
+        if status_code:
+            ev["status_code"] = status_code
+
+        if opts.keep_unmatched:
+            events.append(ev)
+
+    if stderr_reclassified > 0:
+        warnings.append(
+            f"railway-logs: Railway stderr 스트림 level='error' 중 메시지 본문 기준 INFO/DEBUG {stderr_reclassified}건 자동 보정됨"
+        )
+    return NormalizeResult(events, "railway-logs", total, skipped, warnings=warnings)
+
+
 # ---------------------------------------------------------------------------
 # 공통 진입점
 # ---------------------------------------------------------------------------
@@ -663,14 +900,18 @@ def normalize_file(
     source_format: str = "auto",
     opts: NormalizeOptions | None = None,
 ) -> NormalizeResult:
-    fmt = detect_format(path) if source_format in ("auto", "", None) else source_format
+    fmt = detect_format(path) if source_format in ("auto", "", None) else FORMAT_ALIASES.get(source_format, source_format)
     if fmt not in FORMATS:
-        raise ValueError(f"지원하지 않는 형식: {fmt!r} (cloudtrail|k8s-audit|web-access|auto)")
+        raise ValueError(f"지원하지 않는 형식: {fmt!r} (cloudtrail|k8s-audit|web-access|railway-http|railway-logs|auto)")
     text = Path(path).read_text(encoding="utf-8", errors="replace")
     if fmt == "cloudtrail":
         return normalize_cloudtrail(text, opts)
     if fmt == "k8s-audit":
         return normalize_k8s_audit(text, opts)
+    if fmt == "railway-http":
+        return normalize_railway_http(text, opts)
+    if fmt == "railway-logs":
+        return normalize_railway_logs(text, opts)
     return normalize_web_access(text, opts)
 
 
