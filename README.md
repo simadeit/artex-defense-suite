@@ -2,7 +2,7 @@
 
 <img src="docs/assets/hero-banner.svg" alt="ARTEX Defense Suite — 유출장부(LeakLedger) · ARTEX Shield" width="100%"/>
 
-`v0.2.0` · `Apache-2.0 (draft)` · `Rust Zero-Dep` · `127.0.0.1 Local-Only` · `HITL Required`
+[![CI](https://img.shields.io/github/actions/workflow/status/simadeit/artex-defense-suite/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/simadeit/artex-defense-suite/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/simadeit/artex-defense-suite?style=flat-square&label=Release&color=0ea5e9)](https://github.com/simadeit/artex-defense-suite/releases/latest) ![Rust](https://img.shields.io/badge/Rust-Zero--Dep-f97316?style=flat-square&logo=rust&logoColor=white) ![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab?style=flat-square&logo=python&logoColor=white) [![License](https://img.shields.io/badge/License-Apache--2.0-22c55e?style=flat-square)](LICENSE) ![Local](https://img.shields.io/badge/100%25%20Local-127.0.0.1-6366f1?style=flat-square) ![HITL](https://img.shields.io/badge/HITL-Enforced-ef4444?style=flat-square)
 
 **공격이 AI로 자동화되는 만큼, 방어도 기업이든 개인이든 누구나 자동화할 수 있도록.**
 
