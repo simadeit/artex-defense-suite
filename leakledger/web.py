@@ -57,95 +57,175 @@ HTML_TEMPLATE = r"""<!doctype html>
   <meta name="viewport" content="width=device-width, initial-scale=1" />
   <title>유출장부 (LeakLedger) — 온디바이스 개인정보 유출 대응 원장</title>
   <style>
-    :root { --bg:#f4f6fa; --card:#fff; --ink:#17202a; --muted:#5b6b7b; --accent:#1d4ed8; --accent-soft:#e8eefc;
-            --line:#dde3ea; --ok:#15803d; --ok-bg:#dcfce7; --warn-bg:#fffbeb; --warn:#b45309; --warn-ink:#78350f; }
+    :root { --canvas:#FFFFFF; --surface:#F7F9F9; --line:#E2E8F0; --ink:#0F1419; --sub:#536471; --muted:#5B6B78;
+            --ok:#15803D; --ok-bg:#ECFDF5; --warn:#B45309; --warn-bg:#FFFBEB; --danger:#B91C1C; --danger-bg:#FEF2F2;
+            --mono:ui-monospace,SFMono-Regular,Menlo,Consolas,"Liberation Mono",monospace; }
     * { box-sizing:border-box; }
+    html, body { max-width:100%; }
     body { margin:0; font-family:system-ui,-apple-system,"Apple SD Gothic Neo","Malgun Gothic","Noto Sans KR",sans-serif;
-           background:var(--bg); color:var(--ink); line-height:1.55; }
-    header { background:linear-gradient(135deg,#0f172a,#1e3a8a); color:#fff; padding:20px 24px; }
-    header h1 { margin:0; font-size:22px; letter-spacing:-0.2px; }
-    header p { margin:6px 0 0; font-size:13px; color:#cbd5e1; }
-    .wrap { max-width:1080px; margin:0 auto; padding:0 16px; }
-    main { padding-bottom:48px; }
-    .summary { display:grid; grid-template-columns:repeat(3,1fr); gap:14px; margin:18px 0; }
-    .stat { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:16px 18px; }
-    .stat .label { font-size:13px; color:var(--muted); }
-    .stat .value { font-size:28px; font-weight:700; margin-top:2px; }
-    .progress { height:10px; background:#e5e9f0; border-radius:999px; overflow:hidden; margin-top:10px; }
-    .progress > div { height:100%; width:0; background:linear-gradient(90deg,#22c55e,#15803d); transition:width .25s; }
-    nav.tabs { display:flex; gap:6px; overflow-x:auto; border-bottom:2px solid var(--line); margin-bottom:16px; }
-    nav.tabs button { background:transparent; color:var(--muted); border:none; border-bottom:3px solid transparent;
-                      padding:10px 14px; font-size:14px; font-weight:600; white-space:nowrap; border-radius:6px 6px 0 0; margin-bottom:-2px; }
-    nav.tabs button[aria-selected="true"] { color:var(--accent); border-bottom-color:var(--accent); background:var(--accent-soft); }
+           background:var(--canvas); color:var(--ink); line-height:1.55; font-size:15px; }
+    .num, .mono, code, .pill, .stat .value, .badge { font-family:var(--mono); font-variant-numeric:tabular-nums; }
+    .vh { position:absolute !important; width:1px; height:1px; padding:0; margin:-1px; overflow:hidden; clip:rect(0 0 0 0); white-space:nowrap; border:0; }
+    .wrap { max-width:1080px; margin:0 auto; padding:0 20px; }
+
+    /* 헤더: 플랫 화이트 + 1px 헤어라인 */
+    header.top { background:var(--canvas); color:var(--ink); border-bottom:1px solid var(--line); }
+    header.top .bar { display:flex; align-items:center; justify-content:space-between; gap:12px; min-height:60px; padding-top:10px; padding-bottom:10px; }
+    .brand { display:flex; align-items:center; gap:10px; min-width:0; }
+    header.top h1 { margin:0; font-size:20px; font-weight:700; letter-spacing:-0.2px; white-space:nowrap; }
+    .pill { display:inline-block; border:1px solid var(--line); background:var(--surface); color:var(--sub);
+            font-size:11px; letter-spacing:0.04em; padding:2px 8px; border-radius:4px; white-space:nowrap; }
+
+    /* 탭: X식 플랫 언더라인 */
+    nav.tabs { display:flex; gap:4px; overflow-x:auto; border-bottom:1px solid var(--line); background:var(--canvas); }
+    nav.tabs button { background:transparent; color:var(--sub); border:none; border-bottom:2px solid transparent;
+                      padding:12px 14px; min-height:44px; font-size:15px; font-weight:500; white-space:nowrap;
+                      border-radius:0; margin-bottom:-1px; }
+    nav.tabs button:hover { color:var(--ink); }
+    nav.tabs button[aria-selected="true"] { color:var(--ink); font-weight:700; border-bottom-color:var(--ink); background:transparent; }
+
+    main { padding-top:20px; padding-bottom:40px; }
     .panel { display:none; }
-    .panel.active { display:grid; gap:16px; }
-    .card { background:var(--card); border:1px solid var(--line); border-radius:12px; padding:18px; }
-    .card h2 { margin:0 0 10px; font-size:17px; }
-    .notice { background:var(--warn-bg); border:1px solid #f59e0b; color:var(--warn-ink); padding:10px 14px; border-radius:8px; font-size:13px; }
-    .notice.danger { background:#fef2f2; border-color:#ef4444; color:#7f1d1d; }
-    label { display:block; font-weight:600; font-size:13px; margin:10px 0 4px; }
-    input[type=text], input[type=search], textarea, select { width:100%; padding:8px 10px; border:1px solid var(--line);
-           border-radius:8px; font-size:14px; font-family:inherit; background:#fff; }
-    .grid2 { display:grid; grid-template-columns:1fr 1fr; gap:12px; }
+    .panel.active { display:grid; gap:20px; }
+
+    /* KPI (탭 1 전용) */
+    .summary { display:grid; grid-template-columns:repeat(auto-fit,minmax(160px,1fr)); border-top:1px solid var(--line); border-bottom:1px solid var(--line); }
+    .stat { padding:16px 18px; border-left:1px solid var(--line); min-width:0; }
+    .stat:first-child { border-left:none; padding-left:0; }
+    .stat .label { font-size:13px; color:var(--sub); }
+    .stat .value { font-size:30px; font-weight:700; line-height:1.2; margin-top:2px; }
+    .stat .sub { font-size:12px; color:var(--muted); margin-top:2px; }
+    .progress { height:4px; background:var(--line); overflow:hidden; margin-top:8px; max-width:220px; }
+    .progress > div { height:100%; width:0; background:var(--ok); transition:width .25s; }
+
+    /* 섹션: 카드 없이 헤어라인 + 여백 */
+    .section { padding:0; min-width:0; }
+    .section + .section { border-top:1px solid var(--line); padding-top:20px; }
+    h2 { margin:0 0 12px; font-size:18px; font-weight:700; letter-spacing:-0.2px; }
+    h3 { font-size:15px; }
+
+    .notice { background:var(--warn-bg); border:1px solid var(--line); border-left:3px solid var(--warn); color:var(--ink);
+              padding:10px 14px; border-radius:0; font-size:13px; }
+    .notice.danger { background:var(--danger-bg); border-left-color:var(--danger); }
+
+    label { display:block; font-weight:600; font-size:13px; margin:12px 0 6px; }
+    input[type=text], input[type=search], textarea, select { width:100%; padding:9px 10px; border:1px solid #CBD5E1;
+           border-radius:4px; font-size:14px; font-family:inherit; background:var(--canvas); color:var(--ink); min-height:40px; }
+    .grid2 { display:grid; grid-template-columns:repeat(auto-fit,minmax(240px,1fr)); gap:12px; }
     .chips { display:flex; flex-wrap:wrap; gap:8px; margin-top:6px; }
-    .chip { background:#f1f5f9; border:1px solid var(--line); border-radius:16px; padding:4px 10px; font-size:13px; cursor:pointer; margin:0; font-weight:500; }
-    button { background:var(--accent); color:#fff; border:none; border-radius:8px; padding:8px 14px; font-size:14px; cursor:pointer; font-family:inherit; }
-    button.secondary { background:#475569; }
-    button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible { outline:2px solid #93c5fd; outline-offset:2px; }
+    .chip { display:inline-flex; align-items:center; gap:6px; background:var(--canvas); border:1px solid var(--line); border-radius:4px;
+            padding:6px 10px; min-height:40px; font-size:13px; cursor:pointer; margin:0; font-weight:500; }
+    .chip input { width:16px; height:16px; margin:0; accent-color:var(--ink); }
+
+    button { background:var(--ink); color:#FFFFFF; border:1px solid var(--ink); border-radius:4px; padding:8px 16px; min-height:40px;
+             font-size:14px; font-weight:600; cursor:pointer; font-family:inherit; }
+    button.secondary { background:var(--canvas); color:var(--ink); border:1px solid var(--ink); }
+    button.outline { background:var(--canvas); color:var(--ink); border:1px solid var(--ink); font-weight:500; padding:6px 12px; min-height:36px; font-size:13px; }
+    button.outline.copied { border-color:var(--ok); color:var(--ok); }
+    button:focus-visible, input:focus-visible, select:focus-visible, textarea:focus-visible { outline:2px solid var(--ink); outline-offset:2px; }
     .row { display:flex; gap:8px; flex-wrap:wrap; align-items:center; }
-    .toolbar { display:grid; grid-template-columns:2fr 1fr; gap:10px; margin-bottom:8px; }
-    .inc { border:1px solid var(--line); border-radius:10px; padding:12px 14px; margin-top:10px; }
-    .badge { display:inline-block; background:#e2e8f0; padding:2px 8px; border-radius:12px; font-size:12px; margin-left:6px; }
-    .badge.done { background:var(--ok-bg); color:var(--ok); }
-    .check-item { display:block; font-weight:400; margin:4px 0; font-size:13px; }
-    .mini-progress { height:6px; background:#e5e9f0; border-radius:999px; overflow:hidden; margin:6px 0; }
-    .mini-progress > div { height:100%; background:#3b82f6; }
-    .guide { border-left:4px solid var(--accent); padding:4px 0 4px 14px; margin:16px 0; }
-    .guide h3 { margin:0 0 4px; }
-    .link-row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:6px 0; }
-    code.url { background:#f1f5f9; padding:3px 8px; border-radius:6px; font-size:13px; user-select:all; }
+    .toolbar { display:grid; grid-template-columns:2fr 1fr; gap:10px; margin-bottom:4px; }
+
+    /* 원장: 1단 플랫 리스트 */
+    .inc { border-top:1px solid var(--line); padding:16px 0; }
+    .inc:first-child { border-top:none; padding-top:8px; }
+    .inc-head { display:flex; flex-wrap:wrap; align-items:baseline; gap:4px 8px; }
+    .inc-head strong { font-size:16px; }
+    .inc-head .iid { font-family:var(--mono); font-variant-numeric:tabular-nums; color:var(--sub); margin-right:4px; }
+    .badge { display:inline-block; background:var(--surface); border:1px solid var(--line); color:var(--sub); padding:1px 7px; border-radius:4px; font-size:12px; }
+    .badge.open { background:var(--warn-bg); border-color:var(--warn-bg); color:var(--warn); }
+    .badge.done { background:var(--ok-bg); border-color:var(--ok-bg); color:var(--ok); }
+    .mini-progress { height:3px; background:var(--line); overflow:hidden; margin:8px 0; max-width:320px; }
+    .mini-progress > div { height:100%; background:var(--ink); }
+    .checks { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); column-gap:24px; margin-top:6px; }
+    .check-item { display:flex; align-items:center; gap:10px; font-weight:400; margin:0; font-size:14px; min-height:40px; cursor:pointer; word-break:keep-all; }
+    .check-item input { width:18px; height:18px; flex:none; margin:0; accent-color:var(--ink); }
+
+    .guide { border-top:1px solid var(--line); padding:16px 0 4px; }
+    .guide:first-child { border-top:none; padding-top:0; }
+    .guide h3 { margin:0 0 4px; font-size:16px; }
+    ol.steps { list-style:none; padding-left:0; margin:6px 0; }
+    ol.steps li { padding:3px 0; }
+    .link-row { display:flex; gap:8px; align-items:center; flex-wrap:wrap; margin:8px 0; }
+    code.url { background:var(--surface); border:1px solid var(--line); padding:3px 8px; border-radius:4px; font-size:13px; user-select:all; word-break:break-all; }
     .muted { color:var(--muted); font-size:12px; }
-    .toast { position:fixed; bottom:18px; left:50%; transform:translateX(-50%); background:#0f172a; color:#fff;
-             padding:8px 16px; border-radius:999px; font-size:13px; opacity:0; transition:opacity .2s; pointer-events:none; }
+    .toast { position:fixed; bottom:18px; left:50%; transform:translateX(-50%); background:var(--ink); color:#FFFFFF;
+             padding:8px 16px; border-radius:4px; font-size:13px; opacity:0; transition:opacity .2s; pointer-events:none; max-width:calc(100vw - 32px); }
     .toast.show { opacity:1; }
     ul.clean { padding-left:18px; margin:6px 0; }
-    @media (max-width: 720px) {
-      .summary { grid-template-columns:1fr; }
-      .grid2, .toolbar { grid-template-columns:1fr; }
-      header h1 { font-size:19px; }
+
+    .narrow { max-width:720px; }
+    #sb-questions label { margin-top:14px; }
+    #add-form-section[hidden] { display:none; }
+
+    pre#export-preview { background:#0F1419; color:#E2E8F0; border:1px solid #0F1419; border-radius:4px; padding:14px;
+        max-height:420px; overflow:auto; font-size:12px; line-height:1.5; font-family:var(--mono); font-variant-numeric:tabular-nums;
+        white-space:pre; margin:0; }
+
+    footer.legal { border-top:1px solid var(--line); background:var(--surface); color:var(--sub); font-size:12px; padding:16px 0 20px; }
+    footer.legal p { margin:0; }
+    footer.legal strong { color:var(--ink); }
+
+    @media (max-width: 600px) {
+      .wrap { padding:0 16px; }
+      header.top h1 { font-size:18px; }
+      .pill { font-size:10px; padding:2px 6px; }
+      nav.tabs button { padding:12px 10px; font-size:14px; }
+      .summary { grid-template-columns:repeat(3,1fr); }
+      .stat { padding:12px 10px; }
+      .stat .value { font-size:26px; }
+      .toolbar { grid-template-columns:1fr; }
+      .checks { grid-template-columns:1fr; }
     }
   </style>
 </head>
 <body>
-  <header>
-    <div class="wrap">
-      <h1>유출장부 (LeakLedger)</h1>
-      <p>100% 로컬 기기 저장 · 외부 통신 0건 · 개인·소상공인 대응 원장 (Apache-2.0 초안 [외부 변호사 최종 확인 필요])</p>
+  <header class="top">
+    <div class="wrap bar">
+      <div class="brand">
+        <h1>유출장부<span class="vh"> (LeakLedger)</span></h1>
+        <span class="pill">LOCAL · 127.0.0.1</span>
+      </div>
+      <button type="button" id="btn-add" aria-controls="add-form-section" aria-expanded="false">+ 유출 건 등록</button>
     </div>
   </header>
+
+  <nav class="tabs wrap" role="tablist" aria-label="유출장부 메뉴">
+      <button role="tab" id="tab-ledger" aria-controls="panel-ledger" aria-selected="true"><span class="vh">① 유출 건 등록·목록</span>원장</button>
+      <button role="tab" id="tab-guides" aria-controls="panel-guides" aria-selected="false"><span class="vh">② S1·S2·S3 공식 대응 가이드</span>대응 가이드</button>
+      <button role="tab" id="tab-smallbiz" aria-controls="panel-smallbiz" aria-selected="false"><span class="vh">③ 영세기업 문답형 체크리스트</span>소상공인 점검</button>
+      <button role="tab" id="tab-export" aria-controls="panel-export" aria-selected="false"><span class="vh">④ 내보내기</span>내보내기</button>
+  </nav>
+
   <main class="wrap">
-    <section class="summary" aria-label="요약">
-      <div class="stat"><div class="label">총 등록 건수</div><div class="value" id="stat-total">0</div><div class="muted">완료 <span id="stat-done">0</span>건</div></div>
-      <div class="stat"><div class="label">미완료 조치 건수</div><div class="value" id="stat-pending">0</div><div class="muted">남은 체크리스트 항목 합계</div></div>
-      <div class="stat"><div class="label">완료율</div><div class="value"><span id="stat-rate">0</span>%</div>
-        <div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="stat-progress"><div id="stat-bar"></div></div></div>
-    </section>
-
-    <nav class="tabs" role="tablist" aria-label="유출장부 메뉴">
-      <button role="tab" id="tab-ledger" aria-controls="panel-ledger" aria-selected="true">① 유출 건 등록·목록</button>
-      <button role="tab" id="tab-guides" aria-controls="panel-guides" aria-selected="false">② S1·S2·S3 공식 대응 가이드</button>
-      <button role="tab" id="tab-smallbiz" aria-controls="panel-smallbiz" aria-selected="false">③ 영세기업 문답형 체크리스트</button>
-      <button role="tab" id="tab-export" aria-controls="panel-export" aria-selected="false">④ 내보내기</button>
-    </nav>
-
     <section class="panel active" id="panel-ledger" role="tabpanel" aria-labelledby="tab-ledger">
-      <div class="notice">
-        <strong>안전 원칙:</strong> 비밀번호, 주민등록번호, 카드번호, 인증코드 원문은 절대 입력하지 마세요.
-        메모에 전화번호·이메일 등이 들어가면 자동 마스킹되어 저장됩니다.
+      <section class="summary" aria-label="요약">
+        <div class="stat"><div class="label">등록</div><div class="value" id="stat-total">0</div><div class="sub">완료 <span id="stat-done" class="num">0</span>건</div></div>
+        <div class="stat"><div class="label">남은 조치</div><div class="value" id="stat-pending">0</div><div class="sub">남은 체크리스트 항목 합계</div></div>
+        <div class="stat"><div class="label">완료율</div><div class="value"><span id="stat-rate">0</span>%</div>
+          <div class="progress" role="progressbar" aria-valuemin="0" aria-valuemax="100" aria-valuenow="0" id="stat-progress"><div id="stat-bar"></div></div></div>
+      </section>
+
+      <div class="section">
+        <h2>나의 유출 대응 원장</h2>
+        <div class="toolbar">
+          <input id="search" type="search" placeholder="기관명·유출 항목·메모 검색" aria-label="검색" />
+          <select id="filter-status" aria-label="상태 필터">
+            <option value="all">전체 상태</option>
+            <option value="open">진행 중(open)</option>
+            <option value="done">조치 완료(done)</option>
+          </select>
+        </div>
+        <div id="incident-list" class="muted">불러오는 중...</div>
       </div>
-      <div class="card">
+
+      <div class="section" id="add-form-section" hidden>
         <h2>유출 안내 등록</h2>
-        <form id="add-form">
+        <div class="notice">
+          <strong>안전 원칙:</strong> 비밀번호, 주민등록번호, 카드번호, 인증코드 원문은 절대 입력하지 마세요.
+          메모에 전화번호·이메일 등이 들어가면 자동 마스킹되어 저장됩니다.
+        </div>
+        <form id="add-form" class="narrow">
           <div class="grid2">
             <div>
               <label for="org">피해 기관 또는 서비스명 *</label>
@@ -160,20 +240,8 @@ HTML_TEMPLATE = r"""<!doctype html>
           <div id="field-chips" class="chips"></div>
           <label for="memo">메모 (선택 — 민감정보 원문 입력 금지)</label>
           <textarea id="memo" rows="2" placeholder="예: 공식 앱 공지사항에서 확인함"></textarea>
-          <div class="row" style="margin-top:12px;"><button type="submit">원장에 저장</button><span id="add-msg" class="muted"></span></div>
+          <div class="row" style="margin-top:14px;"><button type="submit">원장에 저장</button><button type="button" class="secondary" id="btn-cancel-add">닫기</button><span id="add-msg" class="muted"></span></div>
         </form>
-      </div>
-      <div class="card">
-        <h2>나의 유출 대응 원장</h2>
-        <div class="toolbar">
-          <input id="search" type="search" placeholder="기관명·유출 항목·메모 검색" aria-label="검색" />
-          <select id="filter-status" aria-label="상태 필터">
-            <option value="all">전체 상태</option>
-            <option value="open">진행 중(open)</option>
-            <option value="done">조치 완료(done)</option>
-          </select>
-        </div>
-        <div id="incident-list" class="muted">불러오는 중...</div>
       </div>
     </section>
 
@@ -182,7 +250,7 @@ HTML_TEMPLATE = r"""<!doctype html>
         <strong>직접 입력 원칙:</strong> 메일·문자 속 링크를 누르지 말고, 아래 공식 주소를 <strong>브라우저 주소창에 직접 입력</strong>하거나 공식 앱으로 접속하세요.
         유출장부는 어떤 사이트에도 대신 로그인하거나 정보를 입력하지 않습니다.
       </div>
-      <div class="card"><div id="guides"></div></div>
+      <div class="section"><div id="guides"></div></div>
     </section>
 
     <section class="panel" id="panel-smallbiz" role="tabpanel" aria-labelledby="tab-smallbiz">
@@ -191,31 +259,37 @@ HTML_TEMPLATE = r"""<!doctype html>
         <strong>초동 30분 체크리스트</strong>만 제공합니다. 피해액·과징금·법정 신고 의무 여부는 산출하지 않으며,
         법적 판단은 <strong>[외부 변호사 최종 확인 필요]</strong> 사항입니다.
       </div>
-      <div class="card">
+      <div class="section narrow">
         <h2>문답형 초기 점검</h2>
         <form id="sb-form"><div id="sb-questions"></div>
-          <div class="row" style="margin-top:12px;"><button type="submit">참고 구간·초동 체크리스트 보기</button></div>
+          <div class="row" style="margin-top:16px;"><button type="submit">참고 구간·초동 체크리스트 보기</button></div>
         </form>
       </div>
-      <div class="card" id="sb-result-card" hidden>
+      <div class="section narrow" id="sb-result-card" hidden>
         <h2>점검 결과 (참고용)</h2>
         <div id="sb-result"></div>
       </div>
     </section>
 
     <section class="panel" id="panel-export" role="tabpanel" aria-labelledby="tab-export">
-      <div class="card">
+      <div class="section">
         <h2>원장 내보내기</h2>
         <p class="muted">내보낸 파일은 이 기기에만 저장됩니다. 마스킹된 내용이라도 타인과 공유하지 마세요.</p>
         <div class="row">
           <a href="/api/export.json" download="leakledger-export.json"><button type="button">JSON 내보내기</button></a>
           <a href="/api/export.csv" download="leakledger-export.csv"><button type="button" class="secondary">CSV 내보내기</button></a>
         </div>
-        <h3 style="margin-top:18px;">미리보기 (JSON)</h3>
-        <pre id="export-preview" style="background:#f8fafc;border:1px solid var(--line);border-radius:8px;padding:10px;max-height:320px;overflow:auto;font-size:12px;"></pre>
+        <h3 style="margin:20px 0 8px;">미리보기 (JSON)</h3>
+        <pre id="export-preview"></pre>
       </div>
     </section>
   </main>
+
+  <footer class="legal">
+    <div class="wrap">
+      <p>유출장부 (LeakLedger) · 100% 로컬 기기 저장 · 외부 통신 0건 · 개인·소상공인 대응 원장 (Apache-2.0 초안 [외부 변호사 최종 확인 필요])</p>
+    </div>
+  </footer>
   <div class="toast" id="toast" role="status" aria-live="polite"></div>
   <script>
     const CHECKLIST = __CHECKLIST__;
@@ -223,6 +297,8 @@ HTML_TEMPLATE = r"""<!doctype html>
     const GUIDES = __GUIDES__;
     const SB_QUESTIONS = __SB_QUESTIONS__;
     let INCIDENTS = [];
+    let LOADED = false;
+    let FORM_USER_SET = false;
 
     function el(tag, cls, text) {
       var n = document.createElement(tag);
@@ -236,6 +312,25 @@ HTML_TEMPLATE = r"""<!doctype html>
       t.classList.add('show');
       setTimeout(function() { t.classList.remove('show'); }, 1600);
     }
+
+    // 등록 폼 인라인 토글: 등록 건수 0일 때만 기본 펼침
+    var addSection = document.getElementById('add-form-section');
+    var btnAdd = document.getElementById('btn-add');
+    function setFormOpen(open) {
+      addSection.hidden = !open;
+      btnAdd.setAttribute('aria-expanded', open ? 'true' : 'false');
+    }
+    function syncFormDefault() {
+      if (!FORM_USER_SET && LOADED) setFormOpen(INCIDENTS.length === 0);
+    }
+    btnAdd.addEventListener('click', function() {
+      FORM_USER_SET = true;
+      activateTab('tab-ledger');
+      var open = addSection.hidden;
+      setFormOpen(open);
+      if (open) { addSection.scrollIntoView({ behavior: 'smooth', block: 'start' }); document.getElementById('org').focus({ preventScroll: true }); }
+    });
+    document.getElementById('btn-cancel-add').addEventListener('click', function() { FORM_USER_SET = true; setFormOpen(false); });
 
     // 탭 전환
     var tabs = Array.prototype.slice.call(document.querySelectorAll('nav.tabs button'));
@@ -260,17 +355,17 @@ HTML_TEMPLATE = r"""<!doctype html>
       var lbl = el('label', 'chip');
       var cb = document.createElement('input');
       cb.type = 'checkbox'; cb.value = f; cb.id = 'f_' + idx;
-      lbl.appendChild(cb); lbl.appendChild(document.createTextNode(' ' + f));
+      lbl.appendChild(cb); lbl.appendChild(document.createTextNode(f));
       chipsEl.appendChild(lbl);
     });
 
-    // 가이드
+    // 가이드 (단계 문구에 이미 "1." 번호가 있으므로 <ol> + list-style:none으로 이중 불릿 제거)
     var guidesEl = document.getElementById('guides');
     GUIDES.forEach(function(g) {
       var div = el('div', 'guide');
       div.appendChild(el('h3', null, g.id + '. ' + g.title));
       div.appendChild(el('p', null, g.summary));
-      var steps = el('ul', 'clean');
+      var steps = el('ol', 'steps');
       g.steps.forEach(function(s) { steps.appendChild(el('li', null, s)); });
       div.appendChild(steps);
       if (g.never_do && g.never_do.length) {
@@ -284,11 +379,16 @@ HTML_TEMPLATE = r"""<!doctype html>
         var row = el('div', 'link-row');
         row.appendChild(el('strong', null, l.name));
         row.appendChild(el('code', 'url', l.url));
-        var btn = el('button', 'secondary', '주소 복사');
+        var btn = el('button', 'outline', '주소 복사');
         btn.type = 'button';
         btn.addEventListener('click', function() {
+          function done() {
+            btn.textContent = '복사됨'; btn.classList.add('copied');
+            toast('주소를 복사했습니다. 주소창에 붙여넣어 접속하세요.');
+            setTimeout(function() { btn.textContent = '주소 복사'; btn.classList.remove('copied'); }, 1800);
+          }
           if (navigator.clipboard && navigator.clipboard.writeText) {
-            navigator.clipboard.writeText(l.url).then(function() { toast('주소를 복사했습니다. 주소창에 붙여넣어 접속하세요.'); },
+            navigator.clipboard.writeText(l.url).then(done,
               function() { toast('복사 실패 — 주소를 직접 입력하세요.'); });
           } else { toast('이 브라우저는 복사를 지원하지 않습니다. 주소를 직접 입력하세요.'); }
         });
@@ -299,7 +399,7 @@ HTML_TEMPLATE = r"""<!doctype html>
       guidesEl.appendChild(div);
     });
 
-    // 요약 카드
+    // 요약 KPI
     function renderSummary() {
       var total = INCIDENTS.length, done = 0, checks = 0, checked = 0;
       INCIDENTS.forEach(function(inc) {
@@ -315,13 +415,13 @@ HTML_TEMPLATE = r"""<!doctype html>
       document.getElementById('stat-progress').setAttribute('aria-valuenow', rate);
     }
 
-    // 목록 + 검색/필터
+    // 목록 + 검색/필터 (1단 플랫 리스트)
     function renderList() {
       var q = document.getElementById('search').value.trim().toLowerCase();
       var st = document.getElementById('filter-status').value;
       var listEl = document.getElementById('incident-list');
       listEl.textContent = '';
-      if (!INCIDENTS.length) { listEl.appendChild(el('p', 'muted', '아직 등록된 유출 안내가 없습니다.')); return; }
+      if (!INCIDENTS.length) { listEl.appendChild(el('p', 'muted', '아직 등록된 유출 안내가 없습니다. 위의 "+ 유출 건 등록"으로 시작하세요.')); return; }
       var shown = INCIDENTS.filter(function(inc) {
         if (st !== 'all' && inc.status !== st) return false;
         if (!q) return true;
@@ -331,10 +431,13 @@ HTML_TEMPLATE = r"""<!doctype html>
       if (!shown.length) { listEl.appendChild(el('p', 'muted', '검색·필터 조건에 맞는 항목이 없습니다.')); return; }
       shown.forEach(function(inc) {
         var wrap = el('div', 'inc');
-        var head = el('div');
-        head.appendChild(el('strong', null, '#' + inc.id + ' ' + inc.organization));
-        head.appendChild(el('span', inc.status === 'done' ? 'badge done' : 'badge', inc.status + ' (' + inc.progress + ')'));
-        head.appendChild(el('span', 'muted', '  인지: ' + inc.noticed_at));
+        var head = el('div', 'inc-head');
+        var strong = el('strong');
+        strong.appendChild(el('span', 'iid', '#' + inc.id));
+        strong.appendChild(document.createTextNode(inc.organization));
+        head.appendChild(strong);
+        head.appendChild(el('span', 'badge ' + (inc.status === 'done' ? 'done' : 'open'), inc.status + ' (' + inc.progress + ')'));
+        head.appendChild(el('span', 'muted num', '인지: ' + inc.noticed_at));
         wrap.appendChild(head);
         var parts = String(inc.progress || '0/0').split('/');
         var mp = el('div', 'mini-progress'); var mb = el('div');
@@ -342,13 +445,13 @@ HTML_TEMPLATE = r"""<!doctype html>
         mp.appendChild(mb); wrap.appendChild(mp);
         wrap.appendChild(el('div', 'muted', '항목(마스킹 표시): ' + inc.leaked_items.join(', ')));
         if (inc.memo) wrap.appendChild(el('div', 'muted', '메모: ' + inc.memo));
-        var box = el('div'); box.style.marginTop = '6px';
+        var box = el('div', 'checks');
         CHECKLIST.forEach(function(c) {
           var lbl = el('label', 'check-item');
           var cb = document.createElement('input');
           cb.type = 'checkbox'; cb.checked = !!inc.checklist[c.key];
           cb.addEventListener('change', function() { toggleCheck(inc.id, c.key, cb.checked); });
-          lbl.appendChild(cb); lbl.appendChild(document.createTextNode(' [' + c.when + '] ' + c.label));
+          lbl.appendChild(cb); lbl.appendChild(document.createTextNode('[' + c.when + '] ' + c.label));
           box.appendChild(lbl);
         });
         wrap.appendChild(box);
@@ -360,8 +463,10 @@ HTML_TEMPLATE = r"""<!doctype html>
       var res = await fetch('/api/incidents');
       var data = await res.json();
       INCIDENTS = data.incidents;
+      LOADED = true;
       renderSummary();
       renderList();
+      syncFormDefault();
     }
     async function toggleCheck(id, key, done) {
       await fetch('/api/incidents/' + id + '/check', {
@@ -384,7 +489,7 @@ HTML_TEMPLATE = r"""<!doctype html>
         body: JSON.stringify({ organization: org, leaked_items: items, noticed_at: noticed || null, memo: memo })
       });
       var msg = document.getElementById('add-msg');
-      if (res.status === 201) { e.target.reset(); msg.textContent = '저장했습니다.'; toast('원장에 저장했습니다.'); }
+      if (res.status === 201) { e.target.reset(); msg.textContent = '저장했습니다.'; toast('원장에 저장했습니다.'); FORM_USER_SET = true; setFormOpen(false); }
       else { var err = await res.json(); msg.textContent = '저장 실패: ' + (err.error || res.status); }
       loadIncidents();
     });
