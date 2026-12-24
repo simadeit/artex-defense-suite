@@ -38,7 +38,13 @@ const USAGE: &str = "유출장부(LeakLedger) Rust 단일 바이너리 — 온�
 ";
 
 fn default_data_path() -> PathBuf {
-    let home = std::env::var_os("HOME").map(PathBuf::from).unwrap_or_else(|| PathBuf::from("."));
+    // Unix는 HOME, Windows(cmd/PowerShell)는 HOME이 없고 USERPROFILE을 쓰므로 순서대로 확인한다.
+    let home = ["HOME", "USERPROFILE"]
+        .iter()
+        .filter_map(std::env::var_os)
+        .find(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .unwrap_or_else(|| PathBuf::from("."));
     home.join(".leakledger").join("ledger.json")
 }
 

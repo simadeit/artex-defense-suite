@@ -1,0 +1,109 @@
+name: Release (Draft)
+
+# v* 태그 푸시 또는 수동 실행 시 OS별 단일 바이너리와 SHA256SUMS.txt를 만들어 Draft Release로 올립니다.
+# 공개(publish)는 하지 않습니다(draft: true). 태그 배포는 별도 승인 후 진행합니다.
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Draft Release에 사용할 태그 이름 (예: v0.2.0)"
+        required: true
+        default: "v0.2.0"
+
+permissions:
+  contents: read
+
+jobs:
+  build:
+    name: build-${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            label: linux-x86_64
+          - os: macos-latest
+            label: macos-arm64
+          - os: windows-latest
+            label: windows-x86_64
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Build release binaries
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo build --release --offline --manifest-path rust/artex-log-matcher/Cargo.toml
+          cargo build --release --offline --manifest-path rust/leakledger-rs/Cargo.toml
+          cargo test --offline --manifest-path rust/artex-log-matcher/Cargo.toml
+          cargo test --offline --manifest-path rust/leakledger-rs/Cargo.toml
+
+      - name: Package
+        shell: bash
+        run: |
+          set -euo pipefail
+          ext=""
+          if [ "$RUNNER_OS" = "Windows" ]; then ext=".exe"; fi
+          mkdir -p dist/stage
+          for crate in artex-log-matcher leakledger-rs; do
+            bin="${crate}${ext}"
+            stage="dist/stage/${crate}-${{ matrix.label }}"
+            mkdir -p "$stage"
+            cp "rust/${crate}/target/release/${bin}" "$stage/"
+            cp LICENSE NOTICE "$stage/"
+            "./$stage/$bin" --version
+            if [ "$RUNNER_OS" = "Windows" ]; then
+              (cd dist/stage && 7z a -tzip "../${crate}-${{ matrix.label }}.zip" "${crate}-${{ matrix.label }}" >/dev/null)
+            else
+              tar -C dist/stage -czf "dist/${crate}-${{ matrix.label }}.tar.gz" "${crate}-${{ matrix.label }}"
+            fi
+          done
+          ls -la dist
+
+      - uses: actions/upload-artifact@v7
+        with:
+          name: binaries-${{ matrix.label }}
+          path: |
+            dist/*.tar.gz
+            dist/*.zip
+          if-no-files-found: error
+
+  draft-release:
+    name: draft-release
+    needs: build
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    env:
+      GH_TOKEN: ${{ github.token }}
+      RELEASE_TAG: ${{ github.event_name == 'workflow_dispatch' && inputs.tag || github.ref_name }}
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: SHA256SUMS.txt
+        run: |
+          set -euo pipefail
+          cd artifacts
+          ls -la
+          sha256sum *.tar.gz *.zip > SHA256SUMS.txt
+          cat SHA256SUMS.txt
+
+      - name: Create or update Draft Release
+        run: |
+          set -euo pipefail
+          cd artifacts
+          if gh release view "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            gh release upload "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --clobber ./*.tar.gz ./*.zip SHA256SUMS.txt
+          else
+            gh release create "$RELEASE_TAG" --repo "$GITHUB_REPOSITORY" --draft --title "$RELEASE_TAG" \
+              --notes "ARTEX Defense Suite 단일 바이너리 (Linux·macOS·Windows). SHA256SUMS.txt로 무결성을 확인하세요. Draft 상태이며 공개 전 검토가 필요합니다." \
+              ./*.tar.gz ./*.zip SHA256SUMS.txt
+          fi

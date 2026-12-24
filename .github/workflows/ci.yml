@@ -8,12 +8,14 @@ permissions:
   contents: read
 
 jobs:
+  # Linux 통합 검증: Python 제품군 + 포렌식 스크립트 + 랩 + 보안 정적 점검 + Rust 동등성
   test:
+    name: linux-full
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
-      - uses: actions/setup-python@v5
+      - uses: actions/setup-python@v7
         with:
           python-version: "3.12"
 
@@ -61,3 +63,55 @@ jobs:
 
       - name: Python vs Rust LeakLedger parity tests
         run: python -m pytest tests/test_rust_leakledger.py
+
+  # 3개 OS 크로스플랫폼 검증: Rust 단일 바이너리 2종
+  rust-cross:
+    name: rust-${{ matrix.os }}
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-latest, macos-latest, windows-latest]
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Toolchain info
+        run: |
+          rustc --version
+          cargo --version
+
+      - name: artex-log-matcher test & release build
+        working-directory: rust/artex-log-matcher
+        run: |
+          cargo test --offline
+          cargo build --release --offline
+
+      - name: leakledger-rs test & release build
+        working-directory: rust/leakledger-rs
+        run: |
+          cargo test --offline
+          cargo build --release --offline
+
+      - name: Smoke --version (단일 바이너리 실행)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ext=""
+          if [ "$RUNNER_OS" = "Windows" ]; then ext=".exe"; fi
+          rust/artex-log-matcher/target/release/artex-log-matcher${ext} --version
+          rust/leakledger-rs/target/release/leakledger-rs${ext} --version
+
+      - name: leakledger-rs CLI 왕복 (등록 → 목록 → 내보내기, 임시 원장)
+        shell: bash
+        run: |
+          set -euo pipefail
+          ext=""
+          if [ "$RUNNER_OS" = "Windows" ]; then ext=".exe"; fi
+          bin="rust/leakledger-rs/target/release/leakledger-rs${ext}"
+          data="$RUNNER_TEMP/ll/ledger.json"
+          "$bin" --data "$data" add --org "smoke-org" --items "이메일,전화번호"
+          "$bin" --data "$data" add --org "smoke-org-2" --items "이메일"
+          "$bin" --data "$data" list
+          "$bin" --data "$data" export --format csv --out "$RUNNER_TEMP/ll/export.csv"
+          test -s "$RUNNER_TEMP/ll/export.csv"
+          if ls "$RUNNER_TEMP"/ll/.*.tmp-* >/dev/null 2>&1; then echo "임시 파일 잔존"; exit 1; fi

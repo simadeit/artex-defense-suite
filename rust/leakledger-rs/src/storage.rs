@@ -441,6 +441,40 @@ fn csv_row(out: &mut String, fields: &[String]) {
     out.push_str("\r\n");
 }
 
+/// 임시 파일을 대상 경로로 교체한다.
+///
+/// - Unix: `rename(2)`가 기존 파일을 원자적으로 교체한다.
+/// - Windows: Rust 표준 `fs::rename`은 `MoveFileExW(MOVEFILE_REPLACE_EXISTING)`를 사용하므로
+///   대상이 존재해도 교체된다. 다만 백신·인덱서 등이 대상 파일을 잠깐 열어 두면
+///   `ERROR_ACCESS_DENIED`/`ERROR_SHARING_VIOLATION`이 날 수 있어 짧게 재시도한다.
+///   그래도 실패하면 기존 원장을 지우지 않고 오류를 그대로 돌려준다(데이터 손실 방지).
+fn replace_file(tmp: &Path, path: &Path) -> std::io::Result<()> {
+    #[cfg(windows)]
+    {
+        let mut attempt = 0;
+        loop {
+            match fs::rename(tmp, path) {
+                Ok(()) => return Ok(()),
+                Err(e) => {
+                    let transient = matches!(
+                        e.kind(),
+                        std::io::ErrorKind::PermissionDenied | std::io::ErrorKind::AlreadyExists
+                    ) || matches!(e.raw_os_error(), Some(5) | Some(32) | Some(33));
+                    if !transient || attempt >= 10 {
+                        return Err(e);
+                    }
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(20 * attempt));
+                }
+            }
+        }
+    }
+    #[cfg(not(windows))]
+    {
+        fs::rename(tmp, path)
+    }
+}
+
 /// 임시 파일 작성 → 권한 0600 → fsync → rename.
 pub fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
     let dir = path.parent().filter(|p| !p.as_os_str().is_empty()).map(|p| p.to_path_buf()).unwrap_or_else(|| PathBuf::from("."));
@@ -464,7 +498,7 @@ pub fn atomic_write(path: &Path, data: &[u8]) -> std::io::Result<()> {
         f.write_all(data)?;
         f.sync_all()?;
         drop(f);
-        fs::rename(&tmp, path)?;
+        replace_file(&tmp, path)?;
         Ok(())
     })();
     if write_result.is_err() {
@@ -536,6 +570,23 @@ mod tests {
             let mode = fs::metadata(&p).unwrap().permissions().mode() & 0o777;
             assert_eq!(mode, 0o600);
         }
+        let leftovers: Vec<_> = fs::read_dir(&d).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().contains(".tmp-")).collect();
+        assert!(leftovers.is_empty());
+        let _ = fs::remove_dir_all(&d);
+    }
+
+    #[test]
+    fn repeated_overwrite_replaces_existing_ledger() {
+        // 대상 파일이 이미 있는 상태에서 여러 번 저장해도 교체가 성공해야 한다(Windows 포함).
+        let d = tmpdir("overwrite");
+        let p = d.join("ledger.json");
+        let mut l = Ledger::open(&p).unwrap();
+        for i in 0..5 {
+            l.add_incident(&format!("기관{}", i), &["이메일".into()], None, "").unwrap();
+        }
+        drop(l);
+        let l2 = Ledger::open(&p).unwrap();
+        assert_eq!(l2.incidents.len(), 5);
         let leftovers: Vec<_> = fs::read_dir(&d).unwrap().filter_map(|e| e.ok()).filter(|e| e.file_name().to_string_lossy().contains(".tmp-")).collect();
         assert!(leftovers.is_empty());
         let _ = fs::remove_dir_all(&d);

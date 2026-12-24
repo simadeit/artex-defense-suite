@@ -165,6 +165,8 @@ fn parse_block(lines: &[Line], mut index: usize, min_indent: usize) -> (Yaml, us
 }
 
 pub fn parse_yaml(text: &str) -> Result<Yaml, String> {
+    // Windows 편집기가 붙이는 UTF-8 BOM 제거(JSON 파서와 동일 처리). CRLF는 str::lines()가 처리한다.
+    let text = text.strip_prefix('\u{feff}').unwrap_or(text);
     let mut lines = Vec::new();
     for raw in text.lines() {
         let cleaned = strip_comment(raw);
@@ -204,6 +206,13 @@ pub fn int_entries(doc: &Yaml) -> BTreeMap<String, i64> {
 mod tests {
     use super::*;
     use std::path::Path;
+
+    #[test]
+    fn handles_crlf_and_utf8_bom() {
+        let lf = "id: R01\ndetection:\n  selection:\n    n: 5\n";
+        let crlf_bom = format!("\u{feff}{}", lf.replace('\n', "\r\n"));
+        assert_eq!(parse_yaml(lf).unwrap(), parse_yaml(&crlf_bom).unwrap());
+    }
 
     #[test]
     fn parses_nested_map_list_and_scalars() {
