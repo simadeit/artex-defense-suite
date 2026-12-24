@@ -1,0 +1,24 @@
+title: ARTEX-R09 Cloud Read-Only API Enumeration Burst
+id: R09
+status: experimental
+description: 클라우드 관리 플레인에서 List/Describe/Get 계열 읽기 API가 단시간 내 대량 호출되는 자산 열거 행위 탐지.
+author: ARTEX-Shield Open Source Defense Project
+date: 2026-12-24
+level: medium
+requires_hitl: true
+threshold_key: r09_cloud_enum_count
+logsource:
+  category: cloud_audit
+  product: cloud
+detection:
+  selection:
+    event_type: "cloud_api"
+    action_prefix:
+      - "List"
+      - "Describe"
+      - "Get"
+  condition: selection
+tags:
+  - attack.discovery
+falsepositives:
+  - 승인된 배포·백업·헬스체크 자동화(최소 2주 섀도 모드 검증 후 config 예외 적용 필요)

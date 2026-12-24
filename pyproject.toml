@@ -1,0 +1,29 @@
+[build-system]
+requires = ["setuptools>=68"]
+build-backend = "build_backend"
+backend-path = ["."]
+
+[project]
+name = "artex-oss-defense-suite"
+version = "0.2.0"
+description = "LeakLedger & ARTEX-Shield Open Source Defense Suite (local-only, zero runtime dependencies)"
+readme = "README.md"
+license = { text = "Apache-2.0" }
+requires-python = ">=3.11"
+dependencies = []
+
+[project.scripts]
+leakledger = "leakledger.cli:main"
+artex-shield = "artex_shield.cli:main"
+
+[tool.setuptools]
+packages = ["leakledger", "artex_shield"]
+include-package-data = true
+
+[tool.setuptools.package-data]
+artex_shield = ["_impl/**/*"]
+
+[tool.pytest.ini_options]
+pythonpath = [".", "artex-shield"]
+testpaths = ["leakledger/tests", "artex-shield/tests", "tests"]
+addopts = "-v"

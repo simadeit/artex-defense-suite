@@ -1,0 +1,15 @@
+# ARTEX-Shield 비공개 임계치 설정 예시 (config/thresholds.example.yaml)
+# 공개 저장소에는 예시 출발값([가정])만 두며, 실제 운영 시 이 파일을 비공개 경로로 복사해
+# 최소 2주 섀도 모드(알림 전용)로 측정한 조직별 기준치로 교체하십시오.
+
+r01_shell_burst_count: 5
+r02_failed_logon_count: 5
+r03_web_error_burst_count: 6
+r04_discovery_chain_count: 3
+r08_admin_fanout_targets: 3
+r09_cloud_enum_count: 5
+r11_outbound_bytes_min: 10485760
+r12_cloud_identity_create_count: 3
+r18_db_bulk_rows_min: 1000
+r21_parallel_subnets_min: 3
+r21_parallel_ports_min: 4

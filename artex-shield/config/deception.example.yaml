@@ -1,0 +1,12 @@
+# ARTEX-Shield 1계층 방어형 디셉션 설정 예시 (config/deception.example.yaml)
+# 주의: 실제 운영 환경의 미끼 경로는 절대 공개 저장소에 커밋하지 마십시오.
+# 1계층 안전선: 탐지·경보·JSONL 로깅 전용 (역공격·타르핏·명령 실행형 미끼 금지)
+
+max_body_bytes: 4096
+response_status: 404
+response_body: "Not Found"
+decoy_paths:
+  - "/.env.backup-example"
+  - "/admin-debug-example/config"
+  - "/api/internal/export-sample"
+  - "/wp-config.php.bak-example"

@@ -1,0 +1,23 @@
+title: ARTEX-R03 Web Path Fuzzing and Error Burst
+id: R03
+status: experimental
+description: 단일 출발지에서 403/404 등 오류 응답이 짧은 시간 동안 집중 발생하는 자동 경로 탐색 패턴 탐지.
+author: ARTEX-Shield Open Source Defense Project
+date: 2026-12-24
+level: medium
+requires_hitl: true
+threshold_key: r03_web_error_burst_count
+logsource:
+  category: webserver
+  product: generic
+detection:
+  selection:
+    event_type: "web_access"
+    status_code:
+      - "403"
+      - "404"
+  condition: selection
+tags:
+  - attack.reconnaissance
+falsepositives:
+  - 승인된 배포·백업·헬스체크 자동화(최소 2주 섀도 모드 검증 후 config 예외 적용 필요)

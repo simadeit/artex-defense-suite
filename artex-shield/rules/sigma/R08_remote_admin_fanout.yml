@@ -1,0 +1,26 @@
+title: ARTEX-R08 Remote Administration Protocol Fan-Out
+id: R08
+status: experimental
+description: 단일 내부 호스트가 짧은 시간 내 다수 내부 서버의 원격 관리 포트(SSH/RDP/WinRM/SMB)로 동시 확산 연결하는 행위 탐지.
+author: ARTEX-Shield Open Source Defense Project
+date: 2026-12-24
+level: high
+requires_hitl: true
+threshold_key: r08_admin_fanout_targets
+logsource:
+  category: network_connection
+  product: network
+detection:
+  selection:
+    event_type: "network_connection"
+    dst_port:
+      - "22"
+      - "3389"
+      - "5985"
+      - "5986"
+      - "445"
+  condition: selection
+tags:
+  - attack.lateral_movement
+falsepositives:
+  - 승인된 배포·백업·헬스체크 자동화(최소 2주 섀도 모드 검증 후 config 예외 적용 필요)

@@ -1,0 +1,22 @@
+title: ARTEX-R11 Large Outbound Data Transfer from Server Segment
+id: R11
+status: experimental
+description: 서버 대역에서 외부 목적지로 비정상적인 대용량 데이터가 송신되는 유출 의심 행위 탐지.
+author: ARTEX-Shield Open Source Defense Project
+date: 2026-12-24
+level: high
+requires_hitl: true
+threshold_key: r11_outbound_bytes_min
+logsource:
+  category: network_connection
+  product: network
+detection:
+  selection:
+    event_type: "network_transfer"
+    direction: "outbound"
+    segment: "server"
+  condition: selection
+tags:
+  - attack.exfiltration
+falsepositives:
+  - 승인된 배포·백업·헬스체크 자동화(최소 2주 섀도 모드 검증 후 config 예외 적용 필요)

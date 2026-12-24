@@ -1,0 +1,21 @@
+title: ARTEX-R15 Partner or MSP Cross-Tenant Trust Anomaly
+id: R15
+status: experimental
+description: 협력사·MSP 계정의 다중 테넌트 단시간 접근 또는 교차 계정 신뢰 정책 변경 행위 탐지.
+author: ARTEX-Shield Open Source Defense Project
+date: 2026-12-24
+level: high
+requires_hitl: true
+logsource:
+  category: cloud_audit
+  product: cloud
+detection:
+  selection:
+    event_type: "trust_change"
+    actor_type: "partner_or_msp"
+  condition: selection
+tags:
+  - attack.initial_access
+  - attack.persistence
+falsepositives:
+  - 승인된 배포·백업·헬스체크 자동화(최소 2주 섀도 모드 검증 후 config 예외 적용 필요)

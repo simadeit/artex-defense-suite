@@ -1,0 +1,20 @@
+title: ARTEX-R13 Privileged Group or Admin Policy Assignment
+id: R13
+status: experimental
+description: 특권 그룹 구성원 추가 또는 관리자 권한 정책 부여 등 이례적 권한 상승 행위 단건 탐지.
+author: ARTEX-Shield Open Source Defense Project
+date: 2026-12-24
+level: high
+requires_hitl: true
+logsource:
+  category: iam_audit
+  product: generic
+detection:
+  selection:
+    event_type: "privilege_change"
+    privilege_tier: "admin"
+  condition: selection
+tags:
+  - attack.privilege_escalation
+falsepositives:
+  - 승인된 배포·백업·헬스체크 자동화(최소 2주 섀도 모드 검증 후 config 예외 적용 필요)

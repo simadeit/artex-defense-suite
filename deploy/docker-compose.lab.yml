@@ -1,0 +1,68 @@
+# ARTEX-Shield 로컬 랩 배포 (사용자 환경용 · 정적 작성)
+# 실행 예: docker compose -f deploy/docker-compose.lab.yml up
+# 원칙: 비루트 사용자, read-only rootfs, 호스트 포트는 127.0.0.1에만 게시, 외부 네트워크 차단(internal).
+name: artex-shield-lab
+
+x-hardened: &hardened
+  build:
+    context: ..
+    dockerfile: deploy/Dockerfile
+  user: "10001:10001"
+  read_only: true
+  cap_drop:
+    - ALL
+  security_opt:
+    - no-new-privileges:true
+  pids_limit: 128
+  mem_limit: 512m
+  tmpfs:
+    - /tmp:size=64m,mode=1777
+  networks:
+    - lab-internal
+  restart: "no"
+
+services:
+  leakledger:
+    <<: *hardened
+    environment:
+      ARTEX_ALLOW_CONTAINER_BIND: "1"
+    command: ["python3", "-m", "leakledger", "--db", "/data/ledger.db", "serve", "--host", "0.0.0.0", "--port", "8765"]
+    ports:
+      - "127.0.0.1:8765:8765"
+    volumes:
+      - leakledger-data:/data
+
+  shield-dashboard:
+    <<: *hardened
+    command: ["python3", "-m", "artex_shield", "dashboard", "--host", "0.0.0.0", "--port", "8770", "--report", "/data/sandbox_report.json"]
+    ports:
+      - "127.0.0.1:8770:8770"
+    volumes:
+      - shield-data:/data:ro
+    depends_on:
+      sandbox-lab:
+        condition: service_completed_successfully
+
+  sandbox-lab:
+    <<: *hardened
+    command: ["python3", "-m", "artex_shield", "lab", "--out-dir", "/data"]
+    volumes:
+      - shield-data:/data
+
+  deception:
+    <<: *hardened
+    command: ["python3", "-m", "artex_shield", "deception", "--host", "0.0.0.0", "--port", "8780", "--log", "/data/deception.jsonl", "--access-log", "/data/web_access.jsonl"]
+    ports:
+      - "127.0.0.1:8780:8780"
+    volumes:
+      - shield-data:/data
+    profiles:
+      - deception
+
+networks:
+  lab-internal:
+    internal: true
+
+volumes:
+  leakledger-data:
+  shield-data:

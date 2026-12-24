@@ -1,0 +1,25 @@
+title: ARTEX-R01 Linux Shell Child Process Execution Burst
+id: R01
+status: experimental
+description: 셸 부모 프로세스에서 단시간 내 다수 자식 명령이 연속 실행되는 자동화 탐색/실행 행위 탐지(임계치는 config/thresholds.example.yaml 참조).
+author: ARTEX-Shield Open Source Defense Project
+date: 2026-12-24
+level: medium
+requires_hitl: true
+threshold_key: r01_shell_burst_count
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection:
+    event_type: "process_creation"
+    parent_image:
+      - "/bin/sh"
+      - "/bin/bash"
+      - "/bin/dash"
+      - "/usr/bin/bash"
+  condition: selection
+tags:
+  - attack.execution
+falsepositives:
+  - 승인된 배포·백업·헬스체크 자동화(최소 2주 섀도 모드 검증 후 config 예외 적용 필요)

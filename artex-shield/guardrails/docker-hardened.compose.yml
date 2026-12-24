@@ -1,0 +1,25 @@
+# ARTEX-Shield 예방적 실행 통제 템플릿 — 읽기 전용 루트·최소 권한 컨테이너 예시
+# 실제 배포 시 조직별 이미지·볼륨·네트워크 정책에 맞게 조정하십시오.
+
+services:
+  web-app:
+    image: example-org/web-app:pinned-digest-placeholder
+    read_only: true
+    user: "10001:10001"
+    cap_drop:
+      - ALL
+    security_opt:
+      - no-new-privileges:true
+    tmpfs:
+      - /tmp:rw,noexec,nosuid,size=64m
+    networks:
+      - internal-app-net
+    deploy:
+      resources:
+        limits:
+          cpus: "1.0"
+          memory: 512M
+
+networks:
+  internal-app-net:
+    internal: true

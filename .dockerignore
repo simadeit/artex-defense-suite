@@ -1,0 +1,11 @@
+.git
+__pycache__
+*.pyc
+.pytest_cache
+build
+dist
+*.egg-info
+artex_shield/_impl
+artex-shield/lab/output
+artex-shield/lab/sandbox_output
+*.db

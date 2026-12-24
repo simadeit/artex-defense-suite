@@ -1,0 +1,21 @@
+title: ARTEX-R21 Multi-Subnet Multi-Protocol Parallel Fan-Out
+id: R21
+status: experimental
+description: 단일 출발지가 여러 서브넷과 다수 서비스 포트를 병렬 탐색하거나 장시간 세션을 재개하는 자동 에이전트 패턴 탐지.
+author: ARTEX-Shield Open Source Defense Project
+date: 2026-12-24
+level: medium
+requires_hitl: true
+threshold_key: r21_parallel_subnets_min
+logsource:
+  category: network_connection
+  product: network
+detection:
+  selection:
+    event_type: "network_scan"
+  condition: selection
+tags:
+  - attack.reconnaissance
+  - attack.discovery
+falsepositives:
+  - 승인된 배포·백업·헬스체크 자동화(최소 2주 섀도 모드 검증 후 config 예외 적용 필요)

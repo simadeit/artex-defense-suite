@@ -1,0 +1,85 @@
+# ARTEX Open Source Defense Suite MVP (LeakLedger & ARTEX-Shield)
+
+> **Principle:** "Fight AI with AI" — Open-source the defense engine and general behavioral rules while keeping organization-specific thresholds, decoy paths, and internal allowlists strictly private.
+> **Status:** Local Productization MVP (Apache-2.0 Draft — `[External Legal Counsel Review Required]`; kept local until legal and owner approval gates are cleared).
+
+## 1. Suite Overview
+
+| Product | Audience | Capabilities | Runtime Dependencies |
+|---|---|---|---|
+| **LeakLedger (`leakledger/`)** | Individuals & Micro-Businesses | On-device SQLite breach response ledger, automatic PII masking, local Web UI (`127.0.0.1:8765`), built-in `S1-S3` official response guides, separated micro-business Q&A checklist (`smallbiz_qa.py`) | Python 3 stdlib only (zero external deps) |
+| **ARTEX-Shield (`artex-shield/`)** | Enterprise Security Teams | 20 general-behavior Sigma YAML rules (`R01-R15`, `R17-R21`, `R16` deception slot), detection & correlation engine with mandatory HITL flags, 6-stage damage estimator (`T+1h/24h/72h`), read-only Linux triage script, Layer-1 deception sensor, 4 preventive guardrail templates, isolated E2E lab demo | Python 3 stdlib + Bash (optional: PyYAML) |
+
+## 2. Quick Start
+
+```bash
+# Run LeakLedger local Web UI (100% on-device, zero external calls)
+python3 -m leakledger.cli --db /tmp/my_ledger.db serve --port 8765
+
+# Run ARTEX-Shield isolated E2E verification demo (8 synthetic scenarios)
+python3 artex-shield/lab/run_e2e_demo.py
+
+# Dry-run non-destructive Linux forensic triage collection
+bash artex-shield/forensics/collect_triage.sh --dry-run
+```
+
+## 3. Public vs. Private Separation
+- **Public:** Detection & estimation engines, general behavioral Sigma rules, guardrail templates, Layer-1 deception sensor, triage collector, LeakLedger app.
+- **Private (never commit):** Production thresholds (copy from `config/thresholds.example.yaml`), real decoy paths (copy from `config/deception.example.yaml`), internal asset/exception lists, real logs.
+
+## 4. Safety & Legal Boundaries
+- All legal reporting checklists and license drafts carry `[외부 변호사 최종 확인 필요]` (external legal counsel review required).
+- Neither `smallbiz_qa.py` nor `damage_estimator.py` calculates regulatory fines or monetary damages. Outputs are not legal advice.
+- Layer-1 deception strictly performs detection, alerting, and 4KB-truncated metadata-only JSONL logging (no hack-back, no tarpit, no interactive command emulation).
+- **Limits of results:** Results are estimates, may contain parsing errors and false positives/negatives, are not official evidence for litigation, dispute mediation, or regulatory reporting, and are not legal or loss-adjusting advice. This tool does not determine statutory reporting obligations. If translations differ, the English `LICENSE` controls.
+- **Deception logs:** Layer-1 deception logs include the source IP (`src_ip`). Raw request bodies are not stored; only the length (capped at 4KB) and SHA-256 hash metadata are recorded, and sensitive query parameters are masked. See `SECURITY.md` for log retention/destruction (Personal Information Protection Act Art. 21) and the legal basis for disclosure to investigative authorities or KISA. `[외부 변호사 최종 확인 필요]`
+
+## 5. Phase 2: Packaging, CLI, Local Web UI, Sandbox Lab
+
+```bash
+pip install .                      # optional; build needs setuptools (not a runtime dependency)
+python3 -m leakledger serve        # LeakLedger UI, 127.0.0.1 only
+python3 -m artex_shield lab        # one-command local sandbox lab (no Docker required)
+python3 -m artex_shield detect --logs events.jsonl --ecs
+python3 -m artex_shield estimate --logs events.jsonl
+python3 -m artex_shield deception --port 8780
+python3 -m artex_shield dashboard --port 8770
+docker compose -f deploy/docker-compose.lab.yml up --build   # user environment; host ports bound to 127.0.0.1
+python3 tools/security_static_check.py
+```
+The LeakLedger UI adds summary cards, four tabs (ledger, S1-S3 guides, micro-business Q&A, export), security headers, and loopback-only binding. Docker manifests were written statically and not built (Docker unavailable in the build environment).
+
+
+## 6. Rust High-Speed Log & Rule Matching CLI (`artex-log-matcher`)
+
+A single-binary port using only the Rust standard library (zero external crates) with the same decisions as Python `detector.py` / `ecs_export.py` (20 Sigma rules, R16 with R03/R06/R21 correlation to `CORR-R16`, `requires_hitl: true` enforced on high/critical alerts) and the same ECS/Wazuh JSONL output. The Python core remains the reference implementation.
+
+```bash
+cd rust/artex-log-matcher
+cargo build --release --offline
+cargo test --offline
+./target/release/artex-log-matcher match --rules ../../artex-shield/rules/sigma \
+  --events events.jsonl --out alerts.json --ecs-out alerts.ecs.jsonl
+./target/release/artex-log-matcher bench --rules ../../artex-shield/rules/sigma --events events.jsonl --repeat 20
+pytest tests/test_rust_matcher.py   # Python vs Rust parity
+```
+
+Measured on 10,008 synthetic events (2026-12-24): detection-only throughput about 50,400 events/sec (Python) vs about 403,900 events/sec (Rust, best of 3; range about 320,000-404,000). Single process run including file I/O: 417-431 ms (Python) vs 137-154 ms (Rust). Peak RSS about 37 MB for both. Release binary 719,824 bytes (about 0.72 MB). Results vary by run on a shared machine.
+
+
+## 7. LeakLedger Rust Single Binary (`leakledger-rs`)
+
+LeakLedger for individuals and small businesses is also provided as a single executable that needs no Python runtime, built with the Rust standard library only (zero external crates). The Python `leakledger` remains the reference implementation.
+
+```bash
+cd rust/leakledger-rs
+cargo build --release --offline          # output: target/release/leakledger-rs (about 0.69 MB)
+cargo test --offline
+./target/release/leakledger-rs --data ~/ledger.json add --org "Example Shop" --items "email,phone"
+./target/release/leakledger-rs --data ~/ledger.json serve   # http://127.0.0.1:8765 (loopback only)
+pytest tests/test_rust_leakledger.py     # CLI/web checks and Python parity
+```
+
+- Storage: local JSON ledger with atomic write (temp file then `rename`) and Unix mode `0600`.
+- Same masking rules, S1-S3 official-link guides, and micro-business Q&A boundaries as Python: only an estimated affected-count band and a first-30-minute checklist are produced; damage amounts, fines, and statutory reporting obligations are never computed.
+- Local web UI: loopback-only binding (non-loopback hosts are rejected), non-loopback `Host` headers rejected, CSP / `nosniff` / `X-Frame-Options: DENY`, no external CDN, scripts, or fonts, stored data rendered via `textContent` only. Not legal advice.

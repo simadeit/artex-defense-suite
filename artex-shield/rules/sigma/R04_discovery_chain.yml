@@ -1,0 +1,28 @@
+title: ARTEX-R04 Host and Network Discovery Command Chain
+id: R04
+status: experimental
+description: 계정·권한·네트워크·시스템 정보를 짧은 시간에 연쇄 조회하는 자동 정찰 명령 패턴 탐지.
+author: ARTEX-Shield Open Source Defense Project
+date: 2026-12-24
+level: medium
+requires_hitl: true
+threshold_key: r04_discovery_chain_count
+logsource:
+  category: process_creation
+  product: generic
+detection:
+  selection:
+    event_type: "process_creation"
+    command_contains:
+      - "whoami"
+      - "id"
+      - "uname"
+      - "ipconfig"
+      - "ifconfig"
+      - "netstat"
+      - "ss "
+  condition: selection
+tags:
+  - attack.discovery
+falsepositives:
+  - 승인된 배포·백업·헬스체크 자동화(최소 2주 섀도 모드 검증 후 config 예외 적용 필요)

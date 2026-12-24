@@ -1,0 +1,22 @@
+title: ARTEX-R20 Unauthorized Internal Proxy Relay or Peer Egress Pivot
+id: R20
+status: experimental
+description: 내부 서버에서 비인가 프록시·포트포워딩 리스너 실행 또는 아웃바운드 차단 직후 피어 서버 경유 외부 중계 탐지.
+author: ARTEX-Shield Open Source Defense Project
+date: 2026-12-24
+level: high
+requires_hitl: true
+logsource:
+  category: network_connection
+  product: linux
+detection:
+  selection:
+    event_type:
+      - "proxy_listener"
+      - "peer_egress_relay"
+  condition: selection
+tags:
+  - attack.command_and_control
+  - attack.lateral_movement
+falsepositives:
+  - 승인된 배포·백업·헬스체크 자동화(최소 2주 섀도 모드 검증 후 config 예외 적용 필요)

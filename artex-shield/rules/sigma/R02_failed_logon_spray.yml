@@ -1,0 +1,20 @@
+title: ARTEX-R02 Failed Logon Burst and Password Spraying
+id: R02
+status: experimental
+description: 단일 출발지에서 짧은 시간 동안 다수 계정 또는 단일 계정에 로그인 실패가 반복되는 패턴 탐지.
+author: ARTEX-Shield Open Source Defense Project
+date: 2026-12-24
+level: medium
+requires_hitl: true
+threshold_key: r02_failed_logon_count
+logsource:
+  category: authentication
+  product: generic
+detection:
+  selection:
+    event_type: "auth_failed"
+  condition: selection
+tags:
+  - attack.credential_access
+falsepositives:
+  - 승인된 배포·백업·헬스체크 자동화(최소 2주 섀도 모드 검증 후 config 예외 적용 필요)

@@ -1,0 +1,26 @@
+title: ARTEX-R06 Automated Scanner or Fuzzing User-Agent
+id: R06
+status: experimental
+description: 자동화 스캐너·퍼저 계열 User-Agent 보강 신호 탐지(R03·R16과 상관 분석 권장).
+author: ARTEX-Shield Open Source Defense Project
+date: 2026-12-24
+level: low
+requires_hitl: false
+logsource:
+  category: webserver
+  product: generic
+detection:
+  selection:
+    event_type: "web_access"
+    user_agent_contains:
+      - "norma/0.4"
+      - "sqlmap"
+      - "ffuf"
+      - "gobuster"
+      - "nikto"
+      - "nuclei"
+  condition: selection
+tags:
+  - attack.reconnaissance
+falsepositives:
+  - 승인된 배포·백업·헬스체크 자동화(최소 2주 섀도 모드 검증 후 config 예외 적용 필요)

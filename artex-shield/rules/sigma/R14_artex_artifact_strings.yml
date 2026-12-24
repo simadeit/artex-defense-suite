@@ -1,0 +1,23 @@
+title: ARTEX-R14 Known Automation Artifact Strings (Hunting Clue)
+id: R14
+status: experimental
+description: 공개 보도에 인용된 자동화 도구 흔적 문자열 보조 헌팅 룰(단독 차단 금지, R01~R13과 상관 시 심각도 상향).
+author: ARTEX-Shield Open Source Defense Project
+date: 2026-12-24
+level: low
+requires_hitl: false
+logsource:
+  category: process_creation
+  product: generic
+detection:
+  selection:
+    event_type: "process_creation"
+    command_contains:
+      - "/opt/artex"
+      - "artex-wtest-"
+      - "@example.invalid"
+  condition: selection
+tags:
+  - attack.execution
+falsepositives:
+  - 승인된 배포·백업·헬스체크 자동화(최소 2주 섀도 모드 검증 후 config 예외 적용 필요)

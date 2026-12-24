@@ -1,0 +1,25 @@
+title: ARTEX-R12 Cloud Identity or Credential Creation Burst
+id: R12
+status: experimental
+description: 클라우드 IAM 사용자·액세스 키·신뢰 공급자를 짧은 시간 내 연속 생성하는 지속성 확보 행위 탐지.
+author: ARTEX-Shield Open Source Defense Project
+date: 2026-12-24
+level: high
+requires_hitl: true
+threshold_key: r12_cloud_identity_create_count
+logsource:
+  category: cloud_audit
+  product: cloud
+detection:
+  selection:
+    event_type: "cloud_api"
+    action_name:
+      - "CreateUser"
+      - "CreateAccessKey"
+      - "CreateLoginProfile"
+      - "CreateOpenIDConnectProvider"
+  condition: selection
+tags:
+  - attack.persistence
+falsepositives:
+  - 승인된 배포·백업·헬스체크 자동화(최소 2주 섀도 모드 검증 후 config 예외 적용 필요)

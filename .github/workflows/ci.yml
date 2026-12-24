@@ -1,0 +1,63 @@
+name: CI
+
+on:
+  push:
+  pull_request:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+
+      - name: Install test runner (테스트 전용, 런타임 의존성 아님)
+        run: python -m pip install pytest
+
+      - name: Unit & integration tests
+        run: python -m pytest
+
+      - name: Shell syntax check
+        run: bash -n artex-shield/forensics/collect_triage.sh
+
+      - name: End-to-End demo (합성 로그)
+        run: python artex-shield/lab/run_e2e_demo.py
+
+      - name: Local sandbox lab (Docker 미사용, 127.0.0.1 전용)
+        run: python artex-shield/lab/run_sandbox_lab.py --out-dir "$RUNNER_TEMP/sandbox"
+
+      - name: CLI entrypoints
+        run: |
+          python -m leakledger --help
+          python -m artex_shield --help
+          python -m artex_shield detect --logs "$RUNNER_TEMP/sandbox/combined_events.jsonl" --out-dir "$RUNNER_TEMP/det" --ecs
+
+      - name: Build wheel (오프라인 검증용)
+        run: python -m pip wheel . --no-deps -w "$RUNNER_TEMP/dist"
+
+      - name: Static security check (외부 호출·하드코딩 시크릿)
+        run: python tools/security_static_check.py
+
+      - name: Rust log matcher (std 전용, 외부 크레이트 0건)
+        working-directory: rust/artex-log-matcher
+        run: |
+          cargo test --offline
+          cargo build --release --offline
+
+      - name: Python vs Rust parity tests
+        run: python -m pytest tests/test_rust_matcher.py
+
+      - name: Rust LeakLedger single binary (std 전용, 외부 크레이트 0건)
+        working-directory: rust/leakledger-rs
+        run: |
+          cargo test --offline
+          cargo build --release --offline
+
+      - name: Python vs Rust LeakLedger parity tests
+        run: python -m pytest tests/test_rust_leakledger.py

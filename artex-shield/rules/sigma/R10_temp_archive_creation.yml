@@ -1,0 +1,28 @@
+title: ARTEX-R10 Archive Creation in Temporary Directory
+id: R10
+status: experimental
+description: 임시 디렉터리(/tmp, /var/tmp 등)에서 대용량 압축 파일을 생성하는 유출 스테이징 행위 탐지.
+author: ARTEX-Shield Open Source Defense Project
+date: 2026-12-24
+level: medium
+requires_hitl: true
+logsource:
+  category: process_creation
+  product: linux
+detection:
+  selection:
+    event_type: "process_creation"
+    command_contains:
+      - "tar "
+      - "zip "
+      - "7z "
+      - "gzip "
+    target_path_contains:
+      - "/tmp/"
+      - "/var/tmp/"
+      - "/dev/shm/"
+  condition: selection
+tags:
+  - attack.collection
+falsepositives:
+  - 승인된 배포·백업·헬스체크 자동화(최소 2주 섀도 모드 검증 후 config 예외 적용 필요)

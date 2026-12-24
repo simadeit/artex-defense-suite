@@ -1,0 +1,21 @@
+title: ARTEX-R05 Non-Approved Host LLM API DNS Query
+id: R05
+status: experimental
+description: 사전 승인된 AI 게이트웨이·개발 대역 외 서버에서 외부 LLM API 도메인으로 DNS 조회가 발생하는 행위 탐지(상관 입력).
+author: ARTEX-Shield Open Source Defense Project
+date: 2026-12-24
+level: low
+requires_hitl: false
+logsource:
+  category: dns
+  product: network
+detection:
+  selection:
+    event_type: "dns_query"
+    query_category: "llm_api_endpoint"
+    approved_segment: "false"
+  condition: selection
+tags:
+  - attack.command_and_control
+falsepositives:
+  - 승인된 배포·백업·헬스체크 자동화(최소 2주 섀도 모드 검증 후 config 예외 적용 필요)
