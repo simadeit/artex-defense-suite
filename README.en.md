@@ -83,3 +83,41 @@ pytest tests/test_rust_leakledger.py     # CLI/web checks and Python parity
 - Storage: local JSON ledger with atomic write (temp file then `rename`) and Unix mode `0600`.
 - Same masking rules, S1-S3 official-link guides, and micro-business Q&A boundaries as Python: only an estimated affected-count band and a first-30-minute checklist are produced; damage amounts, fines, and statutory reporting obligations are never computed.
 - Local web UI: loopback-only binding (non-loopback hosts are rejected), non-loopback `Host` headers rejected, CSP / `nosniff` / `X-Frame-Options: DENY`, no external CDN, scripts, or fonts, stored data rendered via `textContent` only. Not legal advice.
+
+
+## 8. Prebuilt Single Binaries and Integrity Check
+
+`.github/workflows/release.yml` builds single-binary archives on Linux, macOS, and Windows runners and attaches them to a Draft Release. Each archive contains the executable plus `LICENSE` and `NOTICE`.
+
+| OS | `artex-log-matcher` | `leakledger-rs` |
+|---|---|---|
+| Linux x86_64 | `artex-log-matcher-linux-x86_64.tar.gz` | `leakledger-rs-linux-x86_64.tar.gz` |
+| macOS arm64 | `artex-log-matcher-macos-arm64.tar.gz` | `leakledger-rs-macos-arm64.tar.gz` |
+| Windows x86_64 | `artex-log-matcher-windows-x86_64.zip` | `leakledger-rs-windows-x86_64.zip` |
+
+Put `SHA256SUMS.txt` (SHA-256 of the six archives) in the same folder and verify:
+
+```bash
+# Linux
+sha256sum -c SHA256SUMS.txt
+tar -xzf leakledger-rs-linux-x86_64.tar.gz
+./leakledger-rs-linux-x86_64/leakledger-rs --version
+
+# macOS
+shasum -a 256 -c SHA256SUMS.txt
+tar -xzf leakledger-rs-macos-arm64.tar.gz
+./leakledger-rs-macos-arm64/leakledger-rs --version
+```
+
+```powershell
+# Windows PowerShell: each line should print OK when it matches SHA256SUMS.txt
+Get-Content SHA256SUMS.txt | ForEach-Object {
+  $hash, $name = $_ -split '\s+', 2
+  $actual = (Get-FileHash $name.Trim() -Algorithm SHA256).Hash.ToLower()
+  "{0}: {1}" -f $name.Trim(), $(if ($actual -eq $hash) { "OK" } else { "FAILED" })
+}
+Expand-Archive .\leakledger-rs-windows-x86_64.zip
+.\leakledger-rs-windows-x86_64\leakledger-rs.exe --version
+```
+
+Note: releases are currently drafts in a private repository, so only users with repository access can download them. Any public release is subject to separate review and approval.

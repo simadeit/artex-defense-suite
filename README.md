@@ -148,3 +148,41 @@ $B --data ~/ledger.json serve            # http://127.0.0.1:8765 (루프백 전�
 - 로컬 웹 UI: Python판과 같은 한국어 화면(요약 카드 3종·진행률·4개 탭), 외부 CDN·스크립트·폰트 0건, `127.0.0.1` 바인딩 강제(비루프백 주소는 종료 코드 2로 거부), 루프백이 아닌 `Host` 헤더 거부, CSP·`nosniff`·`X-Frame-Options: DENY`, 저장 데이터는 `textContent`로만 렌더링.
 - REST: `GET /`, `GET /health`, `GET|POST /api/records`, `POST /api/records/<id>/toggle`, `POST /api/smallbiz`, `GET /api/export?format=json|csv` (Python 호환 별칭 `/api/incidents`, `/api/export.json`, `/api/export.csv` 포함).
 - 동등성 검증: `pytest tests/test_rust_leakledger.py` (CLI·웹 실전 검증, 가이드·영세기업 출력 Python과 완전 일치).
+
+
+## 8. 배포용 단일 바이너리 내려받기·무결성 확인
+
+`.github/workflows/release.yml`이 Linux·macOS·Windows 러너에서 빌드한 단일 바이너리 아카이브를 Draft Release로 만듭니다. 각 아카이브에는 실행파일과 `LICENSE`·`NOTICE`가 들어 있습니다.
+
+| OS | `artex-log-matcher` | `leakledger-rs` |
+|---|---|---|
+| Linux x86_64 | `artex-log-matcher-linux-x86_64.tar.gz` | `leakledger-rs-linux-x86_64.tar.gz` |
+| macOS arm64 | `artex-log-matcher-macos-arm64.tar.gz` | `leakledger-rs-macos-arm64.tar.gz` |
+| Windows x86_64 | `artex-log-matcher-windows-x86_64.zip` | `leakledger-rs-windows-x86_64.zip` |
+
+무결성 파일 `SHA256SUMS.txt`(위 6개 아카이브의 SHA-256)를 같은 폴더에 두고 확인합니다.
+
+```bash
+# Linux
+sha256sum -c SHA256SUMS.txt
+tar -xzf leakledger-rs-linux-x86_64.tar.gz
+./leakledger-rs-linux-x86_64/leakledger-rs --version
+
+# macOS
+shasum -a 256 -c SHA256SUMS.txt
+tar -xzf leakledger-rs-macos-arm64.tar.gz
+./leakledger-rs-macos-arm64/leakledger-rs --version
+```
+
+```powershell
+# Windows PowerShell: 각 줄의 해시가 SHA256SUMS.txt의 값과 같은지 확인
+Get-Content SHA256SUMS.txt | ForEach-Object {
+  $hash, $name = $_ -split '\s+', 2
+  $actual = (Get-FileHash $name.Trim() -Algorithm SHA256).Hash.ToLower()
+  "{0}: {1}" -f $name.Trim(), $(if ($actual -eq $hash) { "OK" } else { "FAILED" })
+}
+Expand-Archive .\leakledger-rs-windows-x86_64.zip
+.\leakledger-rs-windows-x86_64\leakledger-rs.exe --version
+```
+
+※ 현재 릴리스는 비공개 저장소의 Draft 상태이므로 저장소 접근 권한이 있는 사용자만 받을 수 있습니다. 공개 배포 여부는 별도 검토·승인 후 결정합니다.
