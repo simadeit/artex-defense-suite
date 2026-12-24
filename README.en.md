@@ -1,31 +1,12 @@
 <div align="center">
 
-<img src="docs/assets/hero-banner.svg" alt="ARTEX Defense Suite — LeakLedger & ARTEX Shield" width="100%"/>
+<img src="docs/assets/hero-banner.svg" alt="ARTEX Defense Suite — LeakLedger · ARTEX Shield" width="100%"/>
 
-# ARTEX Defense Suite
+`v0.2.0` · `Apache-2.0 (draft)` · `Rust Zero-Dep` · `127.0.0.1 Local-Only` · `HITL Required`
 
 **Attacks are being automated with AI. Defense should be automatable with AI too, for companies and individuals alike.**
 
-An open source defense suite that bundles **LeakLedger**, an on-device breach response ledger for individuals and small businesses,<br/>
-and **ARTEX Shield**, a log detection, correlation, and damage estimation engine for enterprises and security teams.
-
 English · [한국어](README.md)
-
-<br/>
-
-[![License](https://img.shields.io/badge/License-Apache--2.0%20(draft)-38BDF8?style=for-the-badge)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-Zero%20Dependencies-F97316?style=for-the-badge&logo=rust&logoColor=white)](#rust-single-binaries)
-[![Python](https://img.shields.io/badge/Python-3.11%2B%20stdlib%20only-3776AB?style=for-the-badge&logo=python&logoColor=white)](#quick-start)
-[![OS](https://img.shields.io/badge/OS-Linux%20%7C%20macOS%20%7C%20Windows-4ADE80?style=for-the-badge)](#prebuilt-binaries)
-
-[![Version](https://img.shields.io/badge/version-0.2.0-8B5CF6?style=flat-square)](pyproject.toml)
-[![pytest](https://img.shields.io/badge/pytest-74%20passed-22C55E?style=flat-square)](#tests-and-verification)
-[![cargo test](https://img.shields.io/badge/cargo%20test-12%20%2B%2020%20passed-22C55E?style=flat-square)](#tests-and-verification)
-[![Rules](https://img.shields.io/badge/Sigma%20rules-24%20%2B%20R16%20reserved-FBBF24?style=flat-square)](#detection-rules)
-[![HITL](https://img.shields.io/badge/Destructive%20response-HITL%20required-EF4444?style=flat-square)](SECURITY.md)
-[![Local](https://img.shields.io/badge/Network-127.0.0.1%20only%20%C2%B7%20no%20telemetry-0EA5E9?style=flat-square)](#security-legal-and-operating-boundary-notices)
-
-<br/>
 
 [Architecture](#architecture) · [How the engine works](#how-the-engine-works) · [Repository layout](#repository-layout) · [Key features](#key-features) · [Quick start](#quick-start) · [Screenshots](#screenshots) · [Roadmap](#current-scope-and-roadmap) · [Contributing](#contributing)
 
@@ -78,10 +59,6 @@ flowchart LR
         DEC["Layer-1 deception sensor<br/>127.0.0.1:8780"]
     end
 
-    subgraph PC["Individual · small-business PC"]
-        LL["LeakLedger<br/>127.0.0.1:8765<br/>on-device storage"]
-    end
-
     WAS -- "one-way log copy" --> NORM
     CLD -- "one-way log copy" --> NORM
     K8S -- "one-way log copy" --> NORM
@@ -92,6 +69,8 @@ flowchart LR
     DASH --> HUMAN
     OUT -. "read by the organization's collector" .-> SIEM["Wazuh · Elastic<br/>(run by the organization)"]
 ```
+
+> LeakLedger runs completely standalone on an individual or small-business PC (`127.0.0.1:8765`, zero external transfer), separate from the flow above.
 
 **Why we recommend not putting it on the service servers**
 
@@ -476,17 +455,23 @@ python3 tools/security_static_check.py
 
 <table>
   <tr>
-    <td width="50%" align="center"><img src="docs/assets/01-leakledger-tab1.png" alt="LeakLedger — incident list and registration"/><br/><sub>LeakLedger · registration, list, and action checklist</sub></td>
-    <td width="50%" align="center"><img src="docs/assets/02-leakledger-tab2.png" alt="LeakLedger — S1-S3 official response guides"/><br/><sub>LeakLedger · S1-S3 official response guides</sub></td>
-  </tr>
-  <tr>
-    <td width="50%" align="center"><img src="docs/assets/03-leakledger-tab3.png" alt="LeakLedger — micro-business Q&A checklist"/><br/><sub>LeakLedger · micro-business Q&A checklist</sub></td>
-    <td width="50%" align="center"><img src="docs/assets/04-leakledger-tab4.png" alt="LeakLedger — export"/><br/><sub>LeakLedger · export</sub></td>
-  </tr>
-  <tr>
-    <td colspan="2" align="center"><img src="docs/assets/05-artex-shield-dashboard.png" alt="ARTEX Shield local dashboard" width="80%"/><br/><sub>ARTEX Shield · local dashboard (verification checks, alerts, HITL flags, 6-stage damage estimation)</sub></td>
+    <td width="50%" align="center" valign="top"><img src="docs/assets/01-leakledger-tab1.png" alt="LeakLedger — incident list and registration"/><br/><sub>LeakLedger · registration, list, and action checklist</sub></td>
+    <td width="50%" align="center" valign="top"><img src="docs/assets/05-artex-shield-dashboard.png" alt="ARTEX Shield local dashboard"/><br/><sub>ARTEX Shield · local dashboard (verification checks, alerts, HITL flags, 6-stage damage estimation)</sub></td>
   </tr>
 </table>
+
+<details>
+<summary>More LeakLedger tabs (guides · checklist · export)</summary>
+
+<table>
+  <tr>
+    <td width="33%" align="center" valign="top"><img src="docs/assets/02-leakledger-tab2.png" alt="LeakLedger — S1-S3 official response guides"/><br/><sub>LeakLedger · S1-S3 official response guides</sub></td>
+    <td width="33%" align="center" valign="top"><img src="docs/assets/03-leakledger-tab3.png" alt="LeakLedger — micro-business Q&amp;A checklist"/><br/><sub>LeakLedger · micro-business Q&amp;A checklist</sub></td>
+    <td width="33%" align="center" valign="top"><img src="docs/assets/04-leakledger-tab4.png" alt="LeakLedger — export"/><br/><sub>LeakLedger · export</sub></td>
+  </tr>
+</table>
+
+</details>
 
 > All screens were captured with synthetic data. The image files must be placed in `docs/assets/` in the repository to display. The UI is currently in Korean.
 

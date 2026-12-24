@@ -1,106 +1,19 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="360" viewBox="0 0 1280 360" role="img" aria-labelledby="t d">
-  <title id="t">ARTEX Defense Suite — LeakLedger &amp; ARTEX Shield</title>
-  <desc id="d">Open source defense suite: on-device leak response ledger and log detection engine, zero-dependency Rust single binaries.</desc>
-  <defs>
-    <linearGradient id="bg" x1="0" y1="0" x2="1" y2="1">
-      <stop offset="0" stop-color="#0A0D10"/>
-      <stop offset="0.55" stop-color="#0F141B"/>
-      <stop offset="1" stop-color="#141920"/>
-    </linearGradient>
-    <linearGradient id="title" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0" stop-color="#F8FAFC"/>
-      <stop offset="0.6" stop-color="#BAE6FD"/>
-      <stop offset="1" stop-color="#38BDF8"/>
-    </linearGradient>
-    <linearGradient id="line" x1="0" y1="0" x2="1" y2="0">
-      <stop offset="0" stop-color="#38BDF8" stop-opacity="0"/>
-      <stop offset="0.35" stop-color="#38BDF8"/>
-      <stop offset="0.7" stop-color="#4ADE80"/>
-      <stop offset="1" stop-color="#FBBF24" stop-opacity="0"/>
-    </linearGradient>
-    <radialGradient id="glowB" cx="0.5" cy="0.5" r="0.5">
-      <stop offset="0" stop-color="#38BDF8" stop-opacity="0.28"/>
-      <stop offset="1" stop-color="#38BDF8" stop-opacity="0"/>
-    </radialGradient>
-    <radialGradient id="glowG" cx="0.5" cy="0.5" r="0.5">
-      <stop offset="0" stop-color="#4ADE80" stop-opacity="0.18"/>
-      <stop offset="1" stop-color="#4ADE80" stop-opacity="0"/>
-    </radialGradient>
-    <pattern id="grid" width="32" height="32" patternUnits="userSpaceOnUse">
-      <path d="M32 0H0V32" fill="none" stroke="#1E293B" stroke-width="1" stroke-opacity="0.55"/>
-    </pattern>
-    <filter id="soft" x="-50%" y="-50%" width="200%" height="200%">
-      <feGaussianBlur stdDeviation="6" result="b"/>
-      <feMerge><feMergeNode in="b"/><feMergeNode in="SourceGraphic"/></feMerge>
-    </filter>
-  </defs>
+<svg xmlns="http://www.w3.org/2000/svg" width="1280" height="320" viewBox="0 0 1280 320" role="img" aria-labelledby="t d">
+  <title id="t">ARTEX Defense Suite — LeakLedger · ARTEX Shield</title>
+  <desc id="d">Local-only breach damage ledger and automated log detection.</desc>
 
-  <!-- background -->
-  <rect width="1280" height="360" rx="18" fill="url(#bg)"/>
-  <rect width="1280" height="360" rx="18" fill="url(#grid)"/>
-  <ellipse cx="1010" cy="170" rx="330" ry="230" fill="url(#glowB)"/>
-  <ellipse cx="250" cy="330" rx="360" ry="160" fill="url(#glowG)"/>
-  <rect x="0.75" y="0.75" width="1278.5" height="358.5" rx="17.5" fill="none" stroke="#1F2937" stroke-width="1.5"/>
+  <!-- flat background -->
+  <rect x="0.5" y="0.5" width="1279" height="319" rx="12" fill="#0D1014" stroke="#2F3336" stroke-width="1"/>
 
   <!-- left: wordmark -->
-  <g font-family="'Gothic A1','Noto Sans KR','Apple SD Gothic Neo','Malgun Gothic',system-ui,sans-serif">
-    <g transform="translate(64,52)">
-      <rect width="244" height="30" rx="15" fill="#141920" stroke="#38BDF8" stroke-opacity="0.55"/>
-      <circle cx="17" cy="15" r="4.5" fill="#4ADE80"/>
-      <text x="30" y="20" font-size="13" font-weight="600" fill="#CBD5E1" letter-spacing="1.2">OPEN SOURCE · SIMADEIT</text>
-    </g>
+  <text x="88" y="118" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, 'Liberation Mono', monospace" font-size="15" font-weight="600" letter-spacing="3" fill="#38BDF8">AI-VS-AI OPEN DEFENSE SUITE</text>
+  <text x="86" y="180" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="60" font-weight="700" letter-spacing="-1" fill="#F5F5F7">ARTEX Defense Suite</text>
+  <text x="88" y="224" font-family="-apple-system, BlinkMacSystemFont, 'Segoe UI', 'Noto Sans', Helvetica, Arial, sans-serif" font-size="20" font-weight="400" fill="#9BA3AE">LeakLedger · ARTEX Shield — Local-only breach damage ledger &amp; automated log detection</text>
 
-    <text x="64" y="150" font-size="58" font-weight="800" fill="url(#title)" letter-spacing="-0.5">ARTEX Defense Suite</text>
-    <text x="66" y="192" font-size="22" font-weight="500" fill="#E2E8F0">유출장부 <tspan fill="#64748B">LeakLedger</tspan>  <tspan fill="#38BDF8">·</tspan>  ARTEX Shield</text>
-    <text x="66" y="228" font-size="17" fill="#94A3B8">공격이 AI로 자동화되는 만큼, 방어도 누구나 자동화할 수 있도록</text>
-
-    <!-- feature pills -->
-    <g transform="translate(64,262)" font-size="14" font-weight="600">
-      <g>
-        <rect width="206" height="36" rx="9" fill="#0F1720" stroke="#38BDF8" stroke-opacity="0.6"/>
-        <circle cx="18" cy="18" r="4" fill="#38BDF8"/>
-        <text x="32" y="23" fill="#BAE6FD">Rust Zero-Dependency</text>
-      </g>
-      <g transform="translate(220,0)">
-        <rect width="174" height="36" rx="9" fill="#0F1720" stroke="#4ADE80" stroke-opacity="0.6"/>
-        <circle cx="18" cy="18" r="4" fill="#4ADE80"/>
-        <text x="32" y="23" fill="#BBF7D0">Local · On-device</text>
-      </g>
-      <g transform="translate(408,0)">
-        <rect width="154" height="36" rx="9" fill="#0F1720" stroke="#FBBF24" stroke-opacity="0.6"/>
-        <circle cx="18" cy="18" r="4" fill="#FBBF24"/>
-        <text x="32" y="23" fill="#FDE68A">HITL by default</text>
-      </g>
-      <g transform="translate(576,0)">
-        <rect width="132" height="36" rx="9" fill="#0F1720" stroke="#64748B" stroke-opacity="0.7"/>
-        <circle cx="18" cy="18" r="4" fill="#CBD5E1"/>
-        <text x="32" y="23" fill="#E2E8F0">Apache-2.0</text>
-      </g>
-    </g>
+  <!-- right: flat geometric shield -->
+  <g transform="translate(1000,70)">
+    <path d="M100 0 L196 34 V96 C196 148 154 182 100 204 C46 182 4 148 4 96 V34 Z" fill="none" stroke="#38BDF8" stroke-width="6" stroke-linejoin="round"/>
+    <path d="M100 26 L172 52 V96 C172 134 142 160 100 178 C58 160 28 134 28 96 V52 Z" fill="none" stroke="#2F3336" stroke-width="2" stroke-linejoin="round"/>
+    <path d="M62 100 L90 128 L142 72" fill="none" stroke="#38BDF8" stroke-width="10" stroke-linecap="round" stroke-linejoin="round"/>
   </g>
-
-  <!-- right: shield emblem with pipeline -->
-  <g transform="translate(1000,178)">
-    <circle r="128" fill="none" stroke="#38BDF8" stroke-opacity="0.18" stroke-width="1.5" stroke-dasharray="3 9"/>
-    <circle r="104" fill="none" stroke="#4ADE80" stroke-opacity="0.14" stroke-width="1"/>
-    <path d="M0,-92 L72,-64 V-6 C72,42 42,76 0,94 C-42,76 -72,42 -72,-6 V-64 Z"
-          fill="#0F1720" stroke="#38BDF8" stroke-width="2.5" filter="url(#soft)"/>
-    <path d="M0,-78 L58,-55 V-6 C58,34 34,62 0,78 C-34,62 -58,34 -58,-6 V-55 Z"
-          fill="none" stroke="#38BDF8" stroke-opacity="0.25" stroke-width="1"/>
-    <!-- log lines inside shield -->
-    <g stroke-linecap="round" stroke-width="5">
-      <line x1="-34" y1="-40" x2="30" y2="-40" stroke="#38BDF8"/>
-      <line x1="-34" y1="-22" x2="12" y2="-22" stroke="#7DD3FC" stroke-opacity="0.8"/>
-      <line x1="-34" y1="-4" x2="34" y2="-4" stroke="#4ADE80"/>
-      <line x1="-34" y1="14" x2="4" y2="14" stroke="#86EFAC" stroke-opacity="0.8"/>
-      <line x1="-34" y1="32" x2="22" y2="32" stroke="#FBBF24"/>
-    </g>
-    <!-- nodes -->
-    <circle cx="-128" cy="0" r="7" fill="#0A0D10" stroke="#38BDF8" stroke-width="2.5"/>
-    <circle cx="128" cy="0" r="7" fill="#0A0D10" stroke="#4ADE80" stroke-width="2.5"/>
-    <circle cx="0" cy="-128" r="6" fill="#0A0D10" stroke="#FBBF24" stroke-width="2.5"/>
-  </g>
-
-  <!-- bottom accent line -->
-  <rect x="40" y="338" width="1200" height="2" rx="1" fill="url(#line)"/>
 </svg>

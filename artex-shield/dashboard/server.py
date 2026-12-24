@@ -36,7 +36,7 @@ HTML = r"""<!doctype html>
  .card .l{font-size:12px;color:#5b6b7b}.card .v{font-size:26px;font-weight:700}
  table{width:100%;border-collapse:collapse;font-size:13px} th,td{border-bottom:1px solid #e5e9f0;padding:6px 8px;text-align:left;vertical-align:top}
  th{background:#f8fafc} .ok{color:#15803d;font-weight:700}.bad{color:#b91c1c;font-weight:700}
- .hitl{background:#fef3c7;color:#92400e;border-radius:10px;padding:1px 7px;font-size:12px}
+ .hitl{background:#fef3c7;color:#92400e;border-radius:10px;padding:1px 7px;font-size:12px} #alerts th:last-child,#alerts td:last-child{white-space:nowrap}
  .notice{background:#fffbeb;border:1px solid #f59e0b;color:#78350f;padding:10px 14px;border-radius:8px;font-size:13px}
  .scroll{overflow-x:auto}
  @media(max-width:720px){.cards{grid-template-columns:1fr 1fr}}

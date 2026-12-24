@@ -2,30 +2,11 @@
 
 <img src="docs/assets/hero-banner.svg" alt="ARTEX Defense Suite — 유출장부(LeakLedger) · ARTEX Shield" width="100%"/>
 
-# ARTEX Defense Suite
+`v0.2.0` · `Apache-2.0 (draft)` · `Rust Zero-Dep` · `127.0.0.1 Local-Only` · `HITL Required`
 
 **공격이 AI로 자동화되는 만큼, 방어도 기업이든 개인이든 누구나 자동화할 수 있도록.**
 
-개인·소상공인용 온디바이스 유출 대응 원장 **유출장부(LeakLedger)** 와<br/>
-기업·보안팀용 로그 탐지·상관·피해 추정 엔진 **ARTEX Shield** 를 한 저장소에 담은 오픈소스 방어 제품군입니다.
-
 [English](README.en.md) · 한국어
-
-<br/>
-
-[![License](https://img.shields.io/badge/License-Apache--2.0%20(draft)-38BDF8?style=for-the-badge)](LICENSE)
-[![Rust](https://img.shields.io/badge/Rust-Zero%20Dependencies-F97316?style=for-the-badge&logo=rust&logoColor=white)](#rust-단일-바이너리)
-[![Python](https://img.shields.io/badge/Python-3.11%2B%20stdlib%20only-3776AB?style=for-the-badge&logo=python&logoColor=white)](#빠른-시작)
-[![OS](https://img.shields.io/badge/OS-Linux%20%7C%20macOS%20%7C%20Windows-4ADE80?style=for-the-badge)](#배포용-바이너리)
-
-[![Version](https://img.shields.io/badge/version-0.2.0-8B5CF6?style=flat-square)](pyproject.toml)
-[![pytest](https://img.shields.io/badge/pytest-74%20passed-22C55E?style=flat-square)](#테스트와-검증)
-[![cargo test](https://img.shields.io/badge/cargo%20test-12%20%2B%2020%20passed-22C55E?style=flat-square)](#테스트와-검증)
-[![Rules](https://img.shields.io/badge/Sigma%20rules-24%20%2B%20R16%20reserved-FBBF24?style=flat-square)](#탐지-룰)
-[![HITL](https://img.shields.io/badge/Destructive%20response-HITL%20required-EF4444?style=flat-square)](SECURITY.md)
-[![Local](https://img.shields.io/badge/Network-127.0.0.1%20only%20%C2%B7%20no%20telemetry-0EA5E9?style=flat-square)](#보안법무-및-운영-경계-고지)
-
-<br/>
 
 [아키텍처](#아키텍처) · [엔진 동작](#엔진-동작) · [저장소 구조](#저장소-구조) · [핵심 기능](#핵심-기능) · [빠른 시작](#빠른-시작) · [화면 미리보기](#화면-미리보기) · [로드맵](#현재-범위와-로드맵) · [기여하기](#기여하기)
 
@@ -78,10 +59,6 @@ flowchart LR
         DEC["1계층 디셉션 센서<br/>127.0.0.1:8780"]
     end
 
-    subgraph PC["개인 · 소상공인 PC"]
-        LL["유출장부<br/>127.0.0.1:8765<br/>온디바이스 저장"]
-    end
-
     WAS -- "로그 단방향 복제" --> NORM
     CLD -- "로그 단방향 복제" --> NORM
     K8S -- "로그 단방향 복제" --> NORM
@@ -92,6 +69,8 @@ flowchart LR
     DASH --> HUMAN
     OUT -. "조직의 수집 에이전트가 읽음" .-> SIEM["Wazuh · Elastic<br/>(조직 운영)"]
 ```
+
+> 유출장부(LeakLedger)는 위 흐름과 분리되어, 개인·소상공인 PC에서 `127.0.0.1:8765`로 완전히 단독 실행되며 외부로 데이터를 전송하지 않습니다.
 
 **왜 서비스 서버에 직접 올리지 않기를 권장하나**
 
@@ -486,17 +465,23 @@ python3 tools/security_static_check.py
 
 <table>
   <tr>
-    <td width="50%" align="center"><img src="docs/assets/01-leakledger-tab1.png" alt="유출장부 — 유출 건 등록·목록"/><br/><sub>유출장부 · 등록·목록과 조치 체크리스트</sub></td>
-    <td width="50%" align="center"><img src="docs/assets/02-leakledger-tab2.png" alt="유출장부 — S1·S2·S3 공식 대응 가이드"/><br/><sub>유출장부 · S1·S2·S3 공식 대응 가이드</sub></td>
-  </tr>
-  <tr>
-    <td width="50%" align="center"><img src="docs/assets/03-leakledger-tab3.png" alt="유출장부 — 영세기업 문답형 체크리스트"/><br/><sub>유출장부 · 영세기업 문답형 체크리스트</sub></td>
-    <td width="50%" align="center"><img src="docs/assets/04-leakledger-tab4.png" alt="유출장부 — 내보내기"/><br/><sub>유출장부 · 내보내기</sub></td>
-  </tr>
-  <tr>
-    <td colspan="2" align="center"><img src="docs/assets/05-artex-shield-dashboard.png" alt="ARTEX Shield 로컬 대시보드" width="80%"/><br/><sub>ARTEX Shield · 로컬 대시보드 (검증 체크 · 탐지 경보 · HITL 표시 · 6단계 피해규모 추정)</sub></td>
+    <td width="50%" align="center" valign="top"><img src="docs/assets/01-leakledger-tab1.png" alt="유출장부 — 유출 건 등록·목록"/><br/><sub>유출장부 · 등록·목록과 조치 체크리스트</sub></td>
+    <td width="50%" align="center" valign="top"><img src="docs/assets/05-artex-shield-dashboard.png" alt="ARTEX Shield 로컬 대시보드"/><br/><sub>ARTEX Shield · 로컬 대시보드 (검증 체크 · 탐지 경보 · HITL 표시 · 6단계 피해규모 추정)</sub></td>
   </tr>
 </table>
+
+<details>
+<summary>유출장부 세부 탭 더 보기 (가이드 · 체크리스트 · 내보내기)</summary>
+
+<table>
+  <tr>
+    <td width="33%" align="center" valign="top"><img src="docs/assets/02-leakledger-tab2.png" alt="유출장부 — S1·S2·S3 공식 대응 가이드"/><br/><sub>유출장부 · S1·S2·S3 공식 대응 가이드</sub></td>
+    <td width="33%" align="center" valign="top"><img src="docs/assets/03-leakledger-tab3.png" alt="유출장부 — 영세기업 문답형 체크리스트"/><br/><sub>유출장부 · 영세기업 문답형 체크리스트</sub></td>
+    <td width="33%" align="center" valign="top"><img src="docs/assets/04-leakledger-tab4.png" alt="유출장부 — 내보내기"/><br/><sub>유출장부 · 내보내기</sub></td>
+  </tr>
+</table>
+
+</details>
 
 > 화면은 모두 합성 데이터로 캡처했습니다. 이미지 파일은 저장소의 `docs/assets/`에 함께 넣어야 표시됩니다.
 
