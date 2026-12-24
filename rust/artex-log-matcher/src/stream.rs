@@ -635,7 +635,11 @@ impl StreamEngine {
         if ev.get("event_type").is_none() {
             if ev.get("output_fields").is_some() && (ev.get("rule").is_some() || ev.get("priority").is_some()) {
                 self.stats.unrecognized_falco += 1;
-            } else if ev.get("httpStatus").is_some() || (ev.get("requestId").is_some() && ev.get("path").is_some()) || (ev.get("deploymentId").is_some() && ev.get("message").is_some()) {
+            } else if ev.get("httpStatus").is_some()
+                || ev.get("http_status").is_some()
+                || ((ev.get("requestId").is_some() || ev.get("request_id").is_some()) && ev.get("path").is_some())
+                || ((ev.get("deploymentId").is_some() || ev.get("deployment_id").is_some()) && ev.get("message").is_some())
+            {
                 self.stats.unrecognized_railway += 1;
             }
         }
@@ -2182,6 +2186,7 @@ mod tests {
         eng.ingest_line(br#"{"rule":"Read sensitive file","priority":"Critical","output_fields":{"proc.cmdline":"cat /etc/shadow"}}"#, now, &mut sink);
         eng.ingest_line(br#"type=SYSCALL msg=audit(1735084800.100:1): arch=c000003e syscall=59"#, now, &mut sink);
         eng.ingest_line(br#"{"timestamp":"2026-12-25T00:00:00Z","httpStatus":404,"path":"/admin","requestId":"req-1"}"#, now, &mut sink);
+        eng.ingest_line(br#"{"timestamp":"2026-12-25T00:00:00Z","http_status":404,"path":"/admin","request_id":"req-2"}"#, now, &mut sink);
         let warns = eng.schema_warnings();
         assert_eq!(warns.len(), 3);
         assert!(warns.iter().any(|w| w.contains("--preset falco")));
