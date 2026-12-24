@@ -1,6 +1,6 @@
 [package]
 name = "leakledger-rs"
-version = "0.2.0"
+version = "0.3.0"
 edition = "2021"
 description = "유출장부(LeakLedger) 개인·소상공인용 온디바이스 개인정보 유출 대응 원장 — 순수 Rust 단일 바이너리 (std 전용, 외부 크레이트 0건)"
 license = "Apache-2.0"

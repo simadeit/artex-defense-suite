@@ -15,7 +15,7 @@
 > [!NOTE]
 > **원칙:** "AI는 AI로 맞선다" — 엔진과 일반 행위 룰은 오픈소스로 공개하고, 조직별 세부 임계치·실제 미끼 경로·내부 예외 목록은 비공개로 분리합니다.
 >
-> **상태:** 로컬 제품화 MVP `v0.2.0` (Apache-2.0 초안 — `[외부 변호사 최종 확인 필요]`, 외부 공개 전 법무·승인 게이트 대상)
+> **상태:** 로컬 제품화 MVP `v0.3.0` (Apache-2.0 초안 — `[외부 변호사 최종 확인 필요]`, 외부 공개 전 법무·승인 게이트 대상)
 
 ---
 
@@ -145,7 +145,7 @@ artex-defense-suite/
 ├── README.md · README.en.md        # 한국어 · 영문 안내
 ├── LICENSE · NOTICE                # Apache-2.0 및 출처·운영 경계 고지
 ├── SECURITY.md                     # 허용 사용 범위, 취약점 제보, 민감정보·로그 보관 원칙
-├── pyproject.toml                  # Python 패키지 정의 (v0.2.0, 런타임 의존성 0건)
+├── pyproject.toml                  # Python 패키지 정의 (v0.3.0, 런타임 의존성 0건)
 │
 ├── leakledger/                     # 📒 유출장부 — Python 레퍼런스 구현
 │   ├── cli.py                      #   add · list · check · export · guide · smallbiz · serve
@@ -257,7 +257,7 @@ artex-defense-suite/
 | | `artex-log-matcher` | `leakledger-rs` |
 |---|---|---|
 | 역할 | 24종 Sigma 룰 매칭, `CORR-R16` 상관, `requires_hitl` 강제, ECS/Wazuh JSONL 출력 | 유출장부 CLI + 로컬 웹 UI |
-| 버전 | `0.2.0` | `0.2.0` |
+| 버전 | `0.3.0` | `0.3.0` |
 | 배포 크기 (Linux 빌드) | 719,824 bytes (약 0.72 MB) | 약 0.69 MB |
 | 단위 테스트 | `cargo test --offline` 12건 통과 | `cargo test --offline` 20건 통과 |
 | 동등성 검증 | `pytest tests/test_rust_matcher.py` | `pytest tests/test_rust_leakledger.py` |
@@ -518,7 +518,8 @@ python3 tools/security_static_check.py
 | | 원본 로그 정규화 어댑터 (CloudTrail·Azure·GCP / K8s Audit·레지스트리 / 웹 Combined) | ✅ 구현 |
 | | Rust 단일 바이너리 2종, 3개 OS CI, Draft Release + SHA-256 체크섬 | ✅ 구현 (Draft) |
 | | Apache-2.0 초안 확정, 저장소 공개 전환 | ⏳ `[외부 변호사 최종 확인 필요]` · 승인 대기 |
-| **v0.3.0+ (2단계 이후)** | AD·Windows 보안 로그(R24)용 정규화 어댑터 | 🗓️ 후속 범위 |
+| **v0.3.0 (2단계)** | ARTEX Shield 실시간 방어: Rust Zero-Dep 실시간 스트리밍 코어, Falco·auditd·Railway 파서, `watch`/`serve` CLI, Opt-in 마스킹 웹훅, SSE 라이브 대시보드 | ✅ 구현 (제3자 UI/UX QA·레드팀 검증 통과) |
+| **후속 (2단계 이후)** | AD·Windows 보안 로그(R24)용 정규화 어댑터 | 🗓️ 후속 범위 |
 | | 다중 이벤트 시간 상관 고도화 | 🗓️ 후속 범위 |
 | | O8 · S4 영세기업 30분 읽기 전용 보안 점검 | 🗓️ 파일럿 다음 순위 (계획) |
 | | 호스트 측 수집 연계 (auditd/FIM 등) 및 SIEM 연동 실환경 검증 | 🗓️ 검토 단계 — 현재는 ECS/Wazuh 로컬 파일 형식 검증만 완료 |

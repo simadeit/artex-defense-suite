@@ -15,7 +15,7 @@ English · [한국어](README.md)
 > [!NOTE]
 > **Principle:** "Fight AI with AI" — Open-source the defense engine and general behavioral rules while keeping organization-specific thresholds, decoy paths, and internal allowlists strictly private.
 >
-> **Status:** Local Productization MVP `v0.2.0` (Apache-2.0 Draft — `[외부 변호사 최종 확인 필요]`; kept local until legal and owner approval gates are cleared).
+> **Status:** Local Productization MVP `v0.3.0` (Apache-2.0 Draft — `[외부 변호사 최종 확인 필요]`; kept local until legal and owner approval gates are cleared).
 
 ---
 
@@ -145,7 +145,7 @@ artex-defense-suite/
 ├── README.md · README.en.md        # Korean · English guides
 ├── LICENSE · NOTICE                # Apache-2.0 and attribution / operating boundary notices
 ├── SECURITY.md                     # Allowed use, vulnerability reporting, sensitive data and log retention
-├── pyproject.toml                  # Python package definition (v0.2.0, zero runtime dependencies)
+├── pyproject.toml                  # Python package definition (v0.3.0, zero runtime dependencies)
 │
 ├── leakledger/                     # 📒 LeakLedger — Python reference implementation
 │   ├── cli.py                      #   add · list · check · export · guide · smallbiz · serve
@@ -257,7 +257,7 @@ The two core engines were ported using **only the Rust standard library**. Both 
 | | `artex-log-matcher` | `leakledger-rs` |
 |---|---|---|
 | Role | Matching 24 Sigma rules, `CORR-R16` correlation, enforcing `requires_hitl`, ECS/Wazuh JSONL output | LeakLedger CLI + local web UI |
-| Version | `0.2.0` | `0.2.0` |
+| Version | `0.3.0` | `0.3.0` |
 | Binary size (Linux build) | 719,824 bytes (about 0.72 MB) | about 0.69 MB |
 | Unit tests | `cargo test --offline`: 12 passed | `cargo test --offline`: 20 passed |
 | Parity checks | `pytest tests/test_rust_matcher.py` | `pytest tests/test_rust_leakledger.py` |
@@ -508,7 +508,8 @@ python3 tools/security_static_check.py
 | | Raw log normalization adapter (CloudTrail·Azure·GCP / K8s Audit·registry / web Combined) | ✅ Implemented |
 | | Two Rust single binaries, 3-OS CI, Draft Release + SHA-256 checksums | ✅ Implemented (Draft) |
 | | Finalizing the Apache-2.0 draft, switching the repository to public | ⏳ `[외부 변호사 최종 확인 필요]` · awaiting approval |
-| **v0.3.0+ (Phase 2 onward)** | Normalization adapter for AD/Windows security logs (R24) | 🗓️ Future work |
+| **v0.3.0 (Phase 2)** | ARTEX Shield real-time defense: Rust zero-dependency real-time streaming core, Falco/auditd/Railway parsers, `watch`/`serve` CLI, opt-in masked webhook, live SSE dashboard | ✅ Implemented (third-party UI/UX QA and red-team verification passed) |
+| **Later (after Phase 2)** | Normalization adapter for AD/Windows security logs (R24) | 🗓️ Future work |
 | | Richer multi-event time correlation | 🗓️ Future work |
 | | O8 · S4: 30-minute read-only security check for small businesses | 🗓️ Next after the pilot (planned) |
 | | Host-side collection integration (auditd/FIM, etc.) and real-environment SIEM validation | 🗓️ Under review — only the ECS/Wazuh local file format is validated today |
