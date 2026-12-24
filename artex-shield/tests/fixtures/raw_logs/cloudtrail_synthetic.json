@@ -1,0 +1,281 @@
+{
+ "Records": [
+  {
+   "eventVersion": "1.08",
+   "eventTime": "2026-12-24T04:00:00Z",
+   "eventSource": "ssm.amazonaws.com",
+   "eventName": "SendCommand",
+   "awsRegion": "ap-northeast-2",
+   "sourceIPAddress": "203.0.113.40",
+   "userIdentity": {
+    "type": "IAMUser",
+    "arn": "arn:aws:iam::111122223333:user/lab-actor-a",
+    "userName": "lab-actor-a"
+   },
+   "recipientAccountId": "111122223333",
+   "requestParameters": {
+    "instanceIds": [
+     "i-lab0000000000001"
+    ],
+    "documentName": "AWS-RunShellScript",
+    "parameters": {
+     "commands": [
+      "id"
+     ],
+     "token": "SYNTHETIC-TOKEN-VALUE"
+    }
+   }
+  },
+  {
+   "eventVersion": "1.08",
+   "eventTime": "2026-12-24T04:00:05Z",
+   "eventSource": "ssm.amazonaws.com",
+   "eventName": "SendCommand",
+   "awsRegion": "ap-northeast-2",
+   "sourceIPAddress": "192.0.2.10",
+   "userIdentity": {
+    "type": "IAMUser",
+    "arn": "arn:aws:iam::111122223333:user/patch-automation",
+    "userName": "patch-automation"
+   },
+   "recipientAccountId": "111122223333",
+   "requestParameters": {
+    "instanceIds": [
+     "i-lab0000000000002"
+    ],
+    "documentName": "AWS-RunPatchBaseline"
+   }
+  },
+  {
+   "eventVersion": "1.08",
+   "eventTime": "2026-12-24T04:01:00Z",
+   "eventSource": "ssm.amazonaws.com",
+   "eventName": "SendCommand",
+   "awsRegion": "ap-northeast-2",
+   "sourceIPAddress": "203.0.113.42",
+   "userIdentity": {
+    "type": "IAMUser",
+    "arn": "arn:aws:iam::111122223333:user/lab-actor-b",
+    "userName": "lab-actor-b"
+   },
+   "recipientAccountId": "111122223333",
+   "requestParameters": {
+    "instanceIds": [
+     "i-lab0000000000011"
+    ]
+   }
+  },
+  {
+   "eventVersion": "1.08",
+   "eventTime": "2026-12-24T04:01:01Z",
+   "eventSource": "ssm.amazonaws.com",
+   "eventName": "SendCommand",
+   "awsRegion": "ap-northeast-2",
+   "sourceIPAddress": "203.0.113.42",
+   "userIdentity": {
+    "type": "IAMUser",
+    "arn": "arn:aws:iam::111122223333:user/lab-actor-b",
+    "userName": "lab-actor-b"
+   },
+   "recipientAccountId": "111122223333",
+   "requestParameters": {
+    "instanceIds": [
+     "i-lab0000000000012"
+    ]
+   }
+  },
+  {
+   "eventVersion": "1.08",
+   "eventTime": "2026-12-24T04:01:02Z",
+   "eventSource": "ssm.amazonaws.com",
+   "eventName": "SendCommand",
+   "awsRegion": "ap-northeast-2",
+   "sourceIPAddress": "203.0.113.42",
+   "userIdentity": {
+    "type": "IAMUser",
+    "arn": "arn:aws:iam::111122223333:user/lab-actor-b",
+    "userName": "lab-actor-b"
+   },
+   "recipientAccountId": "111122223333",
+   "requestParameters": {
+    "instanceIds": [
+     "i-lab0000000000013"
+    ]
+   }
+  },
+  {
+   "eventVersion": "1.08",
+   "eventTime": "2026-12-24T04:01:03Z",
+   "eventSource": "ssm.amazonaws.com",
+   "eventName": "SendCommand",
+   "awsRegion": "ap-northeast-2",
+   "sourceIPAddress": "203.0.113.42",
+   "userIdentity": {
+    "type": "IAMUser",
+    "arn": "arn:aws:iam::111122223333:user/lab-actor-b",
+    "userName": "lab-actor-b"
+   },
+   "recipientAccountId": "111122223333",
+   "requestParameters": {
+    "instanceIds": [
+     "i-lab0000000000013"
+    ]
+   }
+  },
+  {
+   "eventVersion": "1.08",
+   "eventTime": "2026-12-24T04:02:00Z",
+   "eventSource": "ec2.amazonaws.com",
+   "eventName": "DescribeInstances",
+   "awsRegion": "ap-northeast-2",
+   "sourceIPAddress": "192.0.2.13",
+   "userIdentity": {
+    "type": "IAMUser",
+    "arn": "arn:aws:iam::111122223333:user/lab-reader",
+    "userName": "lab-reader"
+   },
+   "recipientAccountId": "111122223333"
+  },
+  {
+   "eventVersion": "1.08",
+   "eventTime": "2026-12-24T04:02:01Z",
+   "eventSource": "s3.amazonaws.com",
+   "eventName": "ListBuckets",
+   "awsRegion": "ap-northeast-2",
+   "sourceIPAddress": "192.0.2.13",
+   "userIdentity": {
+    "type": "IAMUser",
+    "arn": "arn:aws:iam::111122223333:user/lab-reader",
+    "userName": "lab-reader"
+   },
+   "recipientAccountId": "111122223333"
+  },
+  {
+   "eventVersion": "1.08",
+   "eventTime": "2026-12-24T04:02:02Z",
+   "eventSource": "ec2.amazonaws.com",
+   "eventName": "GetObject",
+   "awsRegion": "ap-northeast-2",
+   "sourceIPAddress": "192.0.2.13",
+   "userIdentity": {
+    "type": "IAMUser",
+    "arn": "arn:aws:iam::111122223333:user/lab-reader",
+    "userName": "lab-reader"
+   },
+   "recipientAccountId": "111122223333"
+  },
+  {
+   "eventVersion": "1.08",
+   "eventTime": "2026-12-24T04:02:03Z",
+   "eventSource": "iam.amazonaws.com",
+   "eventName": "ListRoles",
+   "awsRegion": "ap-northeast-2",
+   "sourceIPAddress": "192.0.2.13",
+   "userIdentity": {
+    "type": "IAMUser",
+    "arn": "arn:aws:iam::111122223333:user/lab-reader",
+    "userName": "lab-reader"
+   },
+   "recipientAccountId": "111122223333"
+  },
+  {
+   "eventVersion": "1.08",
+   "eventTime": "2026-12-24T04:02:04Z",
+   "eventSource": "ec2.amazonaws.com",
+   "eventName": "DescribeSecurityGroups",
+   "awsRegion": "ap-northeast-2",
+   "sourceIPAddress": "192.0.2.13",
+   "userIdentity": {
+    "type": "IAMUser",
+    "arn": "arn:aws:iam::111122223333:user/lab-reader",
+    "userName": "lab-reader"
+   },
+   "recipientAccountId": "111122223333"
+  },
+  {
+   "eventVersion": "1.08",
+   "eventTime": "2026-12-24T04:03:01Z",
+   "eventSource": "iam.amazonaws.com",
+   "eventName": "CreateUser",
+   "awsRegion": "ap-northeast-2",
+   "sourceIPAddress": "203.0.113.43",
+   "userIdentity": {
+    "type": "IAMUser",
+    "arn": "arn:aws:iam::111122223333:user/lab-actor-c",
+    "userName": "lab-actor-c"
+   },
+   "recipientAccountId": "111122223333"
+  },
+  {
+   "eventVersion": "1.08",
+   "eventTime": "2026-12-24T04:03:02Z",
+   "eventSource": "iam.amazonaws.com",
+   "eventName": "CreateLoginProfile",
+   "awsRegion": "ap-northeast-2",
+   "sourceIPAddress": "203.0.113.43",
+   "userIdentity": {
+    "type": "IAMUser",
+    "arn": "arn:aws:iam::111122223333:user/lab-actor-c",
+    "userName": "lab-actor-c"
+   },
+   "recipientAccountId": "111122223333"
+  },
+  {
+   "eventVersion": "1.08",
+   "eventTime": "2026-12-24T04:03:00Z",
+   "eventSource": "iam.amazonaws.com",
+   "eventName": "CreateAccessKey",
+   "awsRegion": "ap-northeast-2",
+   "sourceIPAddress": "203.0.113.43",
+   "userIdentity": {
+    "type": "IAMUser",
+    "arn": "arn:aws:iam::111122223333:user/lab-actor-c",
+    "userName": "lab-actor-c"
+   },
+   "recipientAccountId": "111122223333"
+  },
+  {
+   "eventVersion": "1.08",
+   "eventTime": "2026-12-24T04:04:00Z",
+   "eventSource": "signin.amazonaws.com",
+   "eventName": "ConsoleLogin",
+   "awsRegion": "ap-northeast-2",
+   "sourceIPAddress": "192.0.2.14",
+   "userIdentity": {
+    "type": "IAMUser",
+    "arn": "arn:aws:iam::111122223333:user/lab-user",
+    "userName": "lab-user"
+   },
+   "recipientAccountId": "111122223333"
+  },
+  {
+   "operationName": "Microsoft.Compute/virtualMachines/runCommand/action",
+   "eventTimestamp": "2026-12-24T04:05:00Z",
+   "callerIpAddress": "203.0.113.41",
+   "resourceId": "/subscriptions/lab/resourceGroups/rg-lab/providers/Microsoft.Compute/virtualMachines/vm-lab-02",
+   "identity": {
+    "claims": {
+     "http://schemas.xmlsoap.org/ws/2005/05/identity/claims/name": "azure-lab-actor@example.invalid"
+    }
+   }
+  },
+  {
+   "protoPayload": {
+    "@type": "type.googleapis.com/google.cloud.audit.AuditLog",
+    "serviceName": "osconfig.googleapis.com",
+    "methodName": "google.cloud.osconfig.v1.OsConfigService.ExecutePatchJob",
+    "resourceName": "projects/lab-proj/patchJobs/job-lab-1",
+    "authenticationInfo": {
+     "principalEmail": "gcp-lab-actor@example.invalid"
+    },
+    "requestMetadata": {
+     "callerIp": "203.0.113.44"
+    }
+   },
+   "timestamp": "2026-12-24T04:06:00Z",
+   "resource": {
+    "type": "osconfig"
+   }
+  }
+ ]
+}

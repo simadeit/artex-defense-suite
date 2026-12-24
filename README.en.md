@@ -32,7 +32,7 @@ bash artex-shield/forensics/collect_triage.sh --dry-run
 - Neither `smallbiz_qa.py` nor `damage_estimator.py` calculates regulatory fines or monetary damages. Outputs are not legal advice.
 - Layer-1 deception strictly performs detection, alerting, and 4KB-truncated metadata-only JSONL logging (no hack-back, no tarpit, no interactive command emulation).
 - **Limits of results:** Results are estimates, may contain parsing errors and false positives/negatives, are not official evidence for litigation, dispute mediation, or regulatory reporting, and are not legal or loss-adjusting advice. This tool does not determine statutory reporting obligations. If translations differ, the English `LICENSE` controls.
-- **Deception logs:** Layer-1 deception logs include the source IP (`src_ip`). Raw request bodies are not stored; only the length (capped at 4KB) and SHA-256 hash metadata are recorded, and sensitive query parameters are masked. See `SECURITY.md` for log retention/destruction (Personal Information Protection Act Art. 21) and the legal basis for disclosure to investigative authorities or KISA. `[외부 변호사 최종 확인 필요]`
+- **Deception logs:** In Layer-1 deception logs and the deception server access log, the source IP (`src_ip`) is anonymized by default as a salted SHA-256 short hash (`anon:<16hex>`) using a per-process ephemeral salt. Recording the raw IP is allowed only when the operator explicitly opts in (`deception --record-raw-src-ip` or `ARTEX_DECEPTION_RECORD_RAW_SRC_IP=1`). Raw request bodies are not stored; only the length (capped at 4KB) and SHA-256 hash metadata are recorded, and sensitive query parameters are masked. See `SECURITY.md` for log retention/destruction (Personal Information Protection Act Art. 21) and the legal basis for disclosure to investigative authorities or KISA. `[외부 변호사 최종 확인 필요]`
 
 ## 5. Phase 2: Packaging, CLI, Local Web UI, Sandbox Lab
 
@@ -137,3 +137,34 @@ Note: releases are currently drafts in a private repository, so only users with 
 - Events that the normalization step marks as approved work (`approved: "true"`) are excluded. Organization-specific thresholds and exception lists (approved principals, response-size ratios, URI counts) are not placed in the public rules; each organization manages them in private configuration or normalization.
 - All new rules are `status: experimental`, should run in shadow mode for at least two weeks before promotion, and any destructive response requires HITL approval.
 - Synthetic test events: `artex-shield/tests/fixtures/r22_r25_synthetic_events.jsonl`. Verification: `pytest tests/test_rules_r22_r25.py` (includes Python/Rust parity).
+
+## 10. Raw Log Normalization Adapter (`normalize`)
+
+`artex-shield/engine/normalize.py` converts raw logs into the normalized JSONL schema that `detector.py` and the Rust `artex-log-matcher` read directly (`event_type`, `approved`, `timestamp`, `actor`, `target`, `src_ip`, `host`, `source_format`). It uses only the Python 3.11+ standard library, with no external dependencies and no network calls.
+
+| Input (`--format`) | Raw log | Main `event_type` values produced |
+|---|---|---|
+| `cloudtrail` | AWS CloudTrail JSON (`Records`, array, or JSONL), Azure Activity Log / GCP Audit Log records | `cloud_remote_command`, `cloud_remote_command_fanout` (R22), `cloud_api` (R09, R12) |
+| `k8s-audit` | Kubernetes Audit JSON (`EventList`, `Event`, JSONL), private registry audit records (JSONL) | `kubelet_unauth_exec`, `registry_bulk_pull`, `registry_tag_overwrite` (R23) |
+| `web-access` | Nginx/Apache Combined Log Format (Common Log Format accepted) | `sqli_response_spike`, `uri_enumeration_burst` (R25), `web_access` (R03, R06) |
+| `auto` (default) | Detects the format from file content | |
+
+```bash
+python3 -m artex_shield normalize --input cloudtrail.json --out normalized.jsonl
+python3 -m artex_shield normalize --input k8s_audit.jsonl web.log --out normalized.jsonl \
+  --approved-actor "arn:aws:iam::111122223333:user/patch-automation" --approved-src-ip 192.0.2.10
+python3 -m artex_shield detect --logs normalized.jsonl --ecs
+rust/artex-log-matcher/target/release/artex-log-matcher match --rules artex-shield/rules/sigma \
+  --events normalized.jsonl --out alerts.json
+```
+
+- **Approval default:** `approved` defaults to `"false"` and becomes `"true"` only when the user passes an `--approved-actor` / `--approved-src-ip` allowlist and the value matches. An `approved` field inside the raw log is not trusted.
+- **Masking:** sensitive values such as `token`, `password`, `api_key`, `secret`, and `auth` in paths, query strings, and request parameters are replaced with `[REDACTED]`.
+- **Aggregation defaults:** fan-out target count, bulk pull count, SQLi response spike ratio, and URI enumeration count/window defaults are public example starting values (`[가정]`) and can be changed with options such as `--fanout-min-targets`. Keep real organization thresholds in private configuration.
+- **Scope:** an adapter for AD/Windows security logs (R24) and richer multi-event time correlation are future work.
+- Synthetic raw log samples (fully fictional, RFC 5737 IPs): `artex-shield/tests/fixtures/raw_logs/`. Verification: `pytest tests/test_normalize_adapter.py` (includes Python/Rust parity on normalized output).
+
+## 11. Open Source Operating Boundary Notice
+
+- This repository distributes open source code that users run locally or in their own environment. The project distributor does not collect or receive users' logs, IP addresses, or personal information, and the tools do not send data externally.
+- Compliance with personal information processing, log retention periods, and reporting or disclosure obligations toward investigative authorities or KISA in real operations is the responsibility of the final operator (the party that installs and runs the tools). These tools are not legal advice and do not automatically determine statutory reporting obligations. `[외부 변호사 최종 확인 필요]`

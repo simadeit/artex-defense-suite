@@ -46,7 +46,7 @@ bash artex-shield/forensics/collect_triage.sh --dry-run
 - **1계층 디셉션 경계:** 가짜 경로 탐지·경보·JSONL 로깅(4KB 절단·메타데이터 전용)만 수행하며 역공격·타르핏·명령 실행형 미끼를 금지합니다.
 - **결과의 한계:** 본 도구의 결과는 추정치이며 파싱 오류·오탐/미탐이 있을 수 있고, 소송·분쟁조정·신고에 쓸 수 있는 공식 증빙을 보장하지 않습니다. 법률 자문이나 손해사정 자문이 아니며, 법정 신고 의무 여부를 판단하지 않습니다.
 - **번역 우선순위:** 한국어 번역과 영문 원문이 다를 경우 영문 `LICENSE`가 우선합니다.
-- **디셉션 로그:** 1계층 디셉션 로그에는 접속 출발지 IP(`src_ip`)가 포함됩니다. 요청 바디 원문은 저장하지 않고 4KB 상한 기준 길이·SHA-256 해시 메타데이터만 기록하며, 쿼리스트링의 민감 파라미터 값은 마스킹합니다. 로그 보관·파기(개인정보 보호법 제21조)와 수사기관·KISA 제공 근거는 `SECURITY.md`를 참고하십시오. `[외부 변호사 최종 확인 필요]`
+- **디셉션 로그:** 1계층 디셉션 로그와 디셉션 서버 접근 로그의 접속 출발지 IP(`src_ip`)는 기본적으로 프로세스별 임시 솔트 기반 SHA-256 단축 해시(`anon:<16hex>`)로 익명화해 기록합니다. 원문 IP 기록은 운영자가 명시적으로 선택할 때(`deception --record-raw-src-ip` 또는 환경변수 `ARTEX_DECEPTION_RECORD_RAW_SRC_IP=1`)만 허용됩니다. 요청 바디 원문은 저장하지 않고 4KB 상한 기준 길이·SHA-256 해시 메타데이터만 기록하며, 쿼리스트링의 민감 파라미터 값은 마스킹합니다. 로그 보관·파기(개인정보 보호법 제21조)와 수사기관·KISA 제공 근거는 `SECURITY.md`를 참고하십시오. `[외부 변호사 최종 확인 필요]`
 
 ## 5. 2단계: 패키지·CLI·로컬 웹 UI·샌드박스 랩
 
@@ -202,3 +202,39 @@ Expand-Archive .\leakledger-rs-windows-x86_64.zip
 - `R22~R24`와 `R25`는 정규화 단계에서 승인된 작업으로 판정된 이벤트(`approved: "true"`)를 제외합니다. 승인 주체·응답 크기 배수·URI 개수 같은 조직별 임계치와 예외 목록은 공개 룰에 넣지 않고 각 조직의 비공개 설정·정규화 단계에서 관리합니다.
 - 모든 신규 룰은 `status: experimental`이며 최소 2주 섀도 모드 검증 후 승격하고, 파괴적 대응은 HITL 승인이 필수입니다.
 - 합성 테스트 이벤트: `artex-shield/tests/fixtures/r22_r25_synthetic_events.jsonl` · 검증: `pytest tests/test_rules_r22_r25.py` (Python·Rust 동등성 포함).
+
+## 10. 원본 로그 정규화 어댑터 (`normalize`)
+
+`artex-shield/engine/normalize.py`는 원본 로그를 `detector.py`와 Rust `artex-log-matcher`가 그대로 읽는 정규화 JSONL(`event_type`, `approved`, `timestamp`, `actor`, `target`, `src_ip`, `host`, `source_format`)로 바꿉니다. Python 3.11+ 표준 라이브러리만 사용하며 외부 의존성·네트워크 통신이 없습니다.
+
+| 입력 형식(`--format`) | 원본 로그 | 만들어지는 주요 `event_type` |
+|---|---|---|
+| `cloudtrail` | AWS CloudTrail JSON(`Records`·배열·JSONL), Azure Activity Log·GCP Audit Log 레코드 | `cloud_remote_command`, `cloud_remote_command_fanout`(R22), `cloud_api`(R09·R12) |
+| `k8s-audit` | Kubernetes Audit JSON(`EventList`·`Event`·JSONL), 프라이빗 레지스트리 감사 레코드(JSONL) | `kubelet_unauth_exec`, `registry_bulk_pull`, `registry_tag_overwrite`(R23) |
+| `web-access` | Nginx/Apache Combined Log Format(Common Log Format 포함) | `sqli_response_spike`, `uri_enumeration_burst`(R25), `web_access`(R03·R06) |
+| `auto`(기본) | 파일 내용으로 위 형식을 자동 판별 | |
+
+```bash
+python3 -m artex_shield normalize --input cloudtrail.json --out normalized.jsonl
+python3 -m artex_shield normalize --input k8s_audit.jsonl web.log --out normalized.jsonl \
+  --approved-actor "arn:aws:iam::111122223333:user/patch-automation" --approved-src-ip 192.0.2.10
+python3 -m artex_shield detect --logs normalized.jsonl --ecs
+```
+
+Rust 단일 바이너리로 탐지하려면 정규화 결과를 그대로 넘깁니다.
+
+```bash
+rust/artex-log-matcher/target/release/artex-log-matcher match --rules artex-shield/rules/sigma \
+  --events normalized.jsonl --out alerts.json
+```
+
+- **승인 기본값:** `approved`는 기본 `"false"`이며, 사용자가 `--approved-actor`·`--approved-src-ip` Allowlist를 직접 넘겼고 그 값과 일치할 때만 `"true"`가 됩니다. 원본 로그 안의 `approved` 필드는 신뢰하지 않습니다.
+- **마스킹:** 경로·쿼리스트링·요청 파라미터의 `token`·`password`·`api_key`·`secret`·`auth` 등 민감 값은 `[REDACTED]`로 가립니다.
+- **집계 기준값:** 팬아웃 대상 VM 수, 대량 pull 수, SQLi 응답 급증 배수, URI 열거 고유 수·관찰 창의 기본값은 공개 예시 출발값(`[가정]`)이며 `--fanout-min-targets` 등 옵션으로 바꿀 수 있습니다. 조직별 실제 기준치는 비공개 설정으로 관리하십시오.
+- **범위:** AD·Windows 보안 로그(R24)용 어댑터와 다중 이벤트 시간 상관 고도화는 후속 범위입니다.
+- 합성 원본 로그 샘플(100% 가상, RFC 5737 IP): `artex-shield/tests/fixtures/raw_logs/` · 검증: `pytest tests/test_normalize_adapter.py`(정규화 출력 → Python·Rust 동등 탐지 포함).
+
+## 11. 오픈소스 운영 경계 고지
+
+- 본 저장소는 사용자가 로컬·자체 환경에서 실행하는 오픈소스 코드 배포입니다. 프로젝트 배포자는 사용자의 로그·IP·개인정보를 수집하거나 전송받지 않으며, 도구는 외부로 데이터를 보내지 않습니다.
+- 실제 운영 환경에서의 개인정보 처리, 로그 보관기간, 수사기관·KISA 신고·제공 의무 준수는 최종 운영자(설치 주체)의 책임입니다. 본 도구는 법률 자문이나 법정 신고 의무를 자동으로 판정하는 도구가 아닙니다. `[외부 변호사 최종 확인 필요]`

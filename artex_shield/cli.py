@@ -7,6 +7,7 @@
   lab        로컬 샌드박스 실전 랩(원커맨드 통합 데모)
   dashboard  로컬 탐지 결과·피해추정 웹 대시보드(127.0.0.1 전용)
   export-ecs 경보 JSON → ECS/Wazuh 호환 JSONL
+  normalize  원본 로그(CloudTrail·Kubernetes Audit/레지스트리·웹 Combined) → 정규화 JSONL
 """
 
 from __future__ import annotations
@@ -96,7 +97,12 @@ def cmd_estimate(args: argparse.Namespace) -> int:
 
 
 def cmd_deception(args: argparse.Namespace) -> int:
-    sensor = Layer1DeceptionSensor(config_path=args.config, log_path=args.log, host_name=args.host_name)
+    sensor = Layer1DeceptionSensor(
+        config_path=args.config,
+        log_path=args.log,
+        host_name=args.host_name,
+        record_raw_src_ip=True if args.record_raw_src_ip else None,
+    )
     if args.check_path:
         rec = sensor.handle_request(src_ip="127.0.0.1", method="GET", path=args.check_path, user_agent="cli-check")
         print(json.dumps(rec, ensure_ascii=False, indent=2))
@@ -139,6 +145,33 @@ def cmd_export_ecs(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_normalize(args: argparse.Namespace) -> int:
+    from engine.normalize import NormalizeOptions, normalize_file, write_jsonl
+
+    opts = NormalizeOptions(
+        approved_actors=set(args.approved_actor or []),
+        approved_src_ips=set(args.approved_src_ip or []),
+        host=args.host_name,
+        fanout_min_targets=args.fanout_min_targets,
+        registry_bulk_pull_min=args.registry_bulk_pull_min,
+        sqli_spike_ratio=args.sqli_spike_ratio,
+        uri_enum_min_unique=args.uri_enum_min_unique,
+        uri_enum_window_seconds=args.uri_enum_window_seconds,
+        keep_unmatched=not args.drop_unmatched,
+    )
+    all_events: list[dict[str, Any]] = []
+    summaries = []
+    for p in args.input:
+        res = normalize_file(p, args.format, opts)
+        all_events.extend(res.events)
+        summaries.append({"input": str(p), **res.summary()})
+    write_jsonl(all_events, args.out)
+    if not args.quiet:
+        print(json.dumps({"outputs": len(all_events), "out": args.out or "-", "inputs": summaries}, ensure_ascii=False, indent=2),
+              file=sys.stderr)
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="artex-shield", description="ARTEX-Shield — 기업·보안팀용 오픈소스 방어 코어 CLI")
     p.add_argument("--version", action="version", version=f"artex-shield {__version__}")
@@ -166,6 +199,8 @@ def build_parser() -> argparse.ArgumentParser:
     h.add_argument("--port", type=int, default=8780)
     h.add_argument("--host-name", default="deception-sensor-01")
     h.add_argument("--check-path", default=None, help="서버 없이 경로 1건 판정만 수행")
+    h.add_argument("--record-raw-src-ip", action="store_true",
+                   help="디셉션·접근 로그에 출발지 IP 원문을 기록(명시적 opt-in, 기본은 anon:<16hex> 익명화)")
     h.set_defaults(func=cmd_deception)
 
     l = sub.add_parser("lab", help="로컬 샌드박스 실전 랩 실행")
@@ -184,6 +219,28 @@ def build_parser() -> argparse.ArgumentParser:
     x.add_argument("--rules", default=str(DEFAULT_RULES))
     x.add_argument("--thresholds", default=str(DEFAULT_THRESHOLDS))
     x.set_defaults(func=cmd_export_ecs)
+
+    n = sub.add_parser(
+        "normalize",
+        help="원본 로그(CloudTrail·Kubernetes Audit/레지스트리·웹 Combined) → 정규화 JSONL",
+        description="원본 로그를 detector.py·artex-log-matcher가 읽는 정규화 JSONL로 변환합니다. "
+        "approved는 기본 false이며 --approved-actor/--approved-src-ip Allowlist에 일치할 때만 true입니다. "
+        "민감 쿼리 파라미터 값은 [REDACTED]로 마스킹합니다. 집계 기준값 기본값은 예시 출발값([가정])입니다.",
+    )
+    n.add_argument("--input", nargs="+", required=True, help="원본 로그 파일(복수 가능)")
+    n.add_argument("--format", default="auto", choices=["auto", "cloudtrail", "k8s-audit", "web-access"])
+    n.add_argument("--out", default="-", help="정규화 JSONL 출력 경로(기본: 표준출력)")
+    n.add_argument("--approved-actor", action="append", default=[], help="승인된 작업 주체(여러 번 지정 가능)")
+    n.add_argument("--approved-src-ip", action="append", default=[], help="승인된 출발지 IP(여러 번 지정 가능)")
+    n.add_argument("--host-name", default=None, help="출력 host 필드 고정값")
+    n.add_argument("--fanout-min-targets", type=int, default=3, help="[가정] 원격 명령 팬아웃으로 볼 대상 VM 수")
+    n.add_argument("--registry-bulk-pull-min", type=int, default=20, help="[가정] 대량 pull로 볼 pull 수")
+    n.add_argument("--sqli-spike-ratio", type=float, default=10.0, help="[가정] SQLi 응답 급증 배수(기준 중앙값 대비)")
+    n.add_argument("--uri-enum-min-unique", type=int, default=30, help="[가정] URI 열거로 볼 고유 URI 수")
+    n.add_argument("--uri-enum-window-seconds", type=int, default=600, help="[가정] URI 열거 관찰 창(초)")
+    n.add_argument("--drop-unmatched", action="store_true", help="룰 비대상 일반 이벤트는 출력하지 않음")
+    n.add_argument("--quiet", action="store_true", help="표준오류 요약 생략")
+    n.set_defaults(func=cmd_normalize)
     return p
 
 

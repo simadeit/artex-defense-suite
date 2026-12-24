@@ -4,7 +4,9 @@
 - 외부 설정 파일(config/deception.yaml)에서 가짜 경로를 로드한다(공개 저장소 하드코딩 금지).
 - 단건 적중 시 즉시 404를 반환한다(응답 상태 404 고정, 응답 바디 512바이트 상한).
 - 로그의 path에서는 쿼리스트링을 분리하고 민감 파라미터 값은 마스킹한다.
-- 로그에는 접속 출발지 IP(src_ip)가 포함된다(보관·파기·제공 근거는 SECURITY.md 참고).
+- 로그의 접속 출발지 IP(src_ip)는 기본적으로 프로세스별 임시 솔트 기반 SHA-256 단축 해시(`anon:<16hex>`)로
+  익명화해 기록한다. 원문 IP 기록은 명시적 opt-in(`record_raw_src_ip=True`, CLI `--record-raw-src-ip`)일 때만 허용한다.
+  (IP의 개인정보 해당 여부·보관·파기·제공 근거는 SECURITY.md 참고).
 - 역공격(Hack-back), 느린 응답 타르핏(Tarpit), 명령 실행형 미끼는 절대 포함하지 않는다.
 - 요청 바디는 최대 4KB(4096 bytes)로 절단하고 제어문자 제거 + 구조화 메타데이터만 JSONL에 기록해
   후속 LLM 트리아지 시 프롬프트 인젝션 경로를 차단한다.
@@ -14,7 +16,9 @@ from __future__ import annotations
 
 import hashlib
 import json
+import os
 import re
+import secrets
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any
@@ -29,6 +33,25 @@ SENSITIVE_PARAM_RE = re.compile(
     r"(?i)(^|[?&;\s])([^=&;\s]*(?:token|password|passwd|pwd|secret|auth|session|cookie|key|sig|credential)[^=&;\s]*)=([^&;\s]*)"
 )
 CONTROL_CHARS_RE = re.compile(r"[\x00-\x08\x0b\x0c\x0e-\x1f\x7f]")
+
+# 프로세스별 임시 솔트: 프로세스 시작 시 1회 생성되고 어디에도 저장하지 않는다.
+# 같은 프로세스 안에서는 같은 IP → 같은 익명 ID가 되어 R16 상관 분석이 유지되고,
+# 프로세스가 끝나면 솔트가 사라져 익명 ID에서 원문 IP를 역산·대조하기 어렵다.
+_PROCESS_SALT: bytes = secrets.token_bytes(32)
+ANON_PREFIX = "anon:"
+RAW_SRC_IP_ENV = "ARTEX_DECEPTION_RECORD_RAW_SRC_IP"
+
+
+def anonymize_src_ip(src_ip: str, salt: bytes | None = None) -> str:
+    """출발지 IP를 솔트 기반 SHA-256 단축 해시(`anon:<16hex>`)로 익명화한다."""
+    raw = sanitize_untrusted_text(str(src_ip), 64)
+    digest = hashlib.sha256((salt if salt is not None else _PROCESS_SALT) + b"|" + raw.encode("utf-8")).hexdigest()
+    return f"{ANON_PREFIX}{digest[:16]}"
+
+
+def raw_src_ip_opt_in_from_env() -> bool:
+    """환경변수 ARTEX_DECEPTION_RECORD_RAW_SRC_IP=1 일 때만 원문 IP 기록을 허용한다(명시적 opt-in)."""
+    return os.environ.get(RAW_SRC_IP_ENV) == "1"
 
 
 def sanitize_untrusted_text(text: str, max_len: int = 256) -> str:
@@ -66,6 +89,7 @@ class Layer1DeceptionSensor:
         config_path: str | Path,
         log_path: str | Path,
         host_name: str = "deception-sensor-01",
+        record_raw_src_ip: bool | None = None,
     ) -> None:
         cfg = load_yaml_file(config_path)
         self.decoy_paths: set[str] = {str(p) for p in cfg.get("decoy_paths", [])}
@@ -79,6 +103,16 @@ class Layer1DeceptionSensor:
         self.log_path = Path(log_path)
         self.log_path.parent.mkdir(parents=True, exist_ok=True)
         self.host_name = host_name
+        # 기본값: 익명화. None이면 환경변수 opt-in 여부만 확인하고, 기본은 False.
+        self.record_raw_src_ip: bool = (
+            raw_src_ip_opt_in_from_env() if record_raw_src_ip is None else bool(record_raw_src_ip)
+        )
+
+    def format_src_ip(self, src_ip: str) -> str:
+        """로그에 기록할 출발지 식별자. 기본은 익명화, opt-in 시에만 원문."""
+        if self.record_raw_src_ip:
+            return sanitize_untrusted_text(str(src_ip), 64)
+        return anonymize_src_ip(src_ip)
 
     def handle_request(
         self,
@@ -101,7 +135,8 @@ class Layer1DeceptionSensor:
             "event_type": "deception_hit" if is_hit else "deception_miss",
             "rule_slot": "R16",
             "host": self.host_name,
-            "src_ip": sanitize_untrusted_text(src_ip, 64),
+            "src_ip": self.format_src_ip(src_ip),
+            "src_ip_anonymized": not self.record_raw_src_ip,
             "method": sanitize_untrusted_text(method.upper(), 16),
             # 쿼리스트링은 path에서 분리하고, 분리된 쿼리는 민감 파라미터 값을 마스킹해 기록
             "path": sanitize_untrusted_text(path_only, 256),

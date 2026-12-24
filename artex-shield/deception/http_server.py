@@ -81,7 +81,8 @@ class DeceptionHTTPServer:
                     "timestamp": datetime.now(KST).isoformat(timespec="milliseconds"),
                     "event_type": "web_access",
                     "host": outer.sensor.host_name,
-                    "src_ip": self.client_address[0],
+                    # 접근 로그도 디셉션 로그와 같은 기준(기본 익명화)으로 기록해 R16 상관을 유지한다.
+                    "src_ip": outer.sensor.format_src_ip(self.client_address[0]),
                     "method": self.command,
                     "path": sanitize_untrusted_text(path_only, 256),
                     "query": sanitize_untrusted_text(mask_sensitive_params(split.query), 256),

@@ -26,7 +26,9 @@ from engine.detector import SigmaDetector  # noqa: E402
 
 def build_synthetic_scenarios(deception_hit_event: dict[str, Any]) -> tuple[list[dict[str, Any]], list[str]]:
     """8개 합성 공격 시나리오(기대 탐지 룰 ID 포함)를 생성한다."""
-    attacker_ip = "198.51.100.77"  # RFC 5737 문서화 전용 테스트 IP
+    # 디셉션 로그의 src_ip는 기본 익명화(`anon:<16hex>`)되므로, 합성 시나리오도 같은 출발지 식별자를 써서
+    # R16↔R03/R06/R21 상관(CORR-R16)을 검증한다. 원문 IP 기록(opt-in) 시에는 원문 그대로 이어진다.
+    attacker_ip = str(deception_hit_event.get("src_ip") or "198.51.100.77")  # 원문 기준값은 RFC 5737 문서화 전용 IP
     events: list[dict[str, Any]] = []
 
     # 시나리오 1 (R06): 자동화 스캐너 UA
