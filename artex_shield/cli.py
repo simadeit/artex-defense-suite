@@ -221,6 +221,12 @@ def cmd_watch(args: argparse.Namespace) -> int:
             out_fh.close()
 
     if not args.quiet:
+        if summary.processed == 0:
+            print(
+                "[watch] 안내: 입력된 로그가 0줄입니다. 파일 경로 또는 파이프 입력을 확인하세요. "
+                "(샘플 실행: cat samples/falco_events.jsonl | python3 -m artex_shield watch --preset falco --dry-run)",
+                file=sys.stderr,
+            )
         print(
             f"[watch] engine={summary.engine_used} preset={args.preset} "
             f"processed={summary.processed} normalized={summary.normalized} "
@@ -251,7 +257,19 @@ def cmd_serve(args: argparse.Namespace) -> int:
         webhook_url=args.webhook_url,
         out_path=Path(args.out) if args.out else None,
     )
-    server = create_ingest_server(args.host, int(args.port), state)
+    try:
+        server = create_ingest_server(args.host, int(args.port), state)
+    except OSError as exc:
+        import errno
+        if exc.errno == errno.EADDRINUSE:
+            alt_port = int(args.port) + 1
+            print(
+                f"오류: 포트 {args.port}가 이미 사용 중입니다. 다른 포트로 다시 실행하세요: "
+                f"python3 -m artex_shield serve --host {args.host} --port {alt_port} --preset {args.preset}",
+                file=sys.stderr,
+            )
+            return 2
+        raise
     actual_port = server.server_address[1]
     banner = build_startup_banner(
         args.host,

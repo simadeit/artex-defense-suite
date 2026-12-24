@@ -62,8 +62,123 @@ class WatchSummary:
     engine_used: str = "python"
 
 
+_PRIORITY_RANK = {"critical": 0, "high": 1, "medium": 2, "low": 3}
+
+
+def _alert_priority_rank(alert: dict[str, Any]) -> int:
+    lvl = str(alert.get("level", alert.get("severity", ""))).lower()
+    return _PRIORITY_RANK.get(lvl, 4)
+
+
+def _target_key_for_alert(evidence_summary: str) -> str:
+    token = ""
+    for part in str(evidence_summary or "").split():
+        if part.startswith("/"):
+            token = part.rstrip(",.:;")
+            break
+    if not token:
+        return "-"
+    segs = [":id" if (s and s.isdigit()) else s for s in token.split("/")]
+    return "/".join(segs) or "-"
+
+
+def _parse_alert_epoch(ts: Any) -> int | None:
+    if not isinstance(ts, str):
+        return None
+    s = ts.strip()
+    if len(s) < 19:
+        return None
+    if s.endswith("Z") or s.endswith("z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return int(dt.timestamp())
+
+
+class AsyncPriorityWebhookDispatcher:
+    """CRITICAL/HIGH 최우선 비동기 웹훅 디스패처(Alert Storm Breaker 포함).
+
+    - 백그라운드 워커 스레드가 PriorityQueue에서 HIGH/CRITICAL을 MEDIUM/LOW보다 먼저 전송한다.
+    - LOW/MEDIUM 백로그가 상한(max_low_backlog)을 넘으면 초과 저위험 웹훅을 드롭해
+      고위험 경보 전송 지연을 방지한다(Alert Storm Breaker).
+    """
+
+    def __init__(
+        self,
+        webhook_url: str,
+        *,
+        mask_pii: bool = True,
+        max_low_backlog: int = 200,
+    ) -> None:
+        self.webhook_url = webhook_url
+        self.mask_pii = mask_pii
+        self.max_low_backlog = max(1, max_low_backlog)
+        self._pq: queue.PriorityQueue[tuple[int, int, dict[str, Any] | None]] = queue.PriorityQueue()
+        self._lock = threading.Lock()
+        self._low_queued = 0
+        self.sent = 0
+        self.failures = 0
+        self.dropped_low = 0
+        self._closed = False
+        self._worker = threading.Thread(target=self._run, name="artex-webhook-worker", daemon=True)
+        self._worker.start()
+
+    def enqueue(self, alert: dict[str, Any], seq: int) -> None:
+        rank = _alert_priority_rank(alert)
+        with self._lock:
+            if self._closed:
+                return
+            if rank >= 2:
+                if self._low_queued >= self.max_low_backlog:
+                    self.dropped_low += 1
+                    return
+                self._low_queued += 1
+        self._pq.put((rank, seq, alert))
+
+    def _run(self) -> None:
+        while True:
+            rank, seq, alert = self._pq.get()
+            try:
+                if alert is None:
+                    return
+                if rank >= 2:
+                    with self._lock:
+                        self._low_queued = max(0, self._low_queued - 1)
+                ok, _, _ = send_masked_webhook(
+                    self.webhook_url,
+                    alert,
+                    mask_pii=self.mask_pii,
+                    dry_run=False,
+                    seq=seq,
+                )
+                with self._lock:
+                    if ok:
+                        self.sent += 1
+                    else:
+                        self.failures += 1
+            finally:
+                self._pq.task_done()
+
+    def close(self, timeout: float = 30.0) -> tuple[int, int]:
+        with self._lock:
+            if not self._closed:
+                self._closed = True
+                # rank=99 sentinel: 모든 고위험(0,1)·중저위험(2,3) 처리 후 종료
+                self._pq.put((99, 10**12, None))
+        self._worker.join(timeout=timeout)
+        with self._lock:
+            return self.sent, self.failures
+
+
 class LocalStreamEvaluator:
-    """Rust 바이너리 미존재 시에도 동작하는 순수 Python 유한 윈도우 스트림 평가기."""
+    """Rust 바이너리 미존재 시에도 동작하는 순수 Python 유한 윈도우 스트림 평가기.
+
+    Rust stream.rs와 동일한 4-튜플 쿨다운 중복 억제 및 HIGH/CRITICAL 우선 정렬을 적용한다.
+    """
 
     def __init__(
         self,
@@ -71,27 +186,55 @@ class LocalStreamEvaluator:
         thresholds_path: Path | None,
         *,
         max_window: int = 5000,
+        critical_cooldown_secs: int = 300,
+        high_cooldown_secs: int = 900,
     ) -> None:
         self.detector = SigmaDetector(rules_dir, thresholds_path, trust_approved=False)
         self.window: deque[dict[str, Any]] = deque(maxlen=max_window)
-        self._seen_keys: set[tuple[str, str, str, int]] = set()
+        self.critical_cooldown_secs = critical_cooldown_secs
+        self.high_cooldown_secs = high_cooldown_secs
+        # key=(rule_id, host, src_ip, target_key) -> (last_alert_epoch, last_ts_str, suppressed)
+        self._cooldowns: dict[tuple[str, str, str, str], tuple[int, str, int]] = {}
+        self._watermark: int | None = None
         self._seq = 0
 
     def push_and_eval(self, events: list[dict[str, Any]]) -> list[dict[str, Any]]:
         if not events:
             return []
+        now_ep = int(time.time())
         for ev in events:
+            ep = _parse_alert_epoch(ev.get("timestamp"))
+            if ep is not None:
+                self._watermark = ep if self._watermark is None else max(self._watermark, ep)
             self.window.append(ev)
         alerts = self.detector.evaluate_events(list(self.window))
+        # HIGH/CRITICAL 최우선 정렬
+        alerts.sort(key=lambda a: 0 if str(a.level).lower() in ("critical", "high") else 1)
+        clock = self._watermark if self._watermark is not None else now_ep
         emitted: list[dict[str, Any]] = []
         for a in alerts:
-            key = (a.rule_id, a.host, a.src_ip, a.matched_count)
-            if key in self._seen_keys:
-                continue
-            self._seen_keys.add(key)
+            lvl = str(a.level).lower()
+            tkey = _target_key_for_alert(a.evidence_summary)
+            key = (a.rule_id, a.host, a.src_ip, tkey)
+            cooldown = self.critical_cooldown_secs if lvl == "critical" else self.high_cooldown_secs
+            ts_str = str(a.timestamp or "")
+            alert_ep = _parse_alert_epoch(ts_str)
+            if alert_ep is None:
+                alert_ep = clock
+            prev = self._cooldowns.get(key)
+            if prev is not None:
+                last_ep, last_ts, suppressed = prev
+                same_or_older = (bool(ts_str) and ts_str == last_ts) or (bool(ts_str) and alert_ep <= last_ep)
+                within_cd = (alert_ep >= last_ep) and ((alert_ep - last_ep) < cooldown)
+                if same_or_older or within_cd:
+                    self._cooldowns[key] = (last_ep, last_ts, suppressed + 1)
+                    continue
+            suppressed_prev = prev[2] if prev is not None else 0
+            self._cooldowns[key] = (alert_ep, ts_str, 0)
             self._seq += 1
             d = a.to_dict()
             d["alert_id"] = f"py-{self._seq}"
+            d["suppressed_since_last"] = suppressed_prev
             emitted.append(d)
         return emitted
 
@@ -112,10 +255,28 @@ def run_watch_stream(
     snapshot_dir: Path | None = None,
     leakledger_dir: Path | None = None,
 ) -> tuple[list[dict[str, Any]], WatchSummary]:
-    """입력 라인 스트림을 정규화하고 실시간 탐지 및 Opt-in 마스킹 웹훅을 수행한다."""
+    """입력 라인 스트림을 정규화하고 실시간 증분 탐지 및 Opt-in 비동기 마스킹 웹훅을 수행한다."""
     summary = WatchSummary()
     normalizer = StreamNormalizer(preset=preset, ignore_paths=ignore_paths)
     all_alerts: list[dict[str, Any]] = []
+    emit_lock = threading.Lock()
+    seq_counter = [0]
+
+    dispatcher: AsyncPriorityWebhookDispatcher | None = None
+    if webhook_url and not dry_run:
+        dispatcher = AsyncPriorityWebhookDispatcher(webhook_url, mask_pii=mask_pii)
+
+    def _emit_alert(alert: dict[str, Any]) -> None:
+        with emit_lock:
+            seq_counter[0] += 1
+            seq = seq_counter[0]
+            all_alerts.append(alert)
+            if out_stream is not None:
+                out_doc = format_masked_webhook_payload(alert, mask_pii=mask_pii, seq=seq) if mask_pii else alert
+                out_stream.write(json.dumps(out_doc, ensure_ascii=False) + "\n")
+                out_stream.flush()
+        if dispatcher is not None:
+            dispatcher.enqueue(alert, seq)
 
     rust_bin = find_rust_matcher(shield_root) if (use_rust and shield_root is not None) else None
     if rust_bin is not None:
@@ -135,8 +296,31 @@ def run_watch_stream(
             text=True,
             encoding="utf-8",
             errors="replace",
+            bufsize=1,
         )
-        assert proc.stdin is not None and proc.stdout is not None
+        assert proc.stdin is not None and proc.stdout is not None and proc.stderr is not None
+
+        def _read_stdout() -> None:
+            assert proc.stdout is not None
+            for alert_line in proc.stdout:
+                s = alert_line.strip()
+                if not s:
+                    continue
+                try:
+                    alert = json.loads(s)
+                except json.JSONDecodeError:
+                    continue
+                _emit_alert(alert)
+
+        def _drain_stderr() -> None:
+            assert proc.stderr is not None
+            for _ in proc.stderr:
+                pass
+
+        t_out = threading.Thread(target=_read_stdout, name="artex-rust-stdout", daemon=True)
+        t_err = threading.Thread(target=_drain_stderr, name="artex-rust-stderr", daemon=True)
+        t_out.start()
+        t_err.start()
         try:
             for raw_line in lines:
                 if not raw_line.strip():
@@ -148,24 +332,28 @@ def run_watch_stream(
                 evs = normalizer.feed_line(raw_line)
                 for ev in evs:
                     summary.normalized += 1
-                    proc.stdin.write(json.dumps(ev, ensure_ascii=False) + "\n")
+                    try:
+                        proc.stdin.write(json.dumps(ev, ensure_ascii=False) + "\n")
+                    except BrokenPipeError:
+                        break
             for ev in normalizer.flush():
                 summary.normalized += 1
-                proc.stdin.write(json.dumps(ev, ensure_ascii=False) + "\n")
-            proc.stdin.close()
-            for alert_line in proc.stdout:
-                s = alert_line.strip()
-                if not s:
-                    continue
                 try:
-                    alert = json.loads(s)
-                except json.JSONDecodeError:
-                    continue
-                all_alerts.append(alert)
+                    proc.stdin.write(json.dumps(ev, ensure_ascii=False) + "\n")
+                except BrokenPipeError:
+                    break
+            try:
+                proc.stdin.flush()
+                proc.stdin.close()
+            except BrokenPipeError:
+                pass
+            t_out.join(timeout=60)
+            t_err.join(timeout=10)
             proc.wait(timeout=30)
         finally:
             if proc.poll() is None:
                 proc.kill()
+                proc.wait(timeout=5)
     else:
         summary.engine_used = "python"
         evaluator = LocalStreamEvaluator(rules_dir, thresholds_path)
@@ -182,37 +370,26 @@ def run_watch_stream(
                 summary.normalized += len(evs)
                 batch.extend(evs)
                 if len(batch) >= 32:
-                    all_alerts.extend(evaluator.push_and_eval(batch))
+                    for al in evaluator.push_and_eval(batch):
+                        _emit_alert(al)
                     batch.clear()
         flushed = normalizer.flush()
         if flushed:
             summary.normalized += len(flushed)
             batch.extend(flushed)
         if batch:
-            all_alerts.extend(evaluator.push_and_eval(batch))
+            for al in evaluator.push_and_eval(batch):
+                _emit_alert(al)
+
+    if dispatcher is not None:
+        sent, failures = dispatcher.close(timeout=60.0)
+        summary.webhooks_sent = sent
+        summary.webhook_failures = failures
 
     summary.ignored = normalizer.ignored_count
     summary.parse_errors = normalizer.parse_errors
     summary.stderr_reclassified = normalizer.stderr_reclassified
     summary.alerts_emitted = len(all_alerts)
-
-    for seq, alert in enumerate(all_alerts, start=1):
-        masked_payload = format_masked_webhook_payload(alert, mask_pii=mask_pii, seq=seq)
-        if out_stream is not None:
-            out_doc = masked_payload if mask_pii else alert
-            out_stream.write(json.dumps(out_doc, ensure_ascii=False) + "\n")
-        if webhook_url and not dry_run:
-            ok, _, _ = send_masked_webhook(
-                webhook_url,
-                alert,
-                mask_pii=mask_pii,
-                dry_run=False,
-                seq=seq,
-            )
-            if ok:
-                summary.webhooks_sent += 1
-            else:
-                summary.webhook_failures += 1
 
     if out_stream is not None:
         out_stream.flush()

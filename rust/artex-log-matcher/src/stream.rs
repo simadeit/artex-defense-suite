@@ -258,9 +258,11 @@ pub fn mask_ip_24(ip: &str) -> String {
 
 // ───────────────────────────── 유한 상태 ─────────────────────────────
 
-/// 키 개수 상한이 있는 LRU 맵. 상한 초과 시 가장 오래 사용되지 않은 키를 축출하고 eviction_count 증가.
+/// 키 개수 상한이 있는 O(1) 분할상환 LRU 맵(VecDeque 지연 무효화 큐).
+/// 상한 초과 시 가장 오래 사용되지 않은 키를 O(1)로 축출하고 eviction_count 증가.
 pub struct BoundedState<V> {
     map: HashMap<String, (V, u64)>,
+    order: VecDeque<(String, u64)>,
     max_keys: usize,
     tick: u64,
     pub eviction_count: u64,
@@ -268,7 +270,13 @@ pub struct BoundedState<V> {
 
 impl<V> BoundedState<V> {
     pub fn new(max_keys: usize) -> Self {
-        BoundedState { map: HashMap::new(), max_keys: max_keys.max(1), tick: 0, eviction_count: 0 }
+        BoundedState {
+            map: HashMap::new(),
+            order: VecDeque::new(),
+            max_keys: max_keys.max(1),
+            tick: 0,
+            eviction_count: 0,
+        }
     }
 
     pub fn len(&self) -> usize {
@@ -283,23 +291,50 @@ impl<V> BoundedState<V> {
         self.map.contains_key(key)
     }
 
+    fn compact_order_if_needed(&mut self) {
+        let cap = self.max_keys.saturating_mul(3).max(256);
+        if self.order.len() > cap {
+            let map = &self.map;
+            self.order.retain(|(k, t)| map.get(k).map_or(false, |(_, cur)| *cur == *t));
+        }
+    }
+
+    fn evict_one(&mut self) -> bool {
+        while let Some((k, t)) = self.order.pop_front() {
+            if let Some((_, cur)) = self.map.get(&k) {
+                if *cur == t {
+                    self.map.remove(&k);
+                    self.eviction_count += 1;
+                    return true;
+                }
+            }
+        }
+        // 방어적 폴백: 큐가 비었는데 맵이 차 있으면 1건 제거
+        if let Some(k) = self.map.keys().next().cloned() {
+            self.map.remove(&k);
+            self.eviction_count += 1;
+            return true;
+        }
+        false
+    }
+
     /// 삽입/갱신. 상한 초과로 축출이 발생하면 true.
     pub fn insert(&mut self, key: String, value: V) -> bool {
         self.tick += 1;
         let tick = self.tick;
         if let Some(slot) = self.map.get_mut(&key) {
             *slot = (value, tick);
+            self.order.push_back((key, tick));
+            self.compact_order_if_needed();
             return false;
         }
         let mut evicted = false;
         if self.map.len() >= self.max_keys {
-            if let Some(oldest) = self.map.iter().min_by_key(|(_, (_, t))| *t).map(|(k, _)| k.clone()) {
-                self.map.remove(&oldest);
-                self.eviction_count += 1;
-                evicted = true;
-            }
+            evicted = self.evict_one();
         }
+        self.order.push_back((key.clone(), tick));
         self.map.insert(key, (value, tick));
+        self.compact_order_if_needed();
         evicted
     }
 
@@ -308,6 +343,8 @@ impl<V> BoundedState<V> {
         let tick = self.tick;
         if let Some(slot) = self.map.get_mut(key) {
             slot.1 = tick;
+            self.order.push_back((key.to_string(), tick));
+            self.compact_order_if_needed();
         }
     }
 }
@@ -358,6 +395,9 @@ pub struct Stats {
     pub alerts_by_level: BTreeMap<String, u64>,
     pub log_gaps: u64,
     pub snapshots: u64,
+    pub unrecognized_falco: u64,
+    pub unrecognized_auditd: u64,
+    pub unrecognized_railway: u64,
 }
 
 // ───────────────────────────── 출력 싱크 ─────────────────────────────
@@ -434,14 +474,15 @@ pub struct StreamEngine {
     window: VecDeque<(i64, Json)>,
     ring: Ring,
     keys: BoundedState<()>,
-    cooldowns: BoundedState<(i64, u64)>,
+    cooldowns: BoundedState<(i64, String, u64)>,
     watermark: Option<i64>,
     meta_last_emit: Option<i64>,
     last_evictions_seen: u64,
     pub stats: Stats,
     since_eval: usize,
+    window_dirty: bool,
     last_eval: Instant,
-    pending_gaps: Vec<Json>,
+    pending_gaps: VecDeque<Json>,
     alert_seq: u64,
     prev_bundle_hash: String,
     started: Instant,
@@ -466,8 +507,9 @@ impl StreamEngine {
             last_evictions_seen: 0,
             stats: Stats::default(),
             since_eval: 0,
+            window_dirty: false,
             last_eval: Instant::now(),
-            pending_gaps: Vec::new(),
+            pending_gaps: VecDeque::new(),
             alert_seq: 0,
             prev_bundle_hash: GENESIS.to_string(),
             started: Instant::now(),
@@ -497,7 +539,10 @@ impl StreamEngine {
         let gap = json::obj(pairs);
         let raw = json::dumps(&gap);
         self.ring.push(RingEntry { captured_at: at, raw }, self.cfg.long_window_secs);
-        self.pending_gaps.push(gap);
+        if self.pending_gaps.len() >= 1_000 {
+            self.pending_gaps.pop_front();
+        }
+        self.pending_gaps.push_back(gap);
         self.stats.log_gaps += 1;
     }
 
@@ -521,27 +566,27 @@ impl StreamEngine {
             return;
         }
         match json::parse(text) {
-            Ok(Json::Object(_)) => {}
+            Ok(ev @ Json::Object(_)) => {
+                self.ingest_event(ev, text, now, sink);
+            }
             Ok(Json::Array(items)) => {
                 for item in items {
                     let line = json::dumps(&item);
                     self.ingest_event(item, &line, now, sink);
                 }
-                return;
             }
             Ok(_) => {
                 self.stats.parse_errors += 1;
                 self.record_gap("parse_error", now, vec![("detail", Json::Str("not a JSON object".into()))]);
-                return;
             }
             Err(e) => {
+                if text.contains("type=SYSCALL") || text.contains("type=EXECVE") || text.contains("type=PATH") || text.contains("msg=audit(") {
+                    self.stats.unrecognized_auditd += 1;
+                }
                 self.stats.parse_errors += 1;
                 self.record_gap("parse_error", now, vec![("detail", Json::Str(sanitize_text(&e, 128)))]);
-                return;
             }
         }
-        let ev = json::parse(text).unwrap();
-        self.ingest_event(ev, text, now, sink);
     }
 
     pub fn ingest_event(&mut self, ev: Json, raw: &str, now: i64, sink: &mut dyn AlertSink) {
@@ -575,7 +620,24 @@ impl StreamEngine {
             }
         }
         if !skewed {
+            // 워터마크가 크게 전진해 기존 dirty 윈도우 이벤트가 잘려나가기 전에 먼저 평가
+            if self.window_dirty {
+                if let Some((front_t, _)) = self.window.front() {
+                    if et - *front_t > self.cfg.short_window_secs {
+                        self.evaluate(now, sink);
+                    }
+                }
+            }
             self.watermark = Some(self.watermark.map_or(et, |w| w.max(et)));
+        }
+
+        // 미정규화 원본 스키마 감지(Falco/Railway) — 단독 stream 실행 시 사용자 안내용
+        if ev.get("event_type").is_none() {
+            if ev.get("output_fields").is_some() && (ev.get("rule").is_some() || ev.get("priority").is_some()) {
+                self.stats.unrecognized_falco += 1;
+            } else if ev.get("httpStatus").is_some() || (ev.get("requestId").is_some() && ev.get("path").is_some()) || (ev.get("deploymentId").is_some() && ev.get("message").is_some()) {
+                self.stats.unrecognized_railway += 1;
+            }
         }
 
         // 유한 키 상태: (host, src_ip) 추적
@@ -589,20 +651,41 @@ impl StreamEngine {
         }
         self.maybe_meta_cardinality(now, sink);
 
-        self.window.push_back((et, ev));
-        self.prune_window();
-        self.since_eval += 1;
-        if self.since_eval >= self.cfg.eval_every.max(1) || self.last_eval.elapsed() >= Duration::from_millis(self.cfg.eval_interval_ms) {
-            self.evaluate(now, sink);
+        if self.detector.is_relevant_event(&ev) {
+            self.window.push_back((et, ev));
+            self.window_dirty = true;
+            self.prune_window_fast();
+            self.since_eval += 1;
+            if self.since_eval >= self.cfg.eval_every.max(1) || self.last_eval.elapsed() >= Duration::from_millis(self.cfg.eval_interval_ms) {
+                self.evaluate(now, sink);
+            }
         }
     }
 
-    fn prune_window(&mut self) {
+    fn prune_window_fast(&mut self) {
+        if let Some(w) = self.watermark {
+            let cutoff = w - self.cfg.long_window_secs;
+            while let Some((t, _)) = self.window.front() {
+                if *t < cutoff {
+                    self.window.pop_front();
+                } else {
+                    break;
+                }
+            }
+        }
+        let cap = self.cfg.max_keys.min(RING_MAX_EVENTS);
+        while self.window.len() > cap {
+            self.window.pop_front();
+            self.stats.dropped += 1;
+        }
+    }
+
+    fn prune_window_full(&mut self) {
         if let Some(w) = self.watermark {
             let cutoff = w - self.cfg.long_window_secs;
             self.window.retain(|(t, _)| *t >= cutoff);
         }
-        let cap = self.cfg.max_keys.min(RING_MAX_EVENTS * 5);
+        let cap = self.cfg.max_keys.min(RING_MAX_EVENTS);
         while self.window.len() > cap {
             self.window.pop_front();
             self.stats.dropped += 1;
@@ -660,6 +743,11 @@ impl StreamEngine {
     pub fn evaluate(&mut self, now: i64, sink: &mut dyn AlertSink) {
         self.since_eval = 0;
         self.last_eval = Instant::now();
+        if !self.window_dirty || self.window.is_empty() {
+            return;
+        }
+        self.window_dirty = false;
+        self.prune_window_full();
         if self.window.is_empty() {
             return;
         }
@@ -681,18 +769,22 @@ impl StreamEngine {
                 "high" => self.cfg.high_cooldown_secs,
                 _ => self.cfg.high_cooldown_secs,
             };
-            // 쿨다운 기준 시각: 워터마크(이벤트 시간) — 과거 로그 재생 시에도 일관
+            // 쿨다운 기준 시각: 경보 자체의 이벤트 시각(동일·과거 버스트 재방출 방지)
             let clock = self.watermark.unwrap_or(now);
-            if let Some((last, suppressed)) = self.cooldowns.get(&key).copied() {
-                if clock >= last && clock - last < cooldown {
+            let alert_epoch = parse_iso_epoch(&a.timestamp).unwrap_or(clock);
+            if let Some((last_ep, last_ts, suppressed)) = self.cooldowns.get(&key).cloned() {
+                let same_or_older = (!a.timestamp.is_empty() && a.timestamp == last_ts)
+                    || (!a.timestamp.is_empty() && alert_epoch <= last_ep);
+                let within_cooldown = alert_epoch >= last_ep && alert_epoch - last_ep < cooldown;
+                if same_or_older || within_cooldown {
                     let s = suppressed + 1;
-                    self.cooldowns.insert(key, (last, s));
+                    self.cooldowns.insert(key, (last_ep, last_ts, s));
                     self.stats.suppressed += 1;
                     continue;
                 }
             }
-            let suppressed_prev = self.cooldowns.get(&key).map(|(_, s)| *s).unwrap_or(0);
-            self.cooldowns.insert(key.clone(), (clock, 0));
+            let suppressed_prev = self.cooldowns.get(&key).map(|(_, _, s)| *s).unwrap_or(0);
+            self.cooldowns.insert(key.clone(), (alert_epoch, a.timestamp.clone(), 0));
             self.alert_seq += 1;
             let id = format!("al-{:06}-{}", self.alert_seq, &sha256_hex(format!("{}|{}|{}", key, clock, self.alert_seq).as_bytes())[..8]);
             let priority = is_priority(&level);
@@ -928,7 +1020,31 @@ impl StreamEngine {
             ("window_events", Json::Int(self.window.len() as i128)),
             ("watermark_utc", self.watermark.map(|w| Json::Str(format_utc(w))).unwrap_or(Json::Null)),
             ("alerts_by_level", Json::Object(self.stats.alerts_by_level.iter().map(|(k, v)| (k.clone(), Json::Int(*v as i128))).collect())),
+            ("schema_warnings", json::arr_str(&self.schema_warnings())),
         ])
+    }
+
+    pub fn schema_warnings(&self) -> Vec<String> {
+        let mut out = Vec::new();
+        if self.stats.unrecognized_falco > 0 {
+            out.push(format!(
+                "미정규화 Falco 원본 이벤트 {}건 감지: 단독 stream 대신 'python3 -m artex_shield watch --preset falco --stdin'을 사용하세요.",
+                self.stats.unrecognized_falco
+            ));
+        }
+        if self.stats.unrecognized_auditd > 0 {
+            out.push(format!(
+                "미정규화 Linux auditd 원본 라인 {}건 감지: 단독 stream 대신 'python3 -m artex_shield watch --preset auditd --stdin'을 사용하세요.",
+                self.stats.unrecognized_auditd
+            ));
+        }
+        if self.stats.unrecognized_railway > 0 {
+            out.push(format!(
+                "미정규화 Railway 원본 이벤트 {}건 감지: 단독 stream 대신 'python3 -m artex_shield watch --preset railway --stdin'을 사용하세요.",
+                self.stats.unrecognized_railway
+            ));
+        }
+        out
     }
 
     pub fn summary_json(&self) -> Json {
@@ -1626,6 +1742,9 @@ pub fn run_stream_cli(rest: &[String]) -> Result<(), String> {
         eprintln!("{}", HITL_NOTICE);
         let mut sink = LineSink::new(out_path.as_deref())?;
         run_stdin(&mut engine, &mut sink)?;
+        for warn in engine.schema_warnings() {
+            eprintln!("[경고][schema] {}", warn);
+        }
         if summary {
             eprintln!("{}", json::dumps(&engine.summary_json()));
         }
@@ -2043,5 +2162,69 @@ mod tests {
         let sink = LineSink::new(Some(&tmpdir("lb").join("o.jsonl"))).unwrap();
         let r = run_listen("0.0.0.0:0", engine, HttpAuth::default(), Box::new(sink), Arc::new(AtomicBool::new(true)));
         assert!(r.is_err());
+    }
+
+    #[test]
+    fn bounded_state_o1_high_cardinality_120k() {
+        let mut st: BoundedState<()> = BoundedState::new(100_000);
+        for i in 0..120_000u32 {
+            st.insert(format!("h|10.{}.{}.{}", (i >> 16) & 255, (i >> 8) & 255, i & 255), ());
+        }
+        assert_eq!(st.len(), 100_000);
+        assert_eq!(st.eviction_count, 20_000);
+    }
+
+    #[test]
+    fn schema_warnings_detect_raw_falco_auditd_railway() {
+        let mut eng = engine_with(|_| {});
+        let mut sink = MemSink::default();
+        let now = now_epoch();
+        eng.ingest_line(br#"{"rule":"Read sensitive file","priority":"Critical","output_fields":{"proc.cmdline":"cat /etc/shadow"}}"#, now, &mut sink);
+        eng.ingest_line(br#"type=SYSCALL msg=audit(1735084800.100:1): arch=c000003e syscall=59"#, now, &mut sink);
+        eng.ingest_line(br#"{"timestamp":"2026-12-25T00:00:00Z","httpStatus":404,"path":"/admin","requestId":"req-1"}"#, now, &mut sink);
+        let warns = eng.schema_warnings();
+        assert_eq!(warns.len(), 3);
+        assert!(warns.iter().any(|w| w.contains("--preset falco")));
+        assert!(warns.iter().any(|w| w.contains("--preset auditd")));
+        assert!(warns.iter().any(|w| w.contains("--preset railway")));
+    }
+
+    #[test]
+    fn historical_burst_not_re_emitted_as_watermark_advances() {
+        let mut eng = engine_with(|c| {
+            c.eval_every = 1;
+            c.high_cooldown_secs = 900;
+            c.long_window_secs = 57_600;
+        });
+        let mut sink = MemSink::default();
+        let now = parse_iso_epoch("2026-12-25T10:00:00Z").unwrap();
+        // Burst 1: 6x 404 at 05:30:33Z
+        for i in 0..6 {
+            let line = format!(
+                r#"{{"timestamp":"2026-12-22T05:30:33Z","event_type":"web_access","host":"app.local","src_ip":"198.51.100.7","path":"/p{}","status_code":"404"}}"#,
+                i
+            );
+            eng.ingest_line(line.as_bytes(), now, &mut sink);
+        }
+        // Later benign 404s from another IP advancing watermark by 20m, 40m, 60m
+        for mins in [20, 40, 60] {
+            let line = format!(
+                r#"{{"timestamp":"2026-12-22T05:{:02}:33Z","event_type":"web_access","host":"app.local","src_ip":"198.51.100.99","path":"/ok","status_code":"404"}}"#,
+                30 + mins.min(29)
+            );
+            eng.ingest_line(line.as_bytes(), now, &mut sink);
+        }
+        // Burst 2: 7x 404 at 06:44:03Z (>1h later)
+        for i in 0..7 {
+            let line = format!(
+                r#"{{"timestamp":"2026-12-22T06:44:03Z","event_type":"web_access","host":"app.local","src_ip":"198.51.100.7","path":"/q{}","status_code":"404"}}"#,
+                i
+            );
+            eng.ingest_line(line.as_bytes(), now, &mut sink);
+        }
+        eng.evaluate(now, &mut sink);
+        sink.flush_low();
+        let r03: Vec<_> = rule_ids(&sink.order).into_iter().filter(|r| r == "R03").collect();
+        assert_eq!(r03.len(), 2, "05:30 버스트 1건 + 06:44 버스트 1건만 방출되어야 함 (중복 0건)");
     }
 }

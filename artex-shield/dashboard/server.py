@@ -45,7 +45,7 @@ HTML = r"""<!doctype html>
  .evid{font-size:12px;color:var(--sub);border-left:3px solid var(--accent);padding:2px 0 2px 10px}
  .evid strong{color:var(--ink);font-weight:600}
 
- .status-strip{background:var(--surface);border-bottom:1px solid var(--line)}
+ .status-strip{position:sticky;top:0;z-index:20;background:var(--surface);border-bottom:1px solid var(--line)}
  .status-strip .strip-inner{display:flex;align-items:center;justify-content:space-between;gap:10px 18px;flex-wrap:wrap;padding-top:8px;padding-bottom:8px;font-size:12px}
  .st-group{display:flex;align-items:center;gap:10px 16px;flex-wrap:wrap;min-width:0}
  .st-badge{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);background:var(--canvas);padding:2px 8px;border-radius:3px;font-size:11px;font-weight:700;letter-spacing:0.05em;white-space:nowrap}
@@ -66,7 +66,8 @@ HTML = r"""<!doctype html>
  .kpi:first-child{border-left:none;padding-left:0}
  .kpi .l{font-size:12px;color:var(--sub)}
  .kpi .v{font-size:30px;font-weight:700;line-height:1.2;margin-top:2px;white-space:nowrap}
- .kpi.crit .v{color:var(--crit)}
+ .kpi.crit .v{color:var(--ink)}
+ .kpi.crit.has-crit .v{color:var(--crit)}
 
  .sec-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px}
  .sec-head h2{margin:0}
@@ -114,9 +115,11 @@ HTML = r"""<!doctype html>
  .meta-wh{font-family:var(--mono);font-variant-numeric:tabular-nums;color:var(--ink)}
  .meta-wh.off{color:var(--sub)}
  @media(max-width:900px){#checks-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
- @media(max-width:600px){
+ tr.empty-row td{color:var(--sub);text-align:center;padding:24px 12px}
+ @media(max-width:640px){
    .wrap{padding:0 16px}
    .pill{white-space:normal;overflow-wrap:anywhere}
+   .chip{min-height:44px;padding:8px 12px;font-size:13px}
    .kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
    .kpi{padding:12px 10px}
    .kpi:nth-child(odd){border-left:none;padding-left:0}
@@ -126,6 +129,22 @@ HTML = r"""<!doctype html>
    .kv div:nth-child(odd){border-right:none}
    .kv div{padding-left:0}
    #checks-grid{grid-template-columns:1fr;padding-left:0}
+   .scroll{overflow-x:visible}
+   #alerts{min-width:0;width:100%;display:block}
+   #alerts thead{display:none}
+   #alerts tbody{display:grid;gap:10px}
+   #alerts tr{display:grid;grid-template-columns:minmax(0,1fr) auto;gap:6px 10px;background:var(--surface);border:1px solid var(--line);border-radius:4px;padding:12px}
+   #alerts tr.critical{border-left:3px solid var(--crit)}
+   #alerts tr.row-new{border-left:2px solid var(--accent)}
+   #alerts tr.critical.row-new{border-left:3px solid var(--crit)}
+   #alerts tr.critical td:first-child,#alerts tr.row-new td:first-child{border-left:none}
+   #alerts tr.empty-row{display:block;padding:18px 12px}
+   #alerts td{display:block;border-bottom:none;padding:0;white-space:normal;overflow-wrap:anywhere;min-width:0}
+   #alerts td.rid{grid-column:1;font-weight:700;font-size:14px}
+   #alerts td.col-sev{grid-column:2;justify-self:end}
+   #alerts td.ip,#alerts td.host,#alerts td.col-ev,#alerts td.col-act,#alerts td.col-hitl{grid-column:1 / -1}
+   #alerts td[data-label]::before{content:attr(data-label) " · ";color:var(--sub);font-family:var(--mono);font-size:11px;font-weight:600}
+   #alerts td.col-hitl{padding-top:4px}
  }
 </style></head>
 <body>
@@ -151,7 +170,7 @@ HTML = r"""<!doctype html>
  <div id="empty" class="notice" hidden>표시할 리포트가 없습니다. 먼저 <code>python3 -m artex_shield lab</code> 또는 <code>detect</code>를 실행하세요.</div>
  <section class="kpis" aria-label="요약 지표">
   <div class="kpi"><div class="l" id="l-kpi-1">전체 경보</div><div class="v" id="c-alerts">-</div></div>
-  <div class="kpi crit"><div class="l" id="l-kpi-2">CRITICAL</div><div class="v" id="c-crit">-</div></div>
+  <div class="kpi crit" id="kpi-crit"><div class="l" id="l-kpi-2">CRITICAL</div><div class="v" id="c-crit">-</div></div>
   <div class="kpi"><div class="l" id="l-kpi-3">기대 룰 탐지율</div><div class="v" id="c-rate">-</div></div>
   <div class="kpi"><div class="l" id="l-kpi-4">확정 노출 (행)</div><div class="v" id="c-rows">-</div></div>
  </section>
@@ -189,6 +208,22 @@ function setStatusBadge(kind, label){
 }
 function fmtTime(ts){
  if(!ts)return '-';
+ var d=new Date(String(ts));
+ if(!isNaN(d.getTime())){
+  var p=function(n){return n<10?'0'+n:String(n);};
+  var hhmmss=p(d.getHours())+':'+p(d.getMinutes())+':'+p(d.getSeconds());
+  var off=-d.getTimezoneOffset();
+  var tz='';
+  if(off===540){tz='KST';}
+  else{
+   try{
+    var parts=new Intl.DateTimeFormat('en-US',{timeZoneName:'short'}).formatToParts(d);
+    for(var i=0;i<parts.length;i++){if(parts[i].type==='timeZoneName'){tz=parts[i].value;break;}}
+   }catch(_e){}
+   if(!tz){tz=off===0?'UTC':('UTC'+(off>0?'+':'')+String(off/60));}
+  }
+  return hhmmss+' '+tz;
+ }
  var s=String(ts);
  var m=s.match(/T(\d{2}:\d{2}:\d{2})/);
  return m?m[1]+'Z':s.slice(0,19);
@@ -230,22 +265,36 @@ function applyMetrics(m){
   updateMetaBar(!!m.webhook_enabled, m.mask_pii);
  }
 }
+function tdLabeled(tr, text, cls, label){
+ var c=document.createElement('td');c.textContent=text==null?'':String(text);
+ if(cls)c.className=cls;
+ if(label)c.setAttribute('data-label',label);
+ tr.appendChild(c);
+}
 function renderAlerts(){
  var tb=document.querySelector('#alerts tbody');tb.textContent='';
  var now=Date.now();
- ALERTS.filter(function(a){return FILTER==='all'||lvl(a)===FILTER;}).forEach(function(a){
+ var rows=ALERTS.filter(function(a){return FILTER==='all'||lvl(a)===FILTER;});
+ if(rows.length===0){
+  var er=document.createElement('tr');er.className='empty-row';
+  var ec=document.createElement('td');ec.colSpan=7;
+  ec.textContent=ALERTS.length===0?'수신된 탐지 경보가 없습니다.':'선택한 등급('+FILTER.toUpperCase()+')에 해당하는 경보가 없습니다.';
+  er.appendChild(ec);tb.appendChild(er);
+  return;
+ }
+ rows.forEach(function(a){
   var l=lvl(a), tr=document.createElement('tr');
   var aid=a.alert_id||'';
   var isNew=aid&&NEW_IDS[aid]&&NEW_IDS[aid]>now;
   tr.className=l+(isNew?' row-new':'');
   if(aid)tr.dataset.aid=aid;
   td(tr,a.rule_id,'rid');
-  var c=document.createElement('td');var b=document.createElement('span');b.className='sev '+(ORDER.hasOwnProperty(l)?l:'other');b.textContent=(l||'-').toUpperCase();c.appendChild(b);tr.appendChild(c);
-  td(tr,a.src_ip||a.masked_ip,'ip');
-  td(tr,a.host||a.target_host,'host');
-  td(tr,a.evidence_summary||('events='+String(a.event_count||a.matched_count||1)));
-  td(tr,a.recommended_action||'운영자 검토 및 승인(HITL)');
-  var h=document.createElement('td');var s=document.createElement('span');
+  var c=document.createElement('td');c.className='col-sev';var b=document.createElement('span');b.className='sev '+(ORDER.hasOwnProperty(l)?l:'other');b.textContent=(l||'-').toUpperCase();c.appendChild(b);tr.appendChild(c);
+  tdLabeled(tr,a.src_ip||a.masked_ip,'ip','출발지');
+  tdLabeled(tr,a.host||a.target_host,'host','호스트');
+  tdLabeled(tr,a.evidence_summary||('events='+String(a.event_count||a.matched_count||1)),'col-ev','근거');
+  tdLabeled(tr,a.recommended_action||'운영자 검토 및 승인(HITL)','col-act','권고');
+  var h=document.createElement('td');h.className='col-hitl';var s=document.createElement('span');
   if(a.requires_hitl!==false){s.className='hitl';s.textContent='HITL 필수';}else{s.className='info';s.textContent='알림';}
   h.appendChild(s);tr.appendChild(h);
   tb.appendChild(tr);});
@@ -259,9 +308,14 @@ function renderFilters(){
   b.addEventListener('click',function(){FILTER=x[0];renderFilters();renderAlerts();});
   f.appendChild(b);});
 }
+function setCritKpi(n){
+ document.getElementById('c-crit').textContent=String(n);
+ var box=document.getElementById('kpi-crit');
+ if(box)box.classList.toggle('has-crit',n>0);
+}
 function updateAlertKpis(){
  document.getElementById('c-alerts').textContent=String(ALERTS.length);
- document.getElementById('c-crit').textContent=String(ALERTS.filter(function(a){return lvl(a)==='critical';}).length);
+ setCritKpi(ALERTS.filter(function(a){return lvl(a)==='critical';}).length);
 }
 function flushLive(){
  if(PENDING_METRICS){applyMetrics(PENDING_METRICS);PENDING_METRICS=null;}
@@ -372,7 +426,7 @@ fetch('/api/report').then(r=>r.json()).then(function(d){
  var alerts=(d.alerts||[]).slice(), dmg=d.damage_report||{}, s=(d.steps&&d.steps['3_detection'])||d.summary||{};
  ALERTS=alerts.map(function(a,i){return {a:a,i:i};}).sort(function(x,y){return rank(x.a)-rank(y.a)||x.i-y.i;}).map(function(x){return x.a;}).slice(0,MAX_ROWS);
  document.getElementById('c-alerts').textContent=alerts.length;
- document.getElementById('c-crit').textContent=alerts.filter(function(a){return lvl(a)==='critical';}).length;
+ setCritKpi(alerts.filter(function(a){return lvl(a)==='critical';}).length);
  document.getElementById('c-rate').textContent=(s.detection_rate_percent!=null?s.detection_rate_percent+'%':'-');
  document.getElementById('c-evid').textContent=dmg.evidence_level||'-';
  document.getElementById('c-rows').textContent=(dmg.confirmed_rows_exposed!=null?Number(dmg.confirmed_rows_exposed).toLocaleString():'-');

@@ -301,6 +301,58 @@ fn event_epoch(ev: &Json) -> Option<i64> {
     }
 }
 
+fn count_window_clusters(events: &[Json], group: &[usize], window_seconds: i64, min_count: i128) -> Vec<Vec<usize>> {
+    if window_seconds <= 0 || group.len() <= 1 {
+        let w = best_count_window(events, group, window_seconds);
+        return if w.len() as i128 >= min_count { vec![w] } else { vec![] };
+    }
+    let mut parsed: Vec<(i64, usize, usize)> = Vec::with_capacity(group.len());
+    for (ord, &idx) in group.iter().enumerate() {
+        match event_epoch(&events[idx]) {
+            Some(ep) => parsed.push((ep, ord, idx)),
+            None => {
+                let w = best_count_window(events, group, window_seconds);
+                return if w.len() as i128 >= min_count { vec![w] } else { vec![] };
+            }
+        }
+    }
+    parsed.sort_by_key(|&(ep, ord, _)| (ep, ord));
+    let mut out: Vec<Vec<usize>> = Vec::new();
+    let min_u = min_count.max(1) as usize;
+    let mut start = 0usize;
+    let n = parsed.len();
+    while start + min_u <= n {
+        // start부터 window_seconds 내 최초 임계치 도달 구간을 찾고, 그 창 안에서 최대 포함 후 다음 비중첩 구간으로 전진
+        let mut left = start;
+        let mut found: Option<(usize, usize)> = None;
+        for right in start..n {
+            while parsed[right].0 - parsed[left].0 > window_seconds {
+                left += 1;
+            }
+            if right - left + 1 >= min_u {
+                // 같은 창의 남은 근접 버스트(쿨다운 900s 이내)는 한 경보로 병합
+                let mut r_end = right;
+                while r_end + 1 < n
+                    && parsed[r_end + 1].0 - parsed[left].0 <= window_seconds
+                    && parsed[r_end + 1].0 - parsed[r_end].0 <= 900
+                {
+                    r_end += 1;
+                }
+                found = Some((left, r_end));
+                break;
+            }
+        }
+        match found {
+            Some((l, r)) => {
+                out.push(parsed[l..=r].iter().map(|x| x.2).collect());
+                start = r + 1;
+            }
+            None => break,
+        }
+    }
+    out
+}
+
 fn best_count_window(events: &[Json], group: &[usize], window_seconds: i64) -> Vec<usize> {
     if window_seconds <= 0 || group.len() <= 1 {
         return group.to_vec();
@@ -806,6 +858,36 @@ impl Detector {
         rule.window_seconds.unwrap_or_else(|| *self.thresholds.get("threshold_window_seconds").unwrap_or(&3600))
     }
 
+    /// 스트리밍 고속 사전 필터: 이 이벤트가 R16(deception_hit) 또는 최소 1개 이상의 Sigma 룰에 매칭되는지 판별한다.
+    pub fn is_relevant_event(&self, raw_ev: &Json) -> bool {
+        if field_or(raw_ev, "event_type") == Some(&Json::Str("deception_hit".to_string())) {
+            return true;
+        }
+        let owned;
+        let ev: &Json = if self.trust_approved {
+            raw_ev
+        } else {
+            match raw_ev {
+                Json::Object(entries) if entries.iter().any(|(k, _)| k == "approved") => {
+                    let next = entries
+                        .iter()
+                        .map(|(k, v)| {
+                            if k == "approved" {
+                                (k.clone(), Json::Str("false".into()))
+                            } else {
+                                (k.clone(), v.clone())
+                            }
+                        })
+                        .collect();
+                    owned = Json::Object(next);
+                    &owned
+                }
+                _ => raw_ev,
+            }
+        };
+        self.rules.iter().any(|rule| event_matches_rule(ev, rule))
+    }
+
     pub fn evaluate_events(&self, raw_events: &[Json]) -> Result<Vec<Alert>, String> {
         let sanitized: Vec<Json>;
         let events: &[Json] = if self.trust_approved {
@@ -1078,8 +1160,7 @@ impl Detector {
                 }
                 let mut single_src_fired: Vec<(String, String)> = Vec::new();
                 for ((src, host), grp) in grouped.keys.iter().zip(grouped.groups.iter()) {
-                    let win = best_count_window(events, grp, win_secs);
-                    if win.len() as i128 >= min_count {
+                    for win in count_window_clusters(events, grp, win_secs, min_count) {
                         fired.add(src, rule_id);
                         let last_i = *win.last().unwrap();
                         let thost = target_host_of(&events[last_i]);

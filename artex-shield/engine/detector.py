@@ -123,6 +123,51 @@ def _parse_iso_epoch_seconds(ts: Any) -> int | None:
     return int(dt.timestamp())
 
 
+def _count_window_clusters(
+    events: list[dict[str, Any]],
+    window_seconds: int,
+    min_count: int,
+) -> list[list[dict[str, Any]]]:
+    """시간 간격이 window_seconds를 초과하는 구간별로 분리해 임계치 이상 버스트 창 목록을 반환한다."""
+    if window_seconds <= 0 or len(events) <= 1:
+        w = _best_count_window(events, window_seconds)
+        return [w] if len(w) >= min_count else []
+    parsed: list[tuple[int, int, dict[str, Any]]] = []
+    for idx, ev in enumerate(events):
+        ep = _parse_iso_epoch_seconds(ev.get("timestamp"))
+        if ep is None:
+            w = _best_count_window(events, window_seconds)
+            return [w] if len(w) >= min_count else []
+        parsed.append((ep, idx, ev))
+    parsed.sort(key=lambda x: (x[0], x[1]))
+    out: list[list[dict[str, Any]]] = []
+    min_u = max(1, int(min_count))
+    start = 0
+    n = len(parsed)
+    while start + min_u <= n:
+        left = start
+        found: tuple[int, int] | None = None
+        for right in range(start, n):
+            while parsed[right][0] - parsed[left][0] > window_seconds:
+                left += 1
+            if right - left + 1 >= min_u:
+                r_end = right
+                while (
+                    r_end + 1 < n
+                    and parsed[r_end + 1][0] - parsed[left][0] <= window_seconds
+                    and parsed[r_end + 1][0] - parsed[r_end][0] <= 900
+                ):
+                    r_end += 1
+                found = (left, r_end)
+                break
+        if found is None:
+            break
+        l_idx, r_idx = found
+        out.append([item[2] for item in parsed[l_idx : r_idx + 1]])
+        start = r_idx + 1
+    return out
+
+
 def _best_count_window(events: list[dict[str, Any]], window_seconds: int) -> list[dict[str, Any]]:
     """슬라이딩 시간 창(window_seconds) 내 최대 건수 구간을 반환한다. 타임스탬프 누락 시 전체 반환."""
     if window_seconds <= 0 or len(events) <= 1:
@@ -631,8 +676,7 @@ class SigmaDetector:
                     grouped[(str(ev.get("src_ip", "unknown")), str(ev.get("host", "unknown")))].append(ev)
                 single_src_fired: set[tuple[str, str]] = set()
                 for (src, host), grp in grouped.items():
-                    win = _best_count_window(grp, win_secs)
-                    if len(win) >= min_count:
+                    for win in _count_window_clusters(grp, win_secs, min_count):
                         fired_by_src[src].add(rule_id)
                         thost = _target_host_of(win[-1])
                         single_src_fired.add((src, thost))

@@ -348,7 +348,7 @@ rust/artex-log-matcher/target/release/artex-log-matcher match --rules artex-shie
 
 ```bash
 # 1) stdin 파이프 실시간 감시 (프리셋: jsonl | railway | falco | auditd)
-cat falco_events.jsonl | python3 -m artex_shield watch --preset falco --dry-run
+cat samples/falco_events.jsonl | python3 -m artex_shield watch --preset falco --dry-run
 
 # 2) 로컬 HTTP 수신 서버 + 실시간 SSE 대시보드 (127.0.0.1 루프백 전용)
 python3 -m artex_shield serve --host 127.0.0.1 --port 8790 --preset falco --dry-run

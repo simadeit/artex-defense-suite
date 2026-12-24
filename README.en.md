@@ -348,7 +348,7 @@ rust/artex-log-matcher/target/release/artex-log-matcher match --rules artex-shie
 
 ```bash
 # 1) Real-time stdin watch (presets: jsonl | railway | falco | auditd)
-cat falco_events.jsonl | python3 -m artex_shield watch --preset falco --dry-run
+cat samples/falco_events.jsonl | python3 -m artex_shield watch --preset falco --dry-run
 
 # 2) Local HTTP ingest server + live SSE dashboard (127.0.0.1 loopback only)
 python3 -m artex_shield serve --host 127.0.0.1 --port 8790 --preset falco --dry-run
