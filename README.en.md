@@ -168,3 +168,7 @@ rust/artex-log-matcher/target/release/artex-log-matcher match --rules artex-shie
 
 - This repository distributes open source code that users run locally or in their own environment. The project distributor does not collect or receive users' logs, IP addresses, or personal information, and the tools do not send data externally.
 - Compliance with personal information processing, log retention periods, and reporting or disclosure obligations toward investigative authorities or KISA in real operations is the responsibility of the final operator (the party that installs and runs the tools). These tools are not legal advice and do not automatically determine statutory reporting obligations. `[외부 변호사 최종 확인 필요]`
+
+## 12. Project Roadmap
+
+See [ROADMAP.en.md](./ROADMAP.en.md) for the phased roadmap (Phase 1 `v0.2.0` complete, Phase 2 `v0.3.0` host sensors/correlation/isolated red-team lab, Phase 3 production SIEM/SOAR integration).
