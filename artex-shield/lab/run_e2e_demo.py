@@ -205,7 +205,7 @@ def run_demo(output_dir: Path | None = None) -> dict[str, Any]:
     md_lines = [
         "# ARTEX-Shield End-to-End 격리 랩 자동 검증 리포트",
         "",
-        f"- **로드된 Sigma 룰:** {len(detector.rules)}종 (R01~R15, R17~R21 + R16 디셉션)",
+        f"- **로드된 Sigma 룰:** {len(detector.rules)}종 (R01~R15, R17~R25 + R16 디셉션)",
         f"- **처리 이벤트:** {len(events)}건 (가상 서버 4대 합성 시나리오 8종)",
         f"- **기대 룰 탐지율:** **{detection_rate}%** ({len(matched_expected)}/{len(expected_rules)}: {', '.join(matched_expected)})",
         f"- **소요 시간:** {elapsed_ms} ms",

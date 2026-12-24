@@ -13,6 +13,6 @@ Attribution & Credits:
   in this repository are original implementations written from scratch; no third-party code was copied.
   한국어: sunnydachs/jibun-de-mamoru (MIT)의 아이디어·구조만 참고했으며 코드는 복제하지 않았습니다.
   제휴 관계는 없습니다. `[외부 변호사 최종 확인 필요]`
-- ARTEX-Shield Sigma rules (R01-R15, R17-R21) are original general-behavior defensive rules.
+- ARTEX-Shield Sigma rules (R01-R15, R17-R25) are original general-behavior defensive rules.
   No external unverified IoCs (IPs, domains, hashes) and no third-party proprietary or unlicensed
   detection queries are included.

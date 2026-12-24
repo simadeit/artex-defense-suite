@@ -1,6 +1,6 @@
 """Python `detector.py` ↔ Rust `artex-log-matcher` 동등성(Parity) 검증 및 벤치마크.
 
-- E2E 데모(`lab/run_e2e_demo.py`)의 합성 이벤트 18건 + 20종 룰 전 분기를 건드리는 확장 합성 이벤트로
+- E2E 데모(`lab/run_e2e_demo.py`)의 합성 이벤트 18건 + 24종 룰 전 분기를 건드리는 확장 합성 이벤트로
   경보 전체(순서·필드 값), 룰 ID 집합, 경보 수, requires_hitl, ECS JSONL을 비교한다.
 - Rust 바이너리가 없으면 `cargo build --release --offline`로 빌드하고, cargo가 없으면 skip한다.
 - 100% 로컬 합성 로그만 사용하며 외부 통신은 없다.
@@ -67,7 +67,7 @@ def _e2e_events() -> list[dict]:
 
 
 def _extended_events(seed: int = 20261224, n_random: int = 600) -> list[dict]:
-    """20종 룰의 모든 분기(임계치·R08·R11·R18·R21·단건·상관)를 건드리는 합성 이벤트."""
+    """24종 룰의 모든 분기(임계치·R08·R11·R18·R21·단건·상관)를 건드리는 합성 이벤트."""
     rng = random.Random(seed)
     ev: list[dict] = []
 
@@ -185,7 +185,7 @@ def test_parity_e2e_demo_events(tmp_path: Path) -> None:
     assert len(events) == 18
     py_alerts, rs = _assert_parity(events, tmp_path)
     assert set(rs["detected_rule_ids"]) == {"R03", "R06", "R16", "CORR-R16", "R17", "R18", "R19", "R20", "R21"}
-    assert rs["rules_loaded"] == 20
+    assert rs["rules_loaded"] == 24
     assert rs["all_high_alerts_require_hitl"] is True
 
 

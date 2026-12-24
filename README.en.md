@@ -8,7 +8,7 @@
 | Product | Audience | Capabilities | Runtime Dependencies |
 |---|---|---|---|
 | **LeakLedger (`leakledger/`)** | Individuals & Micro-Businesses | On-device SQLite breach response ledger, automatic PII masking, local Web UI (`127.0.0.1:8765`), built-in `S1-S3` official response guides, separated micro-business Q&A checklist (`smallbiz_qa.py`) | Python 3 stdlib only (zero external deps) |
-| **ARTEX-Shield (`artex-shield/`)** | Enterprise Security Teams | 20 general-behavior Sigma YAML rules (`R01-R15`, `R17-R21`, `R16` deception slot), detection & correlation engine with mandatory HITL flags, 6-stage damage estimator (`T+1h/24h/72h`), read-only Linux triage script, Layer-1 deception sensor, 4 preventive guardrail templates, isolated E2E lab demo | Python 3 stdlib + Bash (optional: PyYAML) |
+| **ARTEX-Shield (`artex-shield/`)** | Enterprise Security Teams | 24 general-behavior Sigma YAML rules (`R01-R15`, `R17-R25`, `R16` deception slot reserved), detection & correlation engine with mandatory HITL flags, 6-stage damage estimator (`T+1h/24h/72h`), read-only Linux triage script, Layer-1 deception sensor, 4 preventive guardrail templates, isolated E2E lab demo | Python 3 stdlib + Bash (optional: PyYAML) |
 
 ## 2. Quick Start
 
@@ -52,7 +52,7 @@ The LeakLedger UI adds summary cards, four tabs (ledger, S1-S3 guides, micro-bus
 
 ## 6. Rust High-Speed Log & Rule Matching CLI (`artex-log-matcher`)
 
-A single-binary port using only the Rust standard library (zero external crates) with the same decisions as Python `detector.py` / `ecs_export.py` (20 Sigma rules, R16 with R03/R06/R21 correlation to `CORR-R16`, `requires_hitl: true` enforced on high/critical alerts) and the same ECS/Wazuh JSONL output. The Python core remains the reference implementation.
+A single-binary port using only the Rust standard library (zero external crates) with the same decisions as Python `detector.py` / `ecs_export.py` (24 Sigma rules, R16 with R03/R06/R21 correlation to `CORR-R16`, `requires_hitl: true` enforced on high/critical alerts) and the same ECS/Wazuh JSONL output. The Python core remains the reference implementation.
 
 ```bash
 cd rust/artex-log-matcher
@@ -121,3 +121,19 @@ Expand-Archive .\leakledger-rs-windows-x86_64.zip
 ```
 
 Note: releases are currently drafts in a private repository, so only users with repository access can download them. Any public release is subject to separate review and approval.
+
+## 9. 24 General Detection Rules (`R01-R15`, `R17-R25`, `R16` reserved)
+
+`artex-shield/rules/sigma/` contains 24 general-behavior Sigma YAML rules (`R16` is the reserved Layer-1 deception slot and only has an `.md` note). Four rules agreed by the blue and red teams were added on 2026-12-24.
+
+| Rule | Detects | Normalized `event_type` |
+|---|---|---|
+| `R22` | Abuse of cloud control-plane remote command execution (AWS SSM `SendCommand`, Azure Run Command, GCP OS Config, etc.) | `cloud_remote_command`, `cloud_remote_command_fanout` |
+| `R23` | Unauthenticated or unauthorized Kubelet API pod execution, private registry bulk pull or production tag overwrite | `kubelet_unauth_exec`, `registry_bulk_pull`, `registry_tag_overwrite` |
+| `R24` | AD CS template abuse (ESC1 family), privileged role activation bypassing PIM or approval, Defender/EDR exclusion added | `adcs_certificate_request_anomaly`, `privileged_role_activation_anomaly`, `security_exclusion_added` |
+| `R25` | Automated SQLi response size spike, high-speed URI enumeration | `sqli_response_spike`, `uri_enumeration_burst` |
+
+- `R22-R25` use the same schema as the existing rules (a single `detection.selection` plus `condition: selection`) and take events whose raw cloud, Kubernetes, identity, or web logs were mapped to the normalized `event_type` values above.
+- Events that the normalization step marks as approved work (`approved: "true"`) are excluded. Organization-specific thresholds and exception lists (approved principals, response-size ratios, URI counts) are not placed in the public rules; each organization manages them in private configuration or normalization.
+- All new rules are `status: experimental`, should run in shadow mode for at least two weeks before promotion, and any destructive response requires HITL approval.
+- Synthetic test events: `artex-shield/tests/fixtures/r22_r25_synthetic_events.jsonl`. Verification: `pytest tests/test_rules_r22_r25.py` (includes Python/Rust parity).

@@ -1,0 +1,23 @@
+title: ARTEX-R22 Cloud Control-Plane Remote Command Execution Abuse
+id: R22
+status: experimental
+description: 클라우드 관리 플레인 원격 명령 기능(AWS SSM SendCommand·Azure Run Command/Custom Script Extension·GCP OS Config 등)을 통한 비인가 VM 원격 스크립트 실행 또는 단일 호출 주체의 다수 VM 일괄 실행 패턴 탐지(정규화 이벤트 기준, 임계치·승인 자동화 예외는 조직별 비공개 설정에서 관리).
+author: ARTEX-Shield Open Source Defense Project
+date: 2026-12-24
+level: high
+requires_hitl: true
+logsource:
+  category: cloud_audit
+  product: cloud
+detection:
+  selection:
+    event_type:
+      - "cloud_remote_command"
+      - "cloud_remote_command_fanout"
+    approved: "false"
+  condition: selection
+tags:
+  - attack.execution
+  - attack.lateral_movement
+falsepositives:
+  - 승인된 정기 패치·구성관리 배포·대규모 장애 복구 배치(최소 2주 섀도 모드 검증 후 config 예외 적용 필요)

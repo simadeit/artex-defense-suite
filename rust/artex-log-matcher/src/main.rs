@@ -160,9 +160,9 @@ mod tests {
     }
 
     #[test]
-    fn loads_20_rules() {
+    fn loads_24_rules() {
         let d = Detector::new(&rules_dir(), None).unwrap();
-        assert_eq!(d.rules.len(), 20);
+        assert_eq!(d.rules.len(), 24);
     }
 
     #[test]

@@ -16,11 +16,11 @@ from engine.detector import SigmaDetector, load_sigma_rules  # noqa: E402
 from lab.run_e2e_demo import run_demo  # noqa: E402
 
 
-def test_load_all_20_sigma_rules() -> None:
+def test_load_all_24_sigma_rules() -> None:
     rules = load_sigma_rules(SHIELD_ROOT / "rules" / "sigma")
-    assert len(rules) == 20
+    assert len(rules) == 24
     ids = {r["id"] for r in rules}
-    expected = {f"R{i:02d}" for i in range(1, 22) if i != 16}
+    expected = {f"R{i:02d}" for i in range(1, 26) if i != 16}
     assert ids == expected
     assert (SHIELD_ROOT / "rules" / "sigma" / "R16_deception_reserved.md").exists()
 
@@ -118,7 +118,7 @@ def test_damage_estimator_three_point_and_legal_boundary() -> None:
 
 def test_e2e_demo_passes_100_percent(tmp_path: Path) -> None:
     report = run_demo(tmp_path)
-    assert report["summary"]["sigma_rules_loaded"] == 20
+    assert report["summary"]["sigma_rules_loaded"] == 24
     assert report["summary"]["detection_rate_percent"] == 100.0
     assert report["summary"]["all_high_alerts_require_hitl"] is True
     assert (tmp_path / "e2e_report.json").exists()

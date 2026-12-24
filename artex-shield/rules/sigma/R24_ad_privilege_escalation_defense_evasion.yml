@@ -1,0 +1,25 @@
+title: ARTEX-R24 AD Privilege Escalation or Security Control Tampering
+id: R24
+status: experimental
+description: AD CS 인증서 템플릿 남용(ESC1 계열: 요청자와 다른 대상 SAN 지정 등), PIM·승인 절차를 우회한 특권 역할 활성화·영구 부여, Microsoft Defender·EDR 검사 제외 경로·프로세스 추가 등 AD 권한 상승·보안 통제 회피 패턴 탐지(정규화 이벤트 기준, 승인 관리자·변경 티켓 예외는 조직별 비공개 설정에서 관리).
+author: ARTEX-Shield Open Source Defense Project
+date: 2026-12-24
+level: high
+requires_hitl: true
+logsource:
+  category: identity_and_endpoint_audit
+  product: windows
+detection:
+  selection:
+    event_type:
+      - "adcs_certificate_request_anomaly"
+      - "privileged_role_activation_anomaly"
+      - "security_exclusion_added"
+    approved: "false"
+  condition: selection
+tags:
+  - attack.privilege_escalation
+  - attack.credential_access
+  - attack.defense_evasion
+falsepositives:
+  - 정상 서버 인증서 발급·비상 Break-Glass 권한 부여·중앙 보안팀의 승인된 백신 예외 배포(최소 2주 섀도 모드 검증 후 config 예외 적용 필요)

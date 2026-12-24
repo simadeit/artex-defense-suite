@@ -1,0 +1,24 @@
+title: ARTEX-R25 Automated SQLi Response Size Spike or High-Speed URI Enumeration
+id: R25
+status: experimental
+description: 단시간 다수 파라미터 변조를 동반한 SQL 인젝션 의심 요청이 HTTP 200과 함께 평소 대비 비정상적으로 큰 응답을 반환하는 데이터 추출 징후, 또는 동일 출발지의 고속 URI 열거 패턴 탐지(정규화 이벤트 기준, 응답 크기 배수·URI 개수 임계치는 조직별 비공개 설정에서 관리, User-Agent는 보조 단서로만 활용).
+author: ARTEX-Shield Open Source Defense Project
+date: 2026-12-24
+level: high
+requires_hitl: true
+logsource:
+  category: webserver
+  product: generic
+detection:
+  selection:
+    event_type:
+      - "sqli_response_spike"
+      - "uri_enumeration_burst"
+    approved: "false"
+  condition: selection
+tags:
+  - attack.initial_access
+  - attack.reconnaissance
+  - attack.collection
+falsepositives:
+  - SQL 예약어 유사 문자열이 포함된 정상 대용량 검색·리포트 다운로드, 승인된 QA·성능 테스트 봇(최소 2주 섀도 모드 검증 후 config 예외 적용 필요)

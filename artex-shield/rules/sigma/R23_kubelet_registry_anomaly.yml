@@ -1,0 +1,24 @@
+title: ARTEX-R23 Unauthenticated Kubelet API Access or Private Registry Anomaly
+id: R23
+status: experimental
+description: 컨테이너·쿠버네티스 제어면의 무인증·비인가 Kubelet API 파드 명령 실행(exec/run/attach) 또는 프라이빗 이미지 레지스트리의 비정상 대량 pull·운영 태그 비인가 덮어쓰기 패턴 탐지(정규화 이벤트 기준, 승인 API 서버·CI/CD 주체 예외는 조직별 비공개 설정에서 관리).
+author: ARTEX-Shield Open Source Defense Project
+date: 2026-12-24
+level: high
+requires_hitl: true
+logsource:
+  category: kubernetes_audit
+  product: kubernetes
+detection:
+  selection:
+    event_type:
+      - "kubelet_unauth_exec"
+      - "registry_bulk_pull"
+      - "registry_tag_overwrite"
+    approved: "false"
+  condition: selection
+tags:
+  - attack.execution
+  - attack.persistence
+falsepositives:
+  - 클러스터 진단 에이전트·비상 수동 핫픽스 이미지 푸시·승인된 대량 배포 pull(최소 2주 섀도 모드 검증 후 config 예외 적용 필요)

@@ -229,7 +229,7 @@ mod tests {
     }
 
     #[test]
-    fn loads_all_20_sigma_rule_files() {
+    fn loads_all_24_sigma_rule_files() {
         let dir = Path::new(env!("CARGO_MANIFEST_DIR")).join("../../artex-shield/rules/sigma");
         let mut ids = Vec::new();
         for entry in std::fs::read_dir(&dir).unwrap() {
@@ -243,7 +243,7 @@ mod tests {
             }
         }
         ids.sort();
-        assert_eq!(ids.len(), 20, "{:?}", ids);
+        assert_eq!(ids.len(), 24, "{:?}", ids);
         assert!(!ids.contains(&"R16".to_string()));
     }
 }

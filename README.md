@@ -8,7 +8,7 @@
 | 제품 | 대상 | 핵심 기능 | 외부 의존성 |
 |---|---|---|---|
 | **유출장부 (`leakledger/`)** | 개인 · 소상공인 | 온디바이스 SQLite 원장, 민감정보 자동 마스킹, 로컬 웹 UI(`127.0.0.1:8765`), `S1~S3` 공식 안내 가이드, 별도 영세기업 문답형 체크리스트(`smallbiz_qa.py`) | Python 3 표준 라이브러리만 사용 (0건) |
-| **ARTEX-Shield (`artex-shield/`)** | 기업 · 보안팀 | `R01~R21` 일반 행위 Sigma YAML 룰 20종(`R16` 디셉션 예약), 탐지·상관 엔진(HITL 강제), 6단계 피해규모 추정 엔진(`T+1h/24h/72h`), 비파괴 리눅스 포렌식 수집 키트, 1계층 디셉션 모듈, 예방적 실행 통제 템플릿 4종, 격리 랩 E2E 데모 | Python 3 표준 라이브러리 + Bash (선택: PyYAML) |
+| **ARTEX-Shield (`artex-shield/`)** | 기업 · 보안팀 | 일반 행위 Sigma YAML 룰 24종(`R01~R15·R17~R25`, `R16` 디셉션 예약), 탐지·상관 엔진(HITL 강제), 6단계 피해규모 추정 엔진(`T+1h/24h/72h`), 비파괴 리눅스 포렌식 수집 키트, 1계층 디셉션 모듈, 예방적 실행 통제 템플릿 4종, 격리 랩 E2E 데모 | Python 3 표준 라이브러리 + Bash (선택: PyYAML) |
 
 ## 2. 빠른 시작 (Quick Start)
 
@@ -97,7 +97,7 @@ python3 tools/security_static_check.py
 
 ## 6. Rust 고속 로그·룰 매칭 CLI (`artex-log-matcher`)
 
-Python `detector.py`·`ecs_export.py`와 동일한 판정(20종 Sigma 룰, R16↔R03/R06/R21 → `CORR-R16` 상관, 고위험 경보 `requires_hitl: true` 강제)과 ECS/Wazuh JSONL 출력을 **순수 Rust 표준 라이브러리(외부 크레이트 0건)** 단일 바이너리로 제공합니다. Python 코어는 레퍼런스로 그대로 유지합니다.
+Python `detector.py`·`ecs_export.py`와 동일한 판정(24종 Sigma 룰, R16↔R03/R06/R21 → `CORR-R16` 상관, 고위험 경보 `requires_hitl: true` 강제)과 ECS/Wazuh JSONL 출력을 **순수 Rust 표준 라이브러리(외부 크레이트 0건)** 단일 바이너리로 제공합니다. Python 코어는 레퍼런스로 그대로 유지합니다.
 
 ```bash
 cd rust/artex-log-matcher
@@ -110,7 +110,7 @@ cargo test --offline
 ```
 
 - 선택 옵션 `--thresholds <yaml>`: 비공개 임계치 파일(미지정 시 Python 기본값과 동일한 예시 출발값).
-- 동등성 검증: `pytest tests/test_rust_matcher.py` (E2E 데모 18건, 20종 룰 전 분기를 포함한 확장 합성 이벤트, 10,008건 반복 이벤트에서 경보 전체·룰 ID·`requires_hitl`·ECS JSONL이 Python과 완전 일치).
+- 동등성 검증: `pytest tests/test_rust_matcher.py` (E2E 데모 18건, 24종 룰 전 분기를 포함한 확장 합성 이벤트, 10,008건 반복 이벤트에서 경보 전체·룰 ID·`requires_hitl`·ECS JSONL이 Python과 완전 일치).
 
 ### 실측 벤치마크 (2026-12-24, 합성 이벤트 10,008건 = E2E 데모 18건 반복, 경보 6,677건/회)
 
@@ -186,3 +186,19 @@ Expand-Archive .\leakledger-rs-windows-x86_64.zip
 ```
 
 ※ 현재 릴리스는 비공개 저장소의 Draft 상태이므로 저장소 접근 권한이 있는 사용자만 받을 수 있습니다. 공개 배포 여부는 별도 검토·승인 후 결정합니다.
+
+## 9. 일반 탐지 룰 24종 (`R01~R15·R17~R25`, `R16` 예약)
+
+`artex-shield/rules/sigma/`에는 일반 행위 Sigma YAML 룰 24종이 있습니다(`R16`은 1계층 디셉션 예약 슬롯으로 `.md` 설명만 둡니다). 2026-12-24에 블루·레드팀이 합의한 차기 룰 4종을 추가했습니다.
+
+| 룰 | 탐지 대상 | 정규화 `event_type` |
+|---|---|---|
+| `R22` | 클라우드 관리 플레인 원격 명령 실행 악용(AWS SSM `SendCommand`·Azure Run Command·GCP OS Config 등) | `cloud_remote_command`, `cloud_remote_command_fanout` |
+| `R23` | 무인증·비인가 Kubelet API 파드 실행, 프라이빗 레지스트리 대량 pull·운영 태그 덮어쓰기 | `kubelet_unauth_exec`, `registry_bulk_pull`, `registry_tag_overwrite` |
+| `R24` | AD CS 템플릿 남용(ESC1 계열), PIM·승인 절차 우회 특권 역할 활성화, Defender·EDR 제외 항목 추가 | `adcs_certificate_request_anomaly`, `privileged_role_activation_anomaly`, `security_exclusion_added` |
+| `R25` | 자동화 SQLi 응답 크기 급증, 고속 URI 열거 | `sqli_response_spike`, `uri_enumeration_burst` |
+
+- `R22~R25`는 기존 룰과 같은 스키마(`detection.selection` 단일 선택 + `condition: selection`)를 쓰며, 클라우드·쿠버네티스·ID·웹 원본 로그를 위 정규화 `event_type`으로 변환한 이벤트를 입력으로 받습니다.
+- `R22~R24`와 `R25`는 정규화 단계에서 승인된 작업으로 판정된 이벤트(`approved: "true"`)를 제외합니다. 승인 주체·응답 크기 배수·URI 개수 같은 조직별 임계치와 예외 목록은 공개 룰에 넣지 않고 각 조직의 비공개 설정·정규화 단계에서 관리합니다.
+- 모든 신규 룰은 `status: experimental`이며 최소 2주 섀도 모드 검증 후 승격하고, 파괴적 대응은 HITL 승인이 필수입니다.
+- 합성 테스트 이벤트: `artex-shield/tests/fixtures/r22_r25_synthetic_events.jsonl` · 검증: `pytest tests/test_rules_r22_r25.py` (Python·Rust 동등성 포함).
