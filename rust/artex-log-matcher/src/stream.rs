@@ -1,0 +1,2047 @@
+//! 실시간 JSONL 스트리밍 탐지 서브커맨드 `stream` (순수 Rust std 전용).
+//!
+//! - 입력: `--stdin` NDJSON 또는 `--listen 127.0.0.1:PORT` 루프백 HTTP(`POST /ingest`).
+//! - 탐지: 기존 `Detector::evaluate_events` 를 유한 슬라이딩 윈도우에 재평가(인터페이스 재사용).
+//! - 방어: 유한 키 상한(BoundedState) · 미래 타임스탬프 스큐 차단 · 라인 길이 상한 · 비신뢰 입력 기본.
+//! - 경보: 4-튜플 쿨다운, HIGH/CRITICAL 우선 출력, 제어문자 제거·HTML 이스케이프.
+//! - 증거: HIGH/CRITICAL 시 SHA-256 해시체인 DFIR 번들 + `artex.stream_to_leakledger.v1` 초안.
+//! - HITL: 탐지·경보·증거 기록만 수행하며 차단·격리 등 파괴적 조치는 하지 않는다.
+
+use crate::crypto::{constant_time_eq, hmac_sha256_hex, sha256_hex};
+use crate::json::{self, Json};
+use crate::matcher::{Alert, Detector};
+use std::collections::{BTreeMap, HashMap, VecDeque};
+use std::fs::{self, OpenOptions};
+use std::io::{BufRead, BufReader, Read, Write};
+use std::net::{TcpListener, TcpStream};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+const VERSION: &str = env!("CARGO_PKG_VERSION");
+const GENESIS: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+const SNIPPET_MAX_BYTES: usize = 256;
+const RING_MAX_EVENTS: usize = 20_000;
+const RING_MAX_BYTES: usize = 16 * 1024 * 1024;
+const MAX_HTTP_BODY: usize = 8 * 1024 * 1024;
+const MAX_HTTP_HEADER: usize = 16 * 1024;
+const META_COOLDOWN_SECS: i64 = 300;
+
+pub const HITL_NOTICE: &str = "[NOTICE] Detection, alerting & local SHA-256 snapshot only (HITL). No auto-blocking or hack-back. Alerts are masked by default; operator is responsible for authorization, PII/cross-border compliance, and statutory reporting.";
+
+// ───────────────────────────── 설정 ─────────────────────────────
+
+#[derive(Debug, Clone)]
+pub struct StreamConfig {
+    pub max_keys: usize,
+    pub short_window_secs: i64,
+    pub long_window_secs: i64,
+    pub max_line_bytes: usize,
+    pub untrusted_input: bool,
+    pub max_future_skew_secs: i64,
+    pub critical_cooldown_secs: i64,
+    pub high_cooldown_secs: i64,
+    pub snapshot_dir: Option<PathBuf>,
+    pub leakledger_dir: Option<PathBuf>,
+    pub out_path: Option<PathBuf>,
+    pub rules_dir: PathBuf,
+    pub thresholds: Option<PathBuf>,
+    /// 평가 주기: 이 건수마다(또는 flush 시) 슬라이딩 윈도우 재평가.
+    pub eval_every: usize,
+    /// 평가 주기 상한(밀리초).
+    pub eval_interval_ms: u64,
+}
+
+impl Default for StreamConfig {
+    fn default() -> Self {
+        StreamConfig {
+            max_keys: 100_000,
+            short_window_secs: 900,
+            long_window_secs: 57_600,
+            max_line_bytes: 65_536,
+            untrusted_input: true,
+            max_future_skew_secs: 300,
+            critical_cooldown_secs: 300,
+            high_cooldown_secs: 900,
+            snapshot_dir: None,
+            leakledger_dir: None,
+            out_path: None,
+            rules_dir: PathBuf::from("../../artex-shield/rules/sigma"),
+            thresholds: None,
+            eval_every: 32,
+            eval_interval_ms: 250,
+        }
+    }
+}
+
+// ───────────────────────────── 시각 유틸 ─────────────────────────────
+
+pub fn now_epoch() -> i64 {
+    SystemTime::now().duration_since(UNIX_EPOCH).map(|d| d.as_secs() as i64).unwrap_or(0)
+}
+
+fn civil_from_days(z: i64) -> (i64, i64, i64) {
+    let z = z + 719_468;
+    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
+    let doe = z - era * 146_097;
+    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
+    let y = yoe + era * 400;
+    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
+    let mp = (5 * doy + 2) / 153;
+    let d = doy - (153 * mp + 2) / 5 + 1;
+    let m = if mp < 10 { mp + 3 } else { mp - 9 };
+    (if m <= 2 { y + 1 } else { y }, m, d)
+}
+
+pub fn format_utc(epoch: i64) -> String {
+    let days = epoch.div_euclid(86_400);
+    let secs = epoch.rem_euclid(86_400);
+    let (y, m, d) = civil_from_days(days);
+    format!("{:04}-{:02}-{:02}T{:02}:{:02}:{:02}Z", y, m, d, secs / 3600, (secs % 3600) / 60, secs % 60)
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146_097 + doe - 719_468
+}
+
+pub fn parse_iso_epoch(ts: &str) -> Option<i64> {
+    let s = ts.trim();
+    let b = s.as_bytes();
+    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b't' && b[10] != b' ') || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    if !b[..19].iter().enumerate().all(|(i, c)| matches!(i, 4 | 7 | 10 | 13 | 16) || c.is_ascii_digit()) {
+        return None;
+    }
+    let y: i64 = s[0..4].parse().ok()?;
+    let mo: i64 = s[5..7].parse().ok()?;
+    let d: i64 = s[8..10].parse().ok()?;
+    let h: i64 = s[11..13].parse().ok()?;
+    let mi: i64 = s[14..16].parse().ok()?;
+    let se: i64 = s[17..19].parse().ok()?;
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || se > 60 {
+        return None;
+    }
+    let mut rest = &s[19..];
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits = after_dot.bytes().take_while(|c| c.is_ascii_digit()).count();
+        rest = &after_dot[digits..];
+    }
+    let off: i64 = if rest.is_empty() || rest == "Z" || rest == "z" {
+        0
+    } else if rest.len() >= 6 && (rest.starts_with('+') || rest.starts_with('-')) && rest.as_bytes()[3] == b':' {
+        let sign = if rest.starts_with('-') { -1 } else { 1 };
+        let tzh: i64 = rest[1..3].parse().ok()?;
+        let tzm: i64 = rest[4..6].parse().ok()?;
+        if rest.len() != 6 || tzh > 23 || tzm > 59 {
+            return None;
+        }
+        sign * (tzh * 3600 + tzm * 60)
+    } else {
+        return None;
+    };
+    Some(days_from_civil(y, mo, d) * 86_400 + h * 3600 + mi * 60 + se - off)
+}
+
+fn event_epoch(ev: &Json) -> Option<i64> {
+    for key in ["timestamp", "@timestamp", "time", "event_time"] {
+        if let Some(v) = ev.get(key) {
+            match v {
+                Json::Str(s) => {
+                    if let Some(e) = parse_iso_epoch(s) {
+                        return Some(e);
+                    }
+                    if let Ok(n) = s.trim().parse::<f64>() {
+                        return Some(normalize_epoch_number(n));
+                    }
+                }
+                Json::Int(i) => return Some(normalize_epoch_number(*i as f64)),
+                Json::Float(f) => return Some(normalize_epoch_number(*f)),
+                _ => {}
+            }
+        }
+    }
+    None
+}
+
+fn normalize_epoch_number(n: f64) -> i64 {
+    // 밀리초 단위 epoch 보정
+    if n.abs() > 1.0e11 {
+        (n / 1000.0) as i64
+    } else {
+        n as i64
+    }
+}
+
+// ───────────────────────────── 출력 살균 ─────────────────────────────
+
+/// 제어문자·ANSI 이스케이프 제거 후 `<`, `>`, `&` 이스케이프, 최대 256바이트로 절단.
+pub fn sanitize_text(input: &str, max_bytes: usize) -> String {
+    let chars: Vec<char> = input.chars().collect();
+    let mut cleaned = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < chars.len() {
+        let c = chars[i];
+        if c == '\u{1b}' {
+            // CSI: ESC [ ... 최종 바이트(0x40~0x7E)
+            if i + 1 < chars.len() && chars[i + 1] == '[' {
+                i += 2;
+                while i < chars.len() && !matches!(chars[i], '@'..='~') {
+                    i += 1;
+                }
+                i += 1;
+            } else if i + 1 < chars.len() && chars[i + 1] == ']' {
+                // OSC: ESC ] ... BEL 또는 ESC \
+                i += 2;
+                while i < chars.len() && chars[i] != '\u{7}' && chars[i] != '\u{1b}' {
+                    i += 1;
+                }
+                i += 1;
+            } else {
+                i += 2;
+            }
+            continue;
+        }
+        if c == '\n' || c == '\r' || c.is_control() || ('\u{80}'..='\u{9f}').contains(&c) {
+            cleaned.push(' ');
+        } else {
+            cleaned.push(c);
+        }
+        i += 1;
+    }
+    let escaped = cleaned.replace('&', "&amp;").replace('<', "&lt;").replace('>', "&gt;");
+    if escaped.len() <= max_bytes {
+        return escaped;
+    }
+    let mut end = max_bytes;
+    while end > 0 && !escaped.is_char_boundary(end) {
+        end -= 1;
+    }
+    let mut cut = escaped[..end].to_string();
+    // 엔티티 중간 절단 방지
+    if let Some(amp) = cut.rfind('&') {
+        if !cut[amp..].contains(';') {
+            cut.truncate(amp);
+        }
+    }
+    cut
+}
+
+fn sanitize_json(v: &Json) -> Json {
+    match v {
+        Json::Str(s) => Json::Str(sanitize_text(s, SNIPPET_MAX_BYTES)),
+        Json::Array(a) => Json::Array(a.iter().map(sanitize_json).collect()),
+        Json::Object(o) => Json::Object(o.iter().map(|(k, x)| (sanitize_text(k, 128), sanitize_json(x))).collect()),
+        other => other.clone(),
+    }
+}
+
+/// IPv4 → /24 절단. 그 외(IPv6·익명화 값)는 원문 유지가 아닌 축약 표기.
+pub fn mask_ip_24(ip: &str) -> String {
+    let parts: Vec<&str> = ip.split('.').collect();
+    if parts.len() == 4 && parts.iter().all(|p| !p.is_empty() && p.len() <= 3 && p.bytes().all(|b| b.is_ascii_digit())) {
+        return format!("{}.{}.{}.0/24", parts[0], parts[1], parts[2]);
+    }
+    if ip.contains(':') && ip.matches(':').count() >= 2 {
+        let groups: Vec<&str> = ip.split(':').collect();
+        let keep: Vec<&str> = groups.iter().take(3).copied().collect();
+        return format!("{}::/48", keep.join(":"));
+    }
+    ip.to_string()
+}
+
+// ───────────────────────────── 유한 상태 ─────────────────────────────
+
+/// 키 개수 상한이 있는 LRU 맵. 상한 초과 시 가장 오래 사용되지 않은 키를 축출하고 eviction_count 증가.
+pub struct BoundedState<V> {
+    map: HashMap<String, (V, u64)>,
+    max_keys: usize,
+    tick: u64,
+    pub eviction_count: u64,
+}
+
+impl<V> BoundedState<V> {
+    pub fn new(max_keys: usize) -> Self {
+        BoundedState { map: HashMap::new(), max_keys: max_keys.max(1), tick: 0, eviction_count: 0 }
+    }
+
+    pub fn len(&self) -> usize {
+        self.map.len()
+    }
+
+    pub fn get(&self, key: &str) -> Option<&V> {
+        self.map.get(key).map(|(v, _)| v)
+    }
+
+    pub fn contains(&self, key: &str) -> bool {
+        self.map.contains_key(key)
+    }
+
+    /// 삽입/갱신. 상한 초과로 축출이 발생하면 true.
+    pub fn insert(&mut self, key: String, value: V) -> bool {
+        self.tick += 1;
+        let tick = self.tick;
+        if let Some(slot) = self.map.get_mut(&key) {
+            *slot = (value, tick);
+            return false;
+        }
+        let mut evicted = false;
+        if self.map.len() >= self.max_keys {
+            if let Some(oldest) = self.map.iter().min_by_key(|(_, (_, t))| *t).map(|(k, _)| k.clone()) {
+                self.map.remove(&oldest);
+                self.eviction_count += 1;
+                evicted = true;
+            }
+        }
+        self.map.insert(key, (value, tick));
+        evicted
+    }
+
+    pub fn touch(&mut self, key: &str) {
+        self.tick += 1;
+        let tick = self.tick;
+        if let Some(slot) = self.map.get_mut(key) {
+            slot.1 = tick;
+        }
+    }
+}
+
+// ───────────────────────────── 링버퍼 ─────────────────────────────
+
+#[derive(Clone)]
+struct RingEntry {
+    captured_at: i64,
+    raw: String,
+}
+
+struct Ring {
+    entries: VecDeque<RingEntry>,
+    bytes: usize,
+}
+
+impl Ring {
+    fn new() -> Self {
+        Ring { entries: VecDeque::new(), bytes: 0 }
+    }
+    fn push(&mut self, e: RingEntry, long_window: i64) {
+        self.bytes += e.raw.len();
+        let newest = e.captured_at;
+        self.entries.push_back(e);
+        while let Some(front) = self.entries.front() {
+            let too_old = newest - front.captured_at > long_window;
+            if too_old || self.entries.len() > RING_MAX_EVENTS || self.bytes > RING_MAX_BYTES {
+                let f = self.entries.pop_front().unwrap();
+                self.bytes -= f.raw.len();
+            } else {
+                break;
+            }
+        }
+    }
+}
+
+// ───────────────────────────── 통계 ─────────────────────────────
+
+#[derive(Default, Clone)]
+pub struct Stats {
+    pub processed: u64,
+    pub dropped: u64,
+    pub parse_errors: u64,
+    pub skewed: u64,
+    pub oversized: u64,
+    pub suppressed: u64,
+    pub alerts_by_level: BTreeMap<String, u64>,
+    pub log_gaps: u64,
+    pub snapshots: u64,
+}
+
+// ───────────────────────────── 출력 싱크 ─────────────────────────────
+
+pub trait AlertSink: Send {
+    fn emit(&mut self, line: &str, priority: bool);
+    fn flush_low(&mut self) {}
+}
+
+/// stdout 또는 `--out` 파일. HIGH/CRITICAL 은 즉시 기록·flush, LOW/MEDIUM 은 별도 버퍼에 모아 나중에 기록.
+pub struct LineSink {
+    priority_out: Box<dyn Write + Send>,
+    low_buffer: Vec<String>,
+    low_buffer_cap: usize,
+    pub low_dropped: u64,
+}
+
+impl LineSink {
+    pub fn new(out_path: Option<&Path>) -> Result<Self, String> {
+        let w: Box<dyn Write + Send> = match out_path {
+            Some(p) => {
+                if let Some(parent) = p.parent() {
+                    if !parent.as_os_str().is_empty() {
+                        fs::create_dir_all(parent).map_err(|e| format!("{}: {}", parent.display(), e))?;
+                    }
+                }
+                Box::new(OpenOptions::new().create(true).append(true).open(p).map_err(|e| format!("출력 파일 열기 실패 {}: {}", p.display(), e))?)
+            }
+            None => Box::new(std::io::stdout()),
+        };
+        Ok(LineSink { priority_out: w, low_buffer: Vec::new(), low_buffer_cap: 10_000, low_dropped: 0 })
+    }
+}
+
+impl AlertSink for LineSink {
+    fn emit(&mut self, line: &str, priority: bool) {
+        if priority {
+            let _ = writeln!(self.priority_out, "{}", line);
+            let _ = self.priority_out.flush();
+        } else if self.low_buffer.len() < self.low_buffer_cap {
+            self.low_buffer.push(line.to_string());
+        } else {
+            self.low_dropped += 1;
+        }
+    }
+    fn flush_low(&mut self) {
+        for l in self.low_buffer.drain(..) {
+            let _ = writeln!(self.priority_out, "{}", l);
+        }
+        let _ = self.priority_out.flush();
+    }
+}
+
+// ───────────────────────────── 엔진 ─────────────────────────────
+
+#[derive(Clone)]
+struct EmittedAlert {
+    id: String,
+    json_line: String,
+    level: String,
+    rule_id: String,
+    title: String,
+    host: String,
+    src_ip: String,
+    matched_count: i128,
+    correlated_rules: Vec<String>,
+    event_time: i64,
+    captured_at: i64,
+}
+
+pub struct StreamEngine {
+    cfg: StreamConfig,
+    detector: Detector,
+    window: VecDeque<(i64, Json)>,
+    ring: Ring,
+    keys: BoundedState<()>,
+    cooldowns: BoundedState<(i64, u64)>,
+    watermark: Option<i64>,
+    meta_last_emit: Option<i64>,
+    last_evictions_seen: u64,
+    pub stats: Stats,
+    since_eval: usize,
+    last_eval: Instant,
+    pending_gaps: Vec<Json>,
+    alert_seq: u64,
+    prev_bundle_hash: String,
+    started: Instant,
+    recent_alerts: VecDeque<String>,
+}
+
+impl StreamEngine {
+    pub fn new(cfg: StreamConfig) -> Result<Self, String> {
+        let mut detector = Detector::new(&cfg.rules_dir, cfg.thresholds.as_deref())?;
+        detector.trust_approved = !cfg.untrusted_input;
+        let keys = BoundedState::new(cfg.max_keys);
+        let cooldowns = BoundedState::new(cfg.max_keys);
+        Ok(StreamEngine {
+            cfg,
+            detector,
+            window: VecDeque::new(),
+            ring: Ring::new(),
+            keys,
+            cooldowns,
+            watermark: None,
+            meta_last_emit: None,
+            last_evictions_seen: 0,
+            stats: Stats::default(),
+            since_eval: 0,
+            last_eval: Instant::now(),
+            pending_gaps: Vec::new(),
+            alert_seq: 0,
+            prev_bundle_hash: GENESIS.to_string(),
+            started: Instant::now(),
+            recent_alerts: VecDeque::new(),
+        })
+    }
+
+    pub fn rules_loaded(&self) -> usize {
+        self.detector.rules.len()
+    }
+
+    pub fn eviction_count(&self) -> u64 {
+        self.keys.eviction_count + self.cooldowns.eviction_count
+    }
+
+
+    fn record_gap(&mut self, reason: &str, at: i64, extra: Vec<(&str, Json)>) {
+        let mut pairs: Vec<(&str, Json)> = vec![
+            ("event_type", Json::Str("log_gap".into())),
+            ("log_gap", Json::Bool(true)),
+            ("gap_reason", Json::Str(reason.into())),
+            ("gap_start_utc", Json::Str(format_utc(at))),
+            ("gap_end_utc", Json::Str(format_utc(at))),
+            ("synthetic", Json::Bool(true)),
+        ];
+        pairs.extend(extra);
+        let gap = json::obj(pairs);
+        let raw = json::dumps(&gap);
+        self.ring.push(RingEntry { captured_at: at, raw }, self.cfg.long_window_secs);
+        self.pending_gaps.push(gap);
+        self.stats.log_gaps += 1;
+    }
+
+    /// 원시 라인(개행 제외)을 처리한다. `now` 는 수신 시각(ingest_time, epoch 초).
+    pub fn ingest_line(&mut self, raw: &[u8], now: i64, sink: &mut dyn AlertSink) {
+        if raw.len() > self.cfg.max_line_bytes {
+            self.stats.oversized += 1;
+            self.stats.parse_errors += 1;
+            self.record_gap("oversized_line", now, vec![("line_bytes", Json::Int(raw.len() as i128))]);
+            return;
+        }
+        let text = match std::str::from_utf8(raw) {
+            Ok(t) => t.trim(),
+            Err(_) => {
+                self.stats.parse_errors += 1;
+                self.record_gap("parse_error", now, vec![("detail", Json::Str("invalid utf-8".into()))]);
+                return;
+            }
+        };
+        if text.is_empty() {
+            return;
+        }
+        match json::parse(text) {
+            Ok(Json::Object(_)) => {}
+            Ok(Json::Array(items)) => {
+                for item in items {
+                    let line = json::dumps(&item);
+                    self.ingest_event(item, &line, now, sink);
+                }
+                return;
+            }
+            Ok(_) => {
+                self.stats.parse_errors += 1;
+                self.record_gap("parse_error", now, vec![("detail", Json::Str("not a JSON object".into()))]);
+                return;
+            }
+            Err(e) => {
+                self.stats.parse_errors += 1;
+                self.record_gap("parse_error", now, vec![("detail", Json::Str(sanitize_text(&e, 128)))]);
+                return;
+            }
+        }
+        let ev = json::parse(text).unwrap();
+        self.ingest_event(ev, text, now, sink);
+    }
+
+    pub fn ingest_event(&mut self, ev: Json, raw: &str, now: i64, sink: &mut dyn AlertSink) {
+        if !matches!(ev, Json::Object(_)) {
+            self.stats.parse_errors += 1;
+            self.record_gap("parse_error", now, vec![("detail", Json::Str("not a JSON object".into()))]);
+            return;
+        }
+        let ev = crate::matcher::normalize_event_for_ingest(&ev);
+        self.stats.processed += 1;
+        self.ring.push(RingEntry { captured_at: now, raw: raw.to_string() }, self.cfg.long_window_secs);
+
+        // 시각 검증: event_time 과 ingest_time 분리
+        let mut et = now;
+        let mut skewed = false;
+        if let Some(parsed) = event_epoch(&ev) {
+            if parsed > now + self.cfg.max_future_skew_secs {
+                skewed = true;
+                self.stats.skewed += 1;
+                self.record_gap(
+                    "clock_skew",
+                    now,
+                    vec![
+                        ("event_time_utc", Json::Str(format_utc(parsed))),
+                        ("ingest_time_utc", Json::Str(format_utc(now))),
+                        ("max_future_skew_secs", Json::Int(self.cfg.max_future_skew_secs as i128)),
+                    ],
+                );
+            } else {
+                et = parsed;
+            }
+        }
+        if !skewed {
+            self.watermark = Some(self.watermark.map_or(et, |w| w.max(et)));
+        }
+
+        // 유한 키 상태: (host, src_ip) 추적
+        let host = field(&ev, "host", "unknown");
+        let src = field(&ev, "src_ip", "unknown");
+        let key = format!("{}|{}", host, src);
+        if self.keys.contains(&key) {
+            self.keys.touch(&key);
+        } else {
+            self.keys.insert(key, ());
+        }
+        self.maybe_meta_cardinality(now, sink);
+
+        self.window.push_back((et, ev));
+        self.prune_window();
+        self.since_eval += 1;
+        if self.since_eval >= self.cfg.eval_every.max(1) || self.last_eval.elapsed() >= Duration::from_millis(self.cfg.eval_interval_ms) {
+            self.evaluate(now, sink);
+        }
+    }
+
+    fn prune_window(&mut self) {
+        if let Some(w) = self.watermark {
+            let cutoff = w - self.cfg.long_window_secs;
+            self.window.retain(|(t, _)| *t >= cutoff);
+        }
+        let cap = self.cfg.max_keys.min(RING_MAX_EVENTS * 5);
+        while self.window.len() > cap {
+            self.window.pop_front();
+            self.stats.dropped += 1;
+        }
+    }
+
+    fn maybe_meta_cardinality(&mut self, now: i64, sink: &mut dyn AlertSink) {
+        let total = self.eviction_count();
+        if total <= self.last_evictions_seen {
+            return;
+        }
+        let due = self.meta_last_emit.map_or(true, |t| now - t >= META_COOLDOWN_SECS || now < t);
+        if !due {
+            return;
+        }
+        self.last_evictions_seen = total;
+        self.meta_last_emit = Some(now);
+        self.alert_seq += 1;
+        let doc = json::obj(vec![
+            ("alert_id", Json::Str(format!("meta-{}", self.alert_seq))),
+            ("rule_id", Json::Str("META-CARDINALITY-CAP".into())),
+            ("title", Json::Str("Bounded state key cap reached — LRU eviction active".into())),
+            ("level", Json::Str("high".into())),
+            ("eviction_count", Json::Int(total as i128)),
+            ("max_keys", Json::Int(self.cfg.max_keys as i128)),
+            ("tracked_keys", Json::Int(self.keys.len() as i128)),
+            ("emitted_at_utc", Json::Str(format_utc(now))),
+            ("requires_hitl", Json::Bool(true)),
+            ("hitl_required", Json::Bool(true)),
+            ("note", Json::Str("Key cardinality exceeded cap; oldest keys evicted (possible cardinality flood). Not silently dropped.".into())),
+        ]);
+        let line = sanitize_line_json(&doc);
+        sink.emit(&line, true);
+        self.push_recent(line);
+        *self.stats.alerts_by_level.entry("high".into()).or_insert(0) += 1;
+    }
+
+    fn push_recent(&mut self, line: String) {
+        self.recent_alerts.push_back(line);
+        while self.recent_alerts.len() > 500 {
+            self.recent_alerts.pop_front();
+        }
+    }
+
+    #[allow(dead_code)]
+    pub fn note_drop(&mut self, count: u64, now: i64) {
+        if count == 0 {
+            return;
+        }
+        self.stats.dropped += count;
+        self.record_gap("queue_drop", now, vec![("dropped_count", Json::Int(count as i128))]);
+    }
+
+    /// 슬라이딩 윈도우 재평가 및 경보 방출.
+    pub fn evaluate(&mut self, now: i64, sink: &mut dyn AlertSink) {
+        self.since_eval = 0;
+        self.last_eval = Instant::now();
+        if self.window.is_empty() {
+            return;
+        }
+        let events: Vec<Json> = self.window.iter().map(|(_, e)| e.clone()).collect();
+        let alerts = match self.detector.evaluate_events(&events) {
+            Ok(a) => a,
+            Err(_) => return,
+        };
+        // 우선순위: HIGH/CRITICAL 먼저 처리·출력, 이후 LOW/MEDIUM
+        let mut ordered: Vec<&Alert> = alerts.iter().collect();
+        ordered.sort_by_key(|a| if is_priority(&a.level) { 0 } else { 1 });
+        let mut emitted: Vec<EmittedAlert> = Vec::new();
+        for a in ordered {
+            let level = a.level.to_lowercase();
+            let target_key = target_key_for(a);
+            let key = format!("{}|{}|{}|{}", a.rule_id, a.host, a.src_ip, target_key);
+            let cooldown = match level.as_str() {
+                "critical" => self.cfg.critical_cooldown_secs,
+                "high" => self.cfg.high_cooldown_secs,
+                _ => self.cfg.high_cooldown_secs,
+            };
+            // 쿨다운 기준 시각: 워터마크(이벤트 시간) — 과거 로그 재생 시에도 일관
+            let clock = self.watermark.unwrap_or(now);
+            if let Some((last, suppressed)) = self.cooldowns.get(&key).copied() {
+                if clock >= last && clock - last < cooldown {
+                    let s = suppressed + 1;
+                    self.cooldowns.insert(key, (last, s));
+                    self.stats.suppressed += 1;
+                    continue;
+                }
+            }
+            let suppressed_prev = self.cooldowns.get(&key).map(|(_, s)| *s).unwrap_or(0);
+            self.cooldowns.insert(key.clone(), (clock, 0));
+            self.alert_seq += 1;
+            let id = format!("al-{:06}-{}", self.alert_seq, &sha256_hex(format!("{}|{}|{}", key, clock, self.alert_seq).as_bytes())[..8]);
+            let priority = is_priority(&level);
+            let hitl = a.requires_hitl || priority;
+            let doc = json::obj(vec![
+                ("alert_id", Json::Str(id.clone())),
+                ("rule_id", Json::Str(a.rule_id.clone())),
+                ("title", Json::Str(a.title.clone())),
+                ("level", Json::Str(level.clone())),
+                ("src_ip", Json::Str(a.src_ip.clone())),
+                ("host", Json::Str(a.host.clone())),
+                ("timestamp", Json::Str(a.timestamp.clone())),
+                ("matched_count", Json::Int(a.matched_count)),
+                ("evidence_summary", Json::Str(a.evidence_summary.clone())),
+                ("recommended_action", Json::Str(a.recommended_action.clone())),
+                ("requires_hitl", Json::Bool(hitl)),
+                ("hitl_required", Json::Bool(true)),
+                ("correlated_rules", json::arr_str(&a.correlated_rules)),
+                ("suppressed_since_last", Json::Int(suppressed_prev as i128)),
+                ("emitted_at_utc", Json::Str(format_utc(now))),
+                ("engine", Json::Str("artex-log-matcher/stream".into())),
+            ]);
+            let line = sanitize_line_json(&doc);
+            sink.emit(&line, priority);
+            self.push_recent(line.clone());
+            *self.stats.alerts_by_level.entry(level.clone()).or_insert(0) += 1;
+            if priority {
+                emitted.push(EmittedAlert {
+                    id,
+                    json_line: line,
+                    level,
+                    rule_id: a.rule_id.clone(),
+                    title: a.title.clone(),
+                    host: a.host.clone(),
+                    src_ip: a.src_ip.clone(),
+                    matched_count: a.matched_count,
+                    correlated_rules: a.correlated_rules.clone(),
+                    event_time: parse_iso_epoch(&a.timestamp).unwrap_or(clock),
+                    captured_at: now,
+                });
+            }
+        }
+        for e in emitted {
+            if let Some(dir) = self.cfg.snapshot_dir.clone() {
+                if let Err(err) = self.write_snapshot(&dir, &e) {
+                    eprintln!("경고: 스냅샷 기록 실패: {}", err);
+                }
+            }
+            if let Some(dir) = self.cfg.leakledger_dir.clone() {
+                if let Err(err) = self.write_leakledger(&dir, &e) {
+                    eprintln!("경고: LeakLedger 초안 기록 실패: {}", err);
+                }
+            }
+        }
+        sink.flush_low();
+    }
+
+    fn write_snapshot(&mut self, dir: &Path, e: &EmittedAlert) -> Result<PathBuf, String> {
+        let host_safe: String = e.host.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '_' }).collect();
+        let stamp = format_utc(e.captured_at).replace(['-', ':'], "");
+        let bundle_id = format!("snapshot_{}_{}_{}", if host_safe.is_empty() { "unknown".into() } else { host_safe }, stamp, e.id);
+        let bundle = dir.join(&bundle_id);
+        fs::create_dir_all(&bundle).map_err(|x| x.to_string())?;
+        set_mode(&bundle, 0o700);
+
+        // 1) raw_window.jsonl (링버퍼 원본 + 합성 log_gap 포함)
+        let mut raw = String::new();
+        let mut payloads: Vec<String> = Vec::new();
+        for r in &self.ring.entries {
+            raw.push_str(&r.raw);
+            raw.push('\n');
+            payloads.push(r.raw.clone());
+        }
+        write_private(&bundle.join("raw_window.jsonl"), raw.as_bytes())?;
+
+        // 2) alert.json
+        write_private(&bundle.join("alert.json"), format!("{}\n", e.json_line).as_bytes())?;
+
+        // 3) chain.jsonl — seq|captured_at_utc|prev_hash|payload_sha256
+        let mut chain = String::new();
+        let mut prev = self.prev_bundle_hash.clone();
+        let captured = format_utc(e.captured_at);
+        for (i, p) in payloads.iter().enumerate() {
+            let seq = i + 1;
+            let payload_sha = sha256_hex(p.as_bytes());
+            let entry_hash = sha256_hex(format!("{}|{}|{}|{}", seq, captured, prev, payload_sha).as_bytes());
+            let rec = json::obj(vec![
+                ("seq", Json::Int(seq as i128)),
+                ("captured_at_utc", Json::Str(captured.clone())),
+                ("prev_hash", Json::Str(prev.clone())),
+                ("payload_sha256", Json::Str(payload_sha)),
+                ("entry_hash", Json::Str(entry_hash.clone())),
+            ]);
+            chain.push_str(&json::dumps(&rec));
+            chain.push('\n');
+            prev = entry_hash;
+        }
+        let bundle_root = prev.clone();
+        write_private(&bundle.join("chain.jsonl"), chain.as_bytes())?;
+
+        // 4) chain_of_custody.json
+        let gap_count = self.ring.entries.iter().filter(|r| r.raw.contains("\"event_type\": \"log_gap\"")).count();
+        let custody = json::obj(vec![
+            ("bundle_id", Json::Str(bundle_id.clone())),
+            ("host", Json::Str(e.host.clone())),
+            ("daemon_version", Json::Str(VERSION.into())),
+            ("window_pre_sec", Json::Int(self.cfg.short_window_secs as i128)),
+            ("window_post_sec", Json::Int(0)),
+            ("captured_at_utc", Json::Str(captured.clone())),
+            ("prev_bundle_hash", Json::Str(self.prev_bundle_hash.clone())),
+            ("bundle_root_hash", Json::Str(bundle_root.clone())),
+            ("chain_entries", Json::Int(payloads.len() as i128)),
+            ("dropped_events_count", Json::Int(self.stats.dropped as i128)),
+            ("parse_error_count", Json::Int(self.stats.parse_errors as i128)),
+            ("log_gap_records_in_window", Json::Int(gap_count as i128)),
+            ("trigger_rule_id", Json::Str(e.rule_id.clone())),
+            ("trigger_level", Json::Str(e.level.clone())),
+            ("mode", Json::Str("read_only_non_destructive".into())),
+            ("legal_notice", Json::Str("[외부 변호사 최종 확인 필요] 로컬 SHA-256 스냅샷은 자체 무결성 참고용이며 공식 포렌식 증거능력을 보장하지 않습니다.".into())),
+        ]);
+        write_private(&bundle.join("chain_of_custody.json"), format!("{}\n", json::dumps_pretty(&custody)).as_bytes())?;
+
+        // 5) manifest.sha256
+        let mut manifest = String::new();
+        for name in ["raw_window.jsonl", "alert.json", "chain.jsonl", "chain_of_custody.json"] {
+            let bytes = fs::read(bundle.join(name)).map_err(|x| x.to_string())?;
+            manifest.push_str(&format!("{}  {}\n", sha256_hex(&bytes), name));
+        }
+        manifest.push_str(&format!("# bundle_root_hash {}\n# prev_bundle_hash {}\n", bundle_root, self.prev_bundle_hash));
+        write_private(&bundle.join("manifest.sha256"), manifest.as_bytes())?;
+
+        self.prev_bundle_hash = bundle_root;
+        self.stats.snapshots += 1;
+        Ok(bundle)
+    }
+
+    fn write_leakledger(&mut self, dir: &Path, e: &EmittedAlert) -> Result<(), String> {
+        fs::create_dir_all(dir).map_err(|x| x.to_string())?;
+        let has_gap = !self.pending_gaps.is_empty() || self.ring.entries.iter().any(|r| r.raw.contains("\"event_type\": \"log_gap\""));
+        let evidence_level = if has_gap { "추정" } else { "미확인" };
+        let mut warnings: Vec<String> = Vec::new();
+        if has_gap {
+            warnings.push("사건 구간에 log_gap 이 있어 evidence_level 을 '추정' 이하로 강등했습니다. 원본 로그 재수집·해시 검증 전 승격 불가.".into());
+        }
+        let earliest = self.window.front().map(|(t, _)| *t).unwrap_or(e.event_time);
+        let bundle_root = if self.cfg.snapshot_dir.is_some() { self.prev_bundle_hash.clone() } else { String::new() };
+        let doc = json::obj(vec![
+            ("schema_version", Json::Str("artex.stream_to_leakledger.v1".into())),
+            ("draft_id", Json::Str(format!("draft-{}", e.id))),
+            ("target_track", Json::Str("ops_incident_draft".into())),
+            ("status", Json::Str("draft_unverified".into())),
+            ("source_engine", Json::Str("artex-log-matcher/stream".into())),
+            ("source_version", Json::Str(VERSION.into())),
+            ("created_at_utc", Json::Str(format_utc(e.captured_at))),
+            (
+                "timeline",
+                json::obj(vec![
+                    ("earliest_compromise_at_utc", Json::Str(format_utc(earliest))),
+                    ("alert_triggered_at_utc", Json::Str(format_utc(e.captured_at))),
+                    ("snapshot_window_start_utc", Json::Str(format_utc(self.window.iter().map(|(t, _)| *t).min().unwrap_or(earliest)))),
+                    ("snapshot_window_end_utc", Json::Str(format_utc(e.captured_at))),
+                ]),
+            ),
+            (
+                "trigger_alerts",
+                Json::Array(vec![json::obj(vec![
+                    ("rule_id", Json::Str(sanitize_text(&e.rule_id, 64))),
+                    ("title", Json::Str(sanitize_text(&e.title, SNIPPET_MAX_BYTES))),
+                    ("level", Json::Str(e.level.clone())),
+                    ("matched_count", Json::Int(e.matched_count)),
+                    ("correlated_rules", json::arr_str(&e.correlated_rules)),
+                    ("requires_hitl", Json::Bool(true)),
+                ])]),
+            ),
+            (
+                "affected_assets",
+                json::obj(vec![
+                    ("hosts", json::arr_str(&[sanitize_text(&e.host, 128)])),
+                    ("src_ips_masked", json::arr_str(&[mask_ip_24(&e.src_ip)])),
+                    ("accounts_masked", Json::Array(vec![])),
+                    ("tables", Json::Object(vec![])),
+                ]),
+            ),
+            (
+                "damage_estimate",
+                json::obj(vec![
+                    ("evidence_level", Json::Str(evidence_level.into())),
+                    ("confirmed_rows_exposed", Json::Null),
+                    ("estimated_rows_upper_bound", Json::Null),
+                    ("stage", Json::Str("T+1h".into())),
+                    ("has_log_gap", Json::Bool(has_gap)),
+                    ("dropped_events_count", Json::Int(self.stats.dropped as i128)),
+                    ("log_continuity_warnings", json::arr_str(&warnings)),
+                ]),
+            ),
+            (
+                "evidence_ref",
+                json::obj(vec![
+                    ("bundle_id", Json::Str(format!("snapshot-{}", e.id))),
+                    ("bundle_root_hash", Json::Str(bundle_root)),
+                    ("manifest_path", Json::Str("manifest.sha256".into())),
+                    ("worm_transferred", Json::Bool(false)),
+                ]),
+            ),
+            (
+                "legal_review_items",
+                Json::Array(vec![
+                    json::obj(vec![("item", Json::Str("개인정보 보호법 제34조 유출 통지 해당 여부".into())), ("status", Json::Str("검토 필요 [법무 확인 필요]".into()))]),
+                    json::obj(vec![("item", Json::Str("정보통신망법 침해사고 신고·이용자 통지 해당 여부".into())), ("status", Json::Str("검토 필요 [법무 확인 필요]".into()))]),
+                ]),
+            ),
+            ("disclaimer", Json::Str("[법무 확인 필요] 실시간 기술 로그 기반 잠정 추정치이며, 금전 피해·과징금·법적 신고 의무 판단을 대체하지 않습니다.".into())),
+        ]);
+        let path = dir.join(format!("leakledger_draft_{}.json", e.id));
+        write_private(&path, format!("{}\n", json::dumps_pretty(&doc)).as_bytes())
+    }
+
+    pub fn metrics_json(&self) -> Json {
+        let elapsed = self.started.elapsed().as_secs_f64();
+        let eps = if elapsed > 0.0 { self.stats.processed as f64 / elapsed } else { 0.0 };
+        json::obj(vec![
+            ("eps", Json::Float((eps * 100.0).round() / 100.0)),
+            ("processed", Json::Int(self.stats.processed as i128)),
+            ("dropped", Json::Int(self.stats.dropped as i128)),
+            ("evicted", Json::Int(self.eviction_count() as i128)),
+            ("parse_errors", Json::Int(self.stats.parse_errors as i128)),
+            ("oversized_lines", Json::Int(self.stats.oversized as i128)),
+            ("clock_skew_events", Json::Int(self.stats.skewed as i128)),
+            ("log_gaps", Json::Int(self.stats.log_gaps as i128)),
+            ("suppressed_alerts", Json::Int(self.stats.suppressed as i128)),
+            ("snapshots", Json::Int(self.stats.snapshots as i128)),
+            ("tracked_keys", Json::Int(self.keys.len() as i128)),
+            ("window_events", Json::Int(self.window.len() as i128)),
+            ("watermark_utc", self.watermark.map(|w| Json::Str(format_utc(w))).unwrap_or(Json::Null)),
+            ("alerts_by_level", Json::Object(self.stats.alerts_by_level.iter().map(|(k, v)| (k.clone(), Json::Int(*v as i128))).collect())),
+        ])
+    }
+
+    pub fn summary_json(&self) -> Json {
+        let mut m = self.metrics_json();
+        if let Json::Object(o) = &mut m {
+            o.insert(0, ("engine".into(), Json::Str("artex-log-matcher/stream".into())));
+            o.insert(1, ("version".into(), Json::Str(VERSION.into())));
+            o.insert(2, ("rules_loaded".into(), Json::Int(self.rules_loaded() as i128)));
+            o.insert(3, ("mode".into(), Json::Str(if self.cfg.untrusted_input { "untrusted-input".into() } else { "trusted-input".into() })));
+        }
+        m
+    }
+}
+
+fn sanitize_line_json(doc: &Json) -> String {
+    json::dumps(&sanitize_json(doc))
+}
+
+fn is_priority(level: &str) -> bool {
+    matches!(level.to_lowercase().as_str(), "high" | "critical")
+}
+
+fn field(ev: &Json, key: &str, default: &str) -> String {
+    match ev.get(key) {
+        Some(v) => v.py_str(),
+        None => default.to_string(),
+    }
+}
+
+fn target_key_for(a: &Alert) -> String {
+    // evidence_summary 에서 경로 유사 토큰을 추출해 정규화(숫자 → :id)
+    let token = a
+        .evidence_summary
+        .split_whitespace()
+        .find(|t| t.starts_with('/'))
+        .map(|t| t.trim_end_matches([',', '.', ':', ';']))
+        .unwrap_or("");
+    let mut norm = String::new();
+    for seg in token.split('/') {
+        norm.push('/');
+        if !seg.is_empty() && seg.bytes().all(|b| b.is_ascii_digit()) {
+            norm.push_str(":id");
+        } else {
+            norm.push_str(seg);
+        }
+    }
+    if token.is_empty() {
+        String::new()
+    } else {
+        norm
+    }
+}
+
+fn set_mode(path: &Path, mode: u32) {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = fs::set_permissions(path, fs::Permissions::from_mode(mode));
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = (path, mode);
+    }
+}
+
+fn write_private(path: &Path, bytes: &[u8]) -> Result<(), String> {
+    let mut opts = OpenOptions::new();
+    opts.create(true).write(true).truncate(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.mode(0o600);
+    }
+    let mut f = opts.open(path).map_err(|e| format!("{}: {}", path.display(), e))?;
+    f.write_all(bytes).map_err(|e| format!("{}: {}", path.display(), e))?;
+    set_mode(path, 0o600);
+    Ok(())
+}
+
+/// DFIR 번들 검증: manifest 파일 해시 + chain.jsonl 재계산. 변조 시 Err.
+#[allow(dead_code)]
+pub fn verify_bundle(bundle: &Path) -> Result<String, String> {
+    let manifest = fs::read_to_string(bundle.join("manifest.sha256")).map_err(|e| e.to_string())?;
+    let mut prev_bundle = GENESIS.to_string();
+    let mut root_expected = String::new();
+    for line in manifest.lines() {
+        if let Some(r) = line.strip_prefix("# bundle_root_hash ") {
+            root_expected = r.trim().to_string();
+            continue;
+        }
+        if let Some(r) = line.strip_prefix("# prev_bundle_hash ") {
+            prev_bundle = r.trim().to_string();
+            continue;
+        }
+        let mut it = line.splitn(2, "  ");
+        let (h, name) = (it.next().unwrap_or(""), it.next().unwrap_or(""));
+        let bytes = fs::read(bundle.join(name)).map_err(|e| format!("{}: {}", name, e))?;
+        if sha256_hex(&bytes) != h {
+            return Err(format!("manifest mismatch: {}", name));
+        }
+    }
+    let raw = fs::read_to_string(bundle.join("raw_window.jsonl")).map_err(|e| e.to_string())?;
+    let raw_lines: Vec<&str> = raw.lines().collect();
+    let chain = fs::read_to_string(bundle.join("chain.jsonl")).map_err(|e| e.to_string())?;
+    let mut prev = prev_bundle;
+    let mut count = 0usize;
+    for (i, line) in chain.lines().enumerate() {
+        let rec = json::parse(line).map_err(|e| e.to_string())?;
+        let g = |k: &str| rec.get(k).map(|v| v.py_str()).unwrap_or_default();
+        let seq = g("seq");
+        let captured = g("captured_at_utc");
+        if g("prev_hash") != prev {
+            return Err(format!("chain break at seq {}", seq));
+        }
+        let payload = raw_lines.get(i).ok_or_else(|| format!("raw line missing at seq {}", seq))?;
+        let payload_sha = sha256_hex(payload.as_bytes());
+        if g("payload_sha256") != payload_sha {
+            return Err(format!("payload tampered at seq {}", seq));
+        }
+        let entry = sha256_hex(format!("{}|{}|{}|{}", seq, captured, prev, payload_sha).as_bytes());
+        if g("entry_hash") != entry {
+            return Err(format!("entry hash mismatch at seq {}", seq));
+        }
+        prev = entry;
+        count += 1;
+    }
+    if count != raw_lines.len() {
+        return Err("chain length differs from raw_window".into());
+    }
+    if !root_expected.is_empty() && root_expected != prev {
+        return Err("bundle root mismatch".into());
+    }
+    let custody = fs::read_to_string(bundle.join("chain_of_custody.json")).map_err(|e| e.to_string())?;
+    let c = json::parse(&custody).map_err(|e| e.to_string())?;
+    if c.get("bundle_root_hash").map(|v| v.py_str()).unwrap_or_default() != prev {
+        return Err("custody root mismatch".into());
+    }
+    Ok(prev)
+}
+
+// ───────────────────────────── stdin 모드 ─────────────────────────────
+
+/// 개행까지 읽되 `limit+1` 바이트를 넘으면 초과로 표시하고 나머지는 버린다(메모리 유계).
+fn read_limited_line<R: BufRead>(r: &mut R, limit: usize, buf: &mut Vec<u8>) -> std::io::Result<(bool, bool)> {
+    buf.clear();
+    let mut overflow = false;
+    loop {
+        let available = match r.fill_buf() {
+            Ok(b) => b,
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            Err(e) => return Err(e),
+        };
+        if available.is_empty() {
+            return Ok((false, overflow));
+        }
+        match available.iter().position(|&b| b == b'\n') {
+            Some(pos) => {
+                if !overflow {
+                    if buf.len() + pos > limit {
+                        overflow = true;
+                    } else {
+                        buf.extend_from_slice(&available[..pos]);
+                    }
+                }
+                r.consume(pos + 1);
+                return Ok((true, overflow));
+            }
+            None => {
+                let n = available.len();
+                if !overflow {
+                    if buf.len() + n > limit {
+                        overflow = true;
+                    } else {
+                        buf.extend_from_slice(available);
+                    }
+                }
+                r.consume(n);
+            }
+        }
+    }
+}
+
+pub fn run_stdin(engine: &mut StreamEngine, sink: &mut dyn AlertSink) -> Result<(), String> {
+    let stdin = std::io::stdin();
+    let mut reader = BufReader::with_capacity(128 * 1024, stdin.lock());
+    let mut buf = Vec::new();
+    let limit = engine.cfg.max_line_bytes;
+    loop {
+        let (got, overflow) = read_limited_line(&mut reader, limit, &mut buf).map_err(|e| format!("stdin 읽기 실패: {}", e))?;
+        let now = now_epoch();
+        if overflow {
+            engine.stats.oversized += 1;
+            engine.stats.parse_errors += 1;
+            engine.record_gap("oversized_line", now, vec![]);
+        } else if !buf.is_empty() || got {
+            let line = std::mem::take(&mut buf);
+            engine.ingest_line(&line, now, sink);
+            buf = line;
+        }
+        if !got {
+            break;
+        }
+    }
+    engine.evaluate(now_epoch(), sink);
+    sink.flush_low();
+    Ok(())
+}
+
+// ───────────────────────────── HTTP 서버 ─────────────────────────────
+
+#[derive(Clone, Default)]
+pub struct HttpAuth {
+    pub token: Option<String>,
+    pub hmac_secret: Option<String>,
+}
+
+struct Shared {
+    engine: Mutex<StreamEngine>,
+    subs: Mutex<Vec<mpsc::SyncSender<String>>>,
+    auth: HttpAuth,
+    shutdown: AtomicBool,
+}
+
+struct HttpRequest {
+    method: String,
+    path: String,
+    headers: HashMap<String, String>,
+    body: Vec<u8>,
+}
+
+fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, String)> {
+    let mut data: Vec<u8> = Vec::with_capacity(4096);
+    let mut chunk = [0u8; 8192];
+    let header_end;
+    loop {
+        if let Some(pos) = find_subslice(&data, b"\r\n\r\n") {
+            header_end = pos;
+            break;
+        }
+        if data.len() > MAX_HTTP_HEADER {
+            return Err((431, "header too large".into()));
+        }
+        match stream.read(&mut chunk) {
+            Ok(0) => return Err((400, "connection closed".into())),
+            Ok(n) => data.extend_from_slice(&chunk[..n]),
+            Err(_) => return Err((408, "read timeout".into())),
+        }
+    }
+    let head = String::from_utf8_lossy(&data[..header_end]).to_string();
+    let mut lines = head.split("\r\n");
+    let request_line = lines.next().unwrap_or("");
+    let mut parts = request_line.split_whitespace();
+    let method = parts.next().unwrap_or("").to_string();
+    let path = parts.next().unwrap_or("").to_string();
+    if method.is_empty() || path.is_empty() {
+        return Err((400, "bad request line".into()));
+    }
+    let mut headers = HashMap::new();
+    for l in lines {
+        if let Some((k, v)) = l.split_once(':') {
+            headers.insert(k.trim().to_ascii_lowercase(), v.trim().to_string());
+        }
+    }
+    if headers.get("transfer-encoding").map(|v| v.to_ascii_lowercase().contains("chunked")).unwrap_or(false) {
+        return Err((411, "chunked transfer not supported; use Content-Length".into()));
+    }
+    let len: usize = match headers.get("content-length") {
+        Some(v) => v.parse().map_err(|_| (400, "bad content-length".to_string()))?,
+        None => 0,
+    };
+    if len > MAX_HTTP_BODY {
+        return Err((413, "body too large".into()));
+    }
+    let mut body = data[header_end + 4..].to_vec();
+    while body.len() < len {
+        match stream.read(&mut chunk) {
+            Ok(0) => return Err((400, "incomplete body".into())),
+            Ok(n) => body.extend_from_slice(&chunk[..n]),
+            Err(_) => return Err((408, "read timeout".into())),
+        }
+    }
+    body.truncate(len);
+    Ok(HttpRequest { method, path, headers, body })
+}
+
+fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len()).position(|w| w == needle)
+}
+
+fn respond(stream: &mut TcpStream, status: u16, ctype: &str, body: &str) {
+    let reason = match status {
+        200 => "OK",
+        202 => "Accepted",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        408 => "Request Timeout",
+        411 => "Length Required",
+        413 => "Payload Too Large",
+        431 => "Request Header Fields Too Large",
+        _ => "Error",
+    };
+    let resp = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n{}",
+        status,
+        reason,
+        ctype,
+        body.len(),
+        body
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
+}
+
+fn check_auth(req: &HttpRequest, auth: &HttpAuth, now: i64) -> Result<(), String> {
+    if let Some(token) = &auth.token {
+        let got = req.headers.get("authorization").cloned().unwrap_or_default();
+        let expected = format!("Bearer {}", token);
+        if !constant_time_eq(got.as_bytes(), expected.as_bytes()) {
+            return Err("invalid bearer token".into());
+        }
+    }
+    if let Some(secret) = &auth.hmac_secret {
+        let ts = req.headers.get("x-timestamp").ok_or("missing X-Timestamp")?;
+        let t: i64 = ts.trim().parse().map_err(|_| "bad X-Timestamp".to_string())?;
+        if (now - t).abs() > 300 {
+            return Err("X-Timestamp outside ±300s replay window".into());
+        }
+        let sig = req.headers.get("x-signature-256").ok_or("missing X-Signature-256")?;
+        let sig_hex = sig.trim().strip_prefix("sha256=").unwrap_or(sig.trim()).to_ascii_lowercase();
+        let mut msg = ts.trim().as_bytes().to_vec();
+        msg.push(b'.');
+        msg.extend_from_slice(&req.body);
+        let expected = hmac_sha256_hex(secret.as_bytes(), &msg);
+        if !constant_time_eq(sig_hex.as_bytes(), expected.as_bytes()) {
+            return Err("invalid HMAC signature".into());
+        }
+    }
+    Ok(())
+}
+
+/// 본문: 단건 JSON 객체 / JSON 배열 / NDJSON → 라인 목록.
+fn split_body(body: &[u8], max_line: usize) -> (Vec<Vec<u8>>, u64) {
+    let mut out = Vec::new();
+    let mut oversized = 0;
+    let text_start = body.iter().position(|b| !b.is_ascii_whitespace());
+    if let Some(s) = text_start {
+        if body[s] == b'[' {
+            if let Ok(Json::Array(items)) = json::parse(&String::from_utf8_lossy(body)) {
+                for it in items {
+                    let l = json::dumps(&it).into_bytes();
+                    if l.len() > max_line {
+                        oversized += 1;
+                    } else {
+                        out.push(l);
+                    }
+                }
+                return (out, oversized);
+            }
+        }
+    }
+    for line in body.split(|&b| b == b'\n') {
+        let line = if line.last() == Some(&b'\r') { &line[..line.len() - 1] } else { line };
+        if line.iter().all(|b| b.is_ascii_whitespace()) {
+            continue;
+        }
+        if line.len() > max_line {
+            oversized += 1;
+        } else {
+            out.push(line.to_vec());
+        }
+    }
+    (out, oversized)
+}
+
+fn handle_sse(mut stream: TcpStream, shared: Arc<Shared>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_millis(50)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nCache-Control: no-cache\r\nConnection: keep-alive\r\nX-Accel-Buffering: no\r\n\r\n";
+    if stream.write_all(head.as_bytes()).is_err() {
+        return;
+    }
+    let (tx, rx) = mpsc::sync_channel::<String>(1000);
+    {
+        let engine = shared.engine.lock().unwrap();
+        for l in &engine.recent_alerts {
+            let _ = tx.try_send(format!("event: alert\ndata: {}\n\n", l));
+        }
+    }
+    shared.subs.lock().unwrap().push(tx);
+    let mut last_hb = Instant::now() - Duration::from_secs(2);
+    loop {
+        if shared.shutdown.load(Ordering::Relaxed) {
+            break;
+        }
+        match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(msg) => {
+                if stream.write_all(msg.as_bytes()).is_err() {
+                    break;
+                }
+            }
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => break,
+        }
+        if last_hb.elapsed() >= Duration::from_secs(1) {
+            let hb = {
+                let e = shared.engine.lock().unwrap();
+                format!("event: heartbeat\ndata: {}\n\n", json::dumps(&e.metrics_json()))
+            };
+            if stream.write_all(hb.as_bytes()).is_err() {
+                break;
+            }
+            last_hb = Instant::now();
+        }
+        // 클라이언트 종료 감지
+        let mut b = [0u8; 64];
+        match stream.read(&mut b) {
+            Ok(0) => break,
+            Ok(_) => {}
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {}
+            Err(_) => break,
+        }
+    }
+}
+
+fn broadcast(shared: &Shared, lines: &[String]) {
+    let mut subs = shared.subs.lock().unwrap();
+    subs.retain(|tx| {
+        let mut alive = true;
+        for l in lines {
+            match tx.try_send(l.clone()) {
+                Ok(()) => {}
+                Err(mpsc::TrySendError::Full(_)) => {}
+                Err(mpsc::TrySendError::Disconnected(_)) => {
+                    alive = false;
+                    break;
+                }
+            }
+        }
+        alive
+    });
+}
+
+struct CollectSink {
+    priority: Vec<String>,
+    low: Vec<String>,
+}
+
+impl AlertSink for CollectSink {
+    fn emit(&mut self, line: &str, priority: bool) {
+        if priority {
+            self.priority.push(line.to_string());
+        } else {
+            self.low.push(line.to_string());
+        }
+    }
+}
+
+fn handle_conn(mut stream: TcpStream, shared: Arc<Shared>, out: Arc<Mutex<Box<dyn AlertSink>>>) {
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
+    let req = match read_http_request(&mut stream) {
+        Ok(r) => r,
+        Err((code, msg)) => {
+            respond(&mut stream, code, "application/json", &format!("{{\"error\": \"{}\"}}", msg));
+            return;
+        }
+    };
+    let path = req.path.split('?').next().unwrap_or("").to_string();
+    match (req.method.as_str(), path.as_str()) {
+        ("GET", "/health") => {
+            let body = json::dumps(&json::obj(vec![
+                ("status", Json::Str("ok".into())),
+                ("engine", Json::Str("artex-log-matcher/stream".into())),
+                ("version", Json::Str(VERSION.into())),
+                ("hitl", Json::Bool(true)),
+            ]));
+            respond(&mut stream, 200, "application/json", &body);
+        }
+        ("GET", "/metrics") => {
+            let body = {
+                let e = shared.engine.lock().unwrap();
+                json::dumps(&e.metrics_json())
+            };
+            respond(&mut stream, 200, "application/json", &body);
+        }
+        ("GET", "/events") => handle_sse(stream, shared),
+        ("POST", "/ingest") => {
+            let now = now_epoch();
+            if let Err(why) = check_auth(&req, &shared.auth, now) {
+                respond(&mut stream, 401, "application/json", &format!("{{\"error\": \"unauthorized\", \"reason\": \"{}\"}}", why));
+                return;
+            }
+            let (lines, oversized, max_line) = {
+                let e = shared.engine.lock().unwrap();
+                let ml = e.cfg.max_line_bytes;
+                let (l, o) = split_body(&req.body, ml);
+                (l, o, ml)
+            };
+            let _ = max_line;
+            // 즉시 202 응답 후 처리(비동기 큐 대신 응답 우선)
+            let body = json::dumps(&json::obj(vec![("accepted", Json::Int(lines.len() as i128)), ("rejected_oversized", Json::Int(oversized as i128))]));
+            respond(&mut stream, 202, "application/json", &body);
+            let mut collected = CollectSink { priority: Vec::new(), low: Vec::new() };
+            {
+                let mut e = shared.engine.lock().unwrap();
+                for _ in 0..oversized {
+                    e.stats.oversized += 1;
+                    e.stats.parse_errors += 1;
+                    e.record_gap("oversized_line", now, vec![]);
+                }
+                for l in &lines {
+                    e.ingest_line(l, now, &mut collected);
+                }
+            }
+            let mut o = out.lock().unwrap();
+            for l in &collected.priority {
+                o.emit(l, true);
+            }
+            for l in &collected.low {
+                o.emit(l, false);
+            }
+            o.flush_low();
+            drop(o);
+            let mut sse: Vec<String> = Vec::new();
+            for l in collected.priority.iter().chain(collected.low.iter()) {
+                sse.push(format!("event: alert\ndata: {}\n\n", l));
+            }
+            if !sse.is_empty() {
+                broadcast(&shared, &sse);
+            }
+        }
+        ("GET", "/ingest") | ("POST", "/health") | ("POST", "/metrics") | ("POST", "/events") => {
+            respond(&mut stream, 405, "application/json", "{\"error\": \"method not allowed\"}");
+        }
+        _ => respond(&mut stream, 404, "application/json", "{\"error\": \"not found\"}"),
+    }
+}
+
+/// 루프백 전용 HTTP 수신 서버. `shutdown` 이 true 가 되면 종료한다.
+pub fn run_listen(addr: &str, engine: StreamEngine, auth: HttpAuth, out: Box<dyn AlertSink>, shutdown: Arc<AtomicBool>) -> Result<(), String> {
+    let host = addr.rsplit_once(':').map(|(h, _)| h.trim_matches(|c| c == '[' || c == ']')).unwrap_or(addr);
+    if !(host == "127.0.0.1" || host == "localhost" || host == "::1") {
+        return Err(format!("--listen 은 루프백 주소(127.0.0.1/localhost/::1)만 허용합니다: {}", addr));
+    }
+    let listener = TcpListener::bind(addr).map_err(|e| format!("바인드 실패 {}: {}", addr, e))?;
+    listener.set_nonblocking(true).map_err(|e| e.to_string())?;
+    let local = listener.local_addr().map_err(|e| e.to_string())?;
+    let eval_interval = engine.cfg.eval_interval_ms;
+    let shared = Arc::new(Shared { engine: Mutex::new(engine), subs: Mutex::new(Vec::new()), auth, shutdown: AtomicBool::new(false) });
+    let out = Arc::new(Mutex::new(out));
+    eprintln!("artex-log-matcher stream: listening on http://{}  (POST /ingest · GET /health · GET /metrics · GET /events)", local);
+    eprintln!("{}", HITL_NOTICE);
+
+    // 주기 평가 스레드: 입력이 멈춰도 마지막 배치를 평가
+    {
+        let shared = Arc::clone(&shared);
+        let out = Arc::clone(&out);
+        let shutdown = Arc::clone(&shutdown);
+        std::thread::spawn(move || {
+            let mut idle_ticks = 0u32;
+            while !shutdown.load(Ordering::Relaxed) {
+                std::thread::sleep(Duration::from_millis(eval_interval.max(50)));
+                let mut collected = CollectSink { priority: Vec::new(), low: Vec::new() };
+                {
+                    let mut e = shared.engine.lock().unwrap();
+                    if e.since_eval > 0 {
+                        e.evaluate(now_epoch(), &mut collected);
+                        idle_ticks = 0;
+                    } else {
+                        idle_ticks += 1;
+                        if idle_ticks == 1 {
+                            e.evaluate(now_epoch(), &mut collected);
+                        }
+                    }
+                }
+                if !collected.priority.is_empty() || !collected.low.is_empty() {
+                    let mut o = out.lock().unwrap();
+                    for l in &collected.priority {
+                        o.emit(l, true);
+                    }
+                    for l in &collected.low {
+                        o.emit(l, false);
+                    }
+                    o.flush_low();
+                    drop(o);
+                    let sse: Vec<String> = collected.priority.iter().chain(collected.low.iter()).map(|l| format!("event: alert\ndata: {}\n\n", l)).collect();
+                    broadcast(&shared, &sse);
+                }
+            }
+        });
+    }
+
+    while !shutdown.load(Ordering::Relaxed) {
+        match listener.accept() {
+            Ok((stream, _)) => {
+                let _ = stream.set_nonblocking(false);
+                let shared = Arc::clone(&shared);
+                let out = Arc::clone(&out);
+                std::thread::spawn(move || handle_conn(stream, shared, out));
+            }
+            Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(20)),
+            Err(_) => std::thread::sleep(Duration::from_millis(20)),
+        }
+    }
+    shared.shutdown.store(true, Ordering::Relaxed);
+    let mut e = shared.engine.lock().unwrap();
+    let mut o = out.lock().unwrap();
+    let mut c = CollectSink { priority: Vec::new(), low: Vec::new() };
+    e.evaluate(now_epoch(), &mut c);
+    for l in &c.priority {
+        o.emit(l, true);
+    }
+    for l in &c.low {
+        o.emit(l, false);
+    }
+    o.flush_low();
+    Ok(())
+}
+
+// ───────────────────────────── CLI ─────────────────────────────
+
+pub const STREAM_USAGE: &str = "  artex-log-matcher stream --rules <dir> (--stdin | --listen 127.0.0.1:PORT) [--thresholds <yaml>] [--out <jsonl>]\n      [--token <bearer>] [--hmac-secret <secret>] [--trusted-input] [--max-keys <N>] [--max-line-bytes <N>]\n      [--max-future-skew-secs <N>] [--short-window-secs <N>] [--long-window-secs <N>]\n      [--critical-cooldown-secs <N>] [--high-cooldown-secs <N>] [--eval-every <N>]\n      [--snapshot-dir <dir>] [--leakledger-dir <dir>] [--summary]\n";
+
+pub fn run_stream_cli(rest: &[String]) -> Result<(), String> {
+    let mut cfg = StreamConfig::default();
+    let mut stdin_mode = false;
+    let mut listen: Option<String> = None;
+    let mut auth = HttpAuth::default();
+    let mut summary = false;
+    let mut rules: Option<PathBuf> = None;
+    let mut i = 0;
+    while i < rest.len() {
+        let key = rest[i].as_str();
+        let val = || -> Result<String, String> { rest.get(i + 1).cloned().ok_or_else(|| format!("{} 값이 필요합니다.", key)) };
+        let num = |s: String| -> Result<i64, String> { s.parse::<i64>().map_err(|_| format!("{} 는 정수여야 합니다.", key)) };
+        match key {
+            "--stdin" => {
+                stdin_mode = true;
+                i += 1;
+                continue;
+            }
+            "--trusted-input" => {
+                cfg.untrusted_input = false;
+                i += 1;
+                continue;
+            }
+            "--untrusted-input" => {
+                cfg.untrusted_input = true;
+                i += 1;
+                continue;
+            }
+            "--summary" => {
+                summary = true;
+                i += 1;
+                continue;
+            }
+            "--help" | "-h" => {
+                print!("{}\n{}\n", STREAM_USAGE, HITL_NOTICE);
+                return Ok(());
+            }
+            "--listen" => listen = Some(val()?),
+            "--token" => auth.token = Some(val()?),
+            "--hmac-secret" => auth.hmac_secret = Some(val()?),
+            "--rules" => rules = Some(PathBuf::from(val()?)),
+            "--thresholds" => cfg.thresholds = Some(PathBuf::from(val()?)),
+            "--out" => cfg.out_path = Some(PathBuf::from(val()?)),
+            "--snapshot-dir" => cfg.snapshot_dir = Some(PathBuf::from(val()?)),
+            "--leakledger-dir" => cfg.leakledger_dir = Some(PathBuf::from(val()?)),
+            "--max-keys" => cfg.max_keys = num(val()?)?.max(1) as usize,
+            "--max-line-bytes" => cfg.max_line_bytes = num(val()?)?.max(1) as usize,
+            "--max-future-skew-secs" => cfg.max_future_skew_secs = num(val()?)?,
+            "--short-window-secs" => cfg.short_window_secs = num(val()?)?,
+            "--long-window-secs" => cfg.long_window_secs = num(val()?)?,
+            "--critical-cooldown-secs" => cfg.critical_cooldown_secs = num(val()?)?,
+            "--high-cooldown-secs" => cfg.high_cooldown_secs = num(val()?)?,
+            "--eval-every" => cfg.eval_every = num(val()?)?.max(1) as usize,
+            other => return Err(format!("알 수 없는 옵션: {}\n{}", other, STREAM_USAGE)),
+        }
+        i += 2;
+    }
+    cfg.rules_dir = rules.ok_or_else(|| format!("--rules 는 필수입니다.\n{}", STREAM_USAGE))?;
+    if stdin_mode && listen.is_some() {
+        return Err("--stdin 과 --listen 은 동시에 지정할 수 없습니다.".into());
+    }
+    let out_path = cfg.out_path.clone();
+    let mut engine = StreamEngine::new(cfg)?;
+    if let Some(addr) = listen {
+        let sink = LineSink::new(out_path.as_deref())?;
+        let shutdown = Arc::new(AtomicBool::new(false));
+        run_listen(&addr, engine, auth, Box::new(sink), shutdown)
+    } else {
+        let _ = stdin_mode; // 기본 모드는 stdin
+        eprintln!("{}", HITL_NOTICE);
+        let mut sink = LineSink::new(out_path.as_deref())?;
+        run_stdin(&mut engine, &mut sink)?;
+        if summary {
+            eprintln!("{}", json::dumps(&engine.summary_json()));
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::TcpStream;
+
+    #[derive(Default)]
+    struct MemSink {
+        priority: Vec<String>,
+        low: Vec<String>,
+        order: Vec<String>,
+    }
+    impl AlertSink for MemSink {
+        fn emit(&mut self, line: &str, priority: bool) {
+            self.order.push(line.to_string());
+            if priority {
+                self.priority.push(line.to_string());
+            } else {
+                self.low.push(line.to_string());
+            }
+        }
+    }
+
+    fn rules_dir() -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR")).join("../../artex-shield/rules/sigma")
+    }
+
+    fn engine_with(f: impl FnOnce(&mut StreamConfig)) -> StreamEngine {
+        let mut cfg = StreamConfig::default();
+        cfg.rules_dir = rules_dir();
+        cfg.eval_every = 1;
+        f(&mut cfg);
+        StreamEngine::new(cfg).unwrap()
+    }
+
+    fn tmpdir(name: &str) -> PathBuf {
+        let d = std::env::temp_dir().join(format!("artex-stream-test-{}-{}", name, std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        d
+    }
+
+    fn deception(ts: &str, ip: &str) -> String {
+        format!(r#"{{"timestamp": "{}", "event_type": "deception_hit", "host": "deception-01", "src_ip": "{}", "path": "/.env"}}"#, ts, ip)
+    }
+
+    fn rule_ids(lines: &[String]) -> Vec<String> {
+        lines
+            .iter()
+            .filter_map(|l| json::parse(l).ok())
+            .filter_map(|v| v.get("rule_id").map(|x| x.py_str()))
+            .collect()
+    }
+
+    #[test]
+    fn defaults_match_spec() {
+        let c = StreamConfig::default();
+        assert_eq!(c.max_keys, 100_000);
+        assert_eq!(c.short_window_secs, 900);
+        assert_eq!(c.long_window_secs, 57_600);
+        assert_eq!(c.max_line_bytes, 65_536);
+        assert!(c.untrusted_input);
+        assert_eq!(c.max_future_skew_secs, 300);
+        assert_eq!(c.critical_cooldown_secs, 300);
+        assert_eq!(c.high_cooldown_secs, 900);
+        assert_eq!(parse_iso_epoch("1970-01-02T00:00:00Z"), Some(86_400));
+        assert_eq!(format_utc(86_400), "1970-01-02T00:00:00Z");
+        assert_eq!(parse_iso_epoch("2026-12-25T00:19:26+09:00"), parse_iso_epoch("2026-12-24T15:19:26Z"));
+    }
+
+    #[test]
+    fn bounded_state_evicts_lru_and_counts() {
+        let mut b: BoundedState<u32> = BoundedState::new(2);
+        assert!(!b.insert("a".into(), 1));
+        assert!(!b.insert("b".into(), 2));
+        b.touch("a"); // b 가 가장 오래됨
+        assert!(b.insert("c".into(), 3));
+        assert_eq!(b.eviction_count, 1);
+        assert!(!b.contains("b"));
+        assert!(b.contains("a") && b.contains("c"));
+        assert_eq!(b.len(), 2);
+    }
+
+    #[test]
+    fn cardinality_cap_emits_meta_alert_not_silent() {
+        let now = now_epoch();
+        let mut e = engine_with(|c| c.max_keys = 3);
+        let mut s = MemSink::default();
+        for i in 0..10 {
+            let line = format!(r#"{{"timestamp": "{}", "event_type": "web_access", "host": "h", "src_ip": "10.1.0.{}", "status_code": "200"}}"#, format_utc(now - 10), i);
+            e.ingest_line(line.as_bytes(), now, &mut s);
+        }
+        assert!(e.eviction_count() >= 7, "evicted={}", e.eviction_count());
+        let metas: Vec<&String> = s.priority.iter().filter(|l| l.contains("META-CARDINALITY-CAP")).collect();
+        assert_eq!(metas.len(), 1, "쿨다운당 1회: {:?}", s.priority);
+        assert!(metas[0].contains(r#""level": "high""#));
+        assert!(e.keys.len() <= 3);
+    }
+
+    #[test]
+    fn future_timestamp_does_not_advance_watermark_and_records_gap() {
+        let now = now_epoch();
+        let mut e = engine_with(|_| {});
+        let mut s = MemSink::default();
+        let base = format!(r#"{{"timestamp": "{}", "event_type": "web_access", "host": "h", "src_ip": "10.0.0.1", "status_code": "200"}}"#, format_utc(now - 60));
+        e.ingest_line(base.as_bytes(), now, &mut s);
+        let wm = e.watermark;
+        assert_eq!(wm, Some(now - 60));
+        let future = format!(r#"{{"timestamp": "{}", "event_type": "web_access", "host": "h", "src_ip": "10.0.0.2", "status_code": "200"}}"#, format_utc(now + 86_400));
+        e.ingest_line(future.as_bytes(), now, &mut s);
+        assert_eq!(e.watermark, wm, "미래 타임스탬프가 워터마크를 전진시키면 안 됨");
+        assert_eq!(e.stats.skewed, 1);
+        assert!(e.ring.entries.iter().any(|r| r.raw.contains("clock_skew")));
+        // 스큐 이후 실제 공격 이벤트가 윈도우에 남아 탐지 가능
+        e.ingest_line(deception(&format_utc(now - 30), "10.0.0.3").as_bytes(), now, &mut s);
+        e.evaluate(now, &mut s);
+        assert!(rule_ids(&s.priority).iter().any(|r| r == "R16"), "{:?}", s.order);
+    }
+
+    #[test]
+    fn oversized_line_rejected_and_counted() {
+        let now = now_epoch();
+        let mut e = engine_with(|c| c.max_line_bytes = 65_536);
+        let mut s = MemSink::default();
+        let big = format!(r#"{{"event_type": "web_access", "pad": "{}"}}"#, "a".repeat(70_000));
+        e.ingest_line(big.as_bytes(), now, &mut s);
+        assert_eq!(e.stats.oversized, 1);
+        assert_eq!(e.stats.parse_errors, 1);
+        assert_eq!(e.stats.processed, 0);
+        // 스트림 리더도 상한 초과 라인을 버리고 다음 라인을 읽는다
+        let data = format!("{}\n{{\"a\": 1}}\n", "x".repeat(100));
+        let mut r = BufReader::new(data.as_bytes());
+        let mut buf = Vec::new();
+        let (got, over) = read_limited_line(&mut r, 50, &mut buf).unwrap();
+        assert!(got && over);
+        let (got2, over2) = read_limited_line(&mut r, 50, &mut buf).unwrap();
+        assert!(got2 && !over2);
+        assert_eq!(buf, br#"{"a": 1}"#);
+    }
+
+    #[test]
+    fn parse_error_injects_log_gap() {
+        let now = now_epoch();
+        let mut e = engine_with(|_| {});
+        let mut s = MemSink::default();
+        e.ingest_line(b"{broken", now, &mut s);
+        assert_eq!(e.stats.parse_errors, 1);
+        assert!(e.ring.entries.iter().any(|r| r.raw.contains("parse_error")));
+    }
+
+    #[test]
+    fn untrusted_input_ignores_approved_spoof() {
+        let now = now_epoch();
+        let line = format!(r#"{{"timestamp": "{}", "event_type": "cloud_remote_command", "host": "h1", "src_ip": "198.51.100.9", "approved": "true"}}"#, format_utc(now - 5));
+        let mut e = engine_with(|_| {});
+        let mut s = MemSink::default();
+        e.ingest_line(line.as_bytes(), now, &mut s);
+        e.evaluate(now, &mut s);
+        let all: Vec<String> = s.order.clone();
+        assert!(rule_ids(&all).iter().any(|r| r == "R22"), "{:?}", all);
+    }
+
+    #[test]
+    fn cooldown_suppresses_repeats_and_priority_first() {
+        let now = now_epoch();
+        let mut e = engine_with(|c| c.eval_every = 1000);
+        let mut s = MemSink::default();
+        // 저위험 스캐너 UA(R06) + 404 버스트(R03) + 디셉션(R16 high) + 상관(CORR-R16 critical)
+        let ip = "198.51.100.77";
+        let t = |k: i64| format_utc(now - 100 + k);
+        e.ingest_line(format!(r#"{{"timestamp": "{}", "event_type": "web_access", "host": "web-01", "src_ip": "{}", "status_code": "200", "user_agent": "norma/0.4"}}"#, t(0), ip).as_bytes(), now, &mut s);
+        for k in 1..=7 {
+            e.ingest_line(format!(r#"{{"timestamp": "{}", "event_type": "web_access", "host": "web-01", "src_ip": "{}", "status_code": "404", "user_agent": "x"}}"#, t(k), ip).as_bytes(), now, &mut s);
+        }
+        e.ingest_line(deception(&t(8), ip).as_bytes(), now, &mut s);
+        e.evaluate(now, &mut s);
+        let ids = rule_ids(&s.order);
+        assert!(ids.iter().any(|r| r == "CORR-R16"), "{:?}", ids);
+        // 우선 경보가 저위험보다 먼저 출력
+        let first_low = s.order.iter().position(|l| l.contains(r#""level": "low""#) || l.contains(r#""level": "medium""#));
+        let last_pri = s.order.iter().rposition(|l| l.contains(r#""level": "high""#) || l.contains(r#""level": "critical""#));
+        if let (Some(fl), Some(lp)) = (first_low, last_pri) {
+            assert!(lp < fl, "HIGH/CRITICAL 이 먼저 출력되어야 함: {:?}", ids);
+        }
+        let before = s.order.len();
+        let suppressed_before = e.stats.suppressed;
+        // 같은 이벤트 반복 → 쿨다운 내 중복 억제
+        e.ingest_line(deception(&t(9), ip).as_bytes(), now, &mut s);
+        e.evaluate(now, &mut s);
+        assert_eq!(s.order.len(), before, "쿨다운 내 재방출 금지: {:?}", rule_ids(&s.order[before..]));
+        assert!(e.stats.suppressed > suppressed_before);
+    }
+
+    #[test]
+    fn sanitize_strips_controls_ansi_and_escapes_html() {
+        let dirty = "a\nb\rc\u{1b}[31mRED\u{1b}[0m <script>alert(1)</script> & <!channel>\u{7}";
+        let clean = sanitize_text(dirty, 256);
+        assert!(!clean.contains('\n') && !clean.contains('\r') && !clean.contains('\u{1b}'));
+        assert!(!clean.contains("[31m"));
+        assert!(!clean.contains('<') && !clean.contains('>'));
+        assert!(clean.contains("&lt;script&gt;"));
+        assert!(clean.contains("&amp;"));
+        let long = "<".repeat(1000);
+        let cut = sanitize_text(&long, 256);
+        assert!(cut.len() <= 256);
+        assert!(cut.ends_with("&lt;"));
+        let uni = sanitize_text(&"한".repeat(300), 256);
+        assert!(uni.len() <= 256);
+    }
+
+    #[test]
+    fn alert_output_is_sanitized() {
+        let now = now_epoch();
+        let mut e = engine_with(|_| {});
+        let mut s = MemSink::default();
+        let line = format!(
+            r#"{{"timestamp": "{}", "event_type": "deception_hit", "host": "deception-01", "src_ip": "10.0.0.5", "path": "/.env\nFAKE <!channel> \u001b[31m"}}"#,
+            format_utc(now - 5)
+        );
+        e.ingest_line(line.as_bytes(), now, &mut s);
+        e.evaluate(now, &mut s);
+        let r16 = s.priority.iter().find(|l| l.contains("\"R16\"")).expect("R16");
+        assert!(json::parse(r16).is_ok(), "경보 라인은 유효한 JSON 한 줄");
+        assert!(!r16.contains("<!channel>"));
+        assert!(r16.contains("&lt;!channel&gt;"));
+        assert!(!r16.contains("\\u001b"));
+    }
+
+    #[test]
+    fn dfir_snapshot_chain_detects_single_byte_tamper() {
+        let now = now_epoch();
+        let dir = tmpdir("snap");
+        let ll = tmpdir("ll");
+        let mut e = engine_with(|c| {
+            c.snapshot_dir = Some(dir.clone());
+            c.leakledger_dir = Some(ll.clone());
+        });
+        let mut s = MemSink::default();
+        e.ingest_line(format!(r#"{{"timestamp": "{}", "event_type": "web_access", "host": "web-01", "src_ip": "203.0.113.9", "status_code": "200"}}"#, format_utc(now - 20)).as_bytes(), now, &mut s);
+        e.ingest_line(deception(&format_utc(now - 10), "203.0.113.9").as_bytes(), now, &mut s);
+        e.evaluate(now, &mut s);
+        e.ingest_line(deception(&format_utc(now - 9), "203.0.113.10").as_bytes(), now, &mut s);
+        e.evaluate(now, &mut s);
+        let mut bundles: Vec<PathBuf> = fs::read_dir(&dir).unwrap().map(|x| x.unwrap().path()).collect();
+        bundles.sort();
+        assert!(bundles.len() >= 2, "{:?}", bundles);
+        for b in &bundles {
+            verify_bundle(b).unwrap_or_else(|e| panic!("{}: {}", b.display(), e));
+            for f in ["raw_window.jsonl", "alert.json", "chain.jsonl", "manifest.sha256", "chain_of_custody.json"] {
+                assert!(b.join(f).exists(), "{} missing", f);
+                #[cfg(unix)]
+                {
+                    use std::os::unix::fs::PermissionsExt;
+                    assert_eq!(fs::metadata(b.join(f)).unwrap().permissions().mode() & 0o777, 0o600, "{}", f);
+                }
+            }
+        }
+        // 번들 간 연결: 두 번째 번들의 prev_bundle_hash == 첫 번째 번들 root
+        let roots: Vec<String> = bundles.iter().map(|b| verify_bundle(b).unwrap()).collect();
+        let m1 = fs::read_to_string(bundles[1].join("manifest.sha256")).unwrap();
+        assert!(m1.contains(&format!("# prev_bundle_hash {}", roots[0])));
+        // 1바이트 변조 탐지
+        let raw_path = bundles[0].join("raw_window.jsonl");
+        let mut bytes = fs::read(&raw_path).unwrap();
+        bytes[5] ^= 0x01;
+        fs::write(&raw_path, &bytes).unwrap();
+        assert!(verify_bundle(&bundles[0]).is_err(), "1바이트 변조가 탐지되어야 함");
+        // LeakLedger 초안
+        let drafts: Vec<PathBuf> = fs::read_dir(&ll).unwrap().map(|x| x.unwrap().path()).collect();
+        assert!(!drafts.is_empty());
+        let text = fs::read_to_string(&drafts[0]).unwrap();
+        let doc = json::parse(&text).unwrap();
+        assert_eq!(doc.get("schema_version").unwrap().py_str(), "artex.stream_to_leakledger.v1");
+        assert_eq!(doc.get("target_track").unwrap().py_str(), "ops_incident_draft");
+        assert!(text.contains("203.0.113.0/24"));
+        assert!(!text.contains("203.0.113.9\""));
+        for forbidden in ["regulatory_fine", "reporting_required", "damage_amount", "fine_estimate"] {
+            assert!(!text.contains(forbidden), "{}", forbidden);
+        }
+    }
+
+    #[test]
+    fn log_gap_downgrades_leakledger_evidence_level() {
+        let now = now_epoch();
+        let ll = tmpdir("llgap");
+        let mut e = engine_with(|c| c.leakledger_dir = Some(ll.clone()));
+        let mut s = MemSink::default();
+        e.ingest_line(b"{broken", now, &mut s);
+        e.ingest_line(deception(&format_utc(now - 10), "203.0.113.9").as_bytes(), now, &mut s);
+        e.evaluate(now, &mut s);
+        let drafts: Vec<PathBuf> = fs::read_dir(&ll).unwrap().map(|x| x.unwrap().path()).collect();
+        let text = fs::read_to_string(&drafts[0]).unwrap();
+        assert!(text.contains("\"evidence_level\": \"추정\""), "{}", text);
+        assert!(text.contains("\"has_log_gap\": true"));
+    }
+
+    // ───────── HTTP ─────────
+
+    fn http(addr: &str, req: &str) -> String {
+        let mut st = TcpStream::connect(addr).unwrap();
+        st.set_read_timeout(Some(Duration::from_secs(5))).unwrap();
+        st.write_all(req.as_bytes()).unwrap();
+        let mut out = String::new();
+        let _ = st.read_to_string(&mut out);
+        out
+    }
+
+    fn post(path: &str, body: &str, extra: &str) -> String {
+        format!("POST {} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: {}\r\n{}\r\n{}", path, body.len(), extra, body)
+    }
+
+    #[test]
+    fn http_ingest_auth_health_metrics_sse() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        drop(listener);
+        let addr = format!("127.0.0.1:{}", port);
+        let engine = engine_with(|_| {});
+        let auth = HttpAuth { token: Some("t0k3n".into()), hmac_secret: Some("s3cret".into()) };
+        let shutdown = Arc::new(AtomicBool::new(false));
+        let sd = Arc::clone(&shutdown);
+        let a2 = addr.clone();
+        let sink = LineSink::new(Some(&tmpdir("http").join("out.jsonl"))).unwrap();
+        let h = std::thread::spawn(move || run_listen(&a2, engine, auth, Box::new(sink), sd).unwrap());
+        for _ in 0..100 {
+            if TcpStream::connect(&addr).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let health = http(&addr, "GET /health HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert!(health.starts_with("HTTP/1.1 200"), "{}", health);
+        assert!(health.contains("\"status\": \"ok\""));
+
+        let body = deception(&format_utc(now_epoch() - 5), "10.0.0.8");
+        // 토큰 없음 → 401
+        let r = http(&addr, &post("/ingest", &body, ""));
+        assert!(r.starts_with("HTTP/1.1 401"), "{}", r);
+        // 토큰만 있고 HMAC 없음 → 401
+        let r = http(&addr, &post("/ingest", &body, "Authorization: Bearer t0k3n\r\n"));
+        assert!(r.starts_with("HTTP/1.1 401"), "{}", r);
+        // 정상 서명 → 202
+        let ts = now_epoch().to_string();
+        let sig = hmac_sha256_hex(b"s3cret", format!("{}.{}", ts, body).as_bytes());
+        let hdr = format!("Authorization: Bearer t0k3n\r\nX-Timestamp: {}\r\nX-Signature-256: sha256={}\r\n", ts, sig);
+        let r = http(&addr, &post("/ingest", &body, &hdr));
+        assert!(r.starts_with("HTTP/1.1 202"), "{}", r);
+        // 잘못된 서명 → 401
+        let bad = format!("Authorization: Bearer t0k3n\r\nX-Timestamp: {}\r\nX-Signature-256: sha256={}\r\n", ts, "0".repeat(64));
+        let r = http(&addr, &post("/ingest", &body, &bad));
+        assert!(r.starts_with("HTTP/1.1 401"), "{}", r);
+        // 오래된 타임스탬프(리플레이) → 401
+        let old = (now_epoch() - 3600).to_string();
+        let sig_old = hmac_sha256_hex(b"s3cret", format!("{}.{}", old, body).as_bytes());
+        let hdr_old = format!("Authorization: Bearer t0k3n\r\nX-Timestamp: {}\r\nX-Signature-256: sha256={}\r\n", old, sig_old);
+        let r = http(&addr, &post("/ingest", &body, &hdr_old));
+        assert!(r.starts_with("HTTP/1.1 401"), "{}", r);
+        // NDJSON 배치 및 배열
+        let nd = format!("{}\n{}\n", body, body);
+        let sig_nd = hmac_sha256_hex(b"s3cret", format!("{}.{}", ts, nd).as_bytes());
+        let hdr_nd = format!("Authorization: Bearer t0k3n\r\nX-Timestamp: {}\r\nX-Signature-256: sha256={}\r\n", ts, sig_nd);
+        let r = http(&addr, &post("/ingest", &nd, &hdr_nd));
+        assert!(r.starts_with("HTTP/1.1 202") && r.contains("\"accepted\": 2"), "{}", r);
+        let arr = format!("[{}, {}]", body, body);
+        let sig_arr = hmac_sha256_hex(b"s3cret", format!("{}.{}", ts, arr).as_bytes());
+        let hdr_arr = format!("Authorization: Bearer t0k3n\r\nX-Timestamp: {}\r\nX-Signature-256: sha256={}\r\n", ts, sig_arr);
+        let r = http(&addr, &post("/ingest", &arr, &hdr_arr));
+        assert!(r.starts_with("HTTP/1.1 202") && r.contains("\"accepted\": 2"), "{}", r);
+
+        let m = http(&addr, "GET /metrics HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert!(m.starts_with("HTTP/1.1 200"), "{}", m);
+        for k in ["\"eps\"", "\"processed\": 5", "\"dropped\"", "\"evicted\"", "\"parse_errors\"", "\"alerts_by_level\""] {
+            assert!(m.contains(k), "{} not in {}", k, m);
+        }
+        // SSE
+        let mut sse = TcpStream::connect(&addr).unwrap();
+        sse.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
+        sse.write_all(b"GET /events HTTP/1.1\r\nHost: x\r\n\r\n").unwrap();
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 4096];
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while Instant::now() < deadline {
+            match sse.read(&mut chunk) {
+                Ok(0) => break,
+                Ok(n) => {
+                    buf.extend_from_slice(&chunk[..n]);
+                    let t = String::from_utf8_lossy(&buf);
+                    if t.contains("event: heartbeat") && t.contains("event: alert") {
+                        break;
+                    }
+                }
+                Err(_) => break,
+            }
+        }
+        let t = String::from_utf8_lossy(&buf).to_string();
+        assert!(t.contains("text/event-stream"), "{}", t);
+        assert!(t.contains("event: heartbeat"), "{}", t);
+        assert!(t.contains("event: alert") && t.contains("R16"), "{}", t);
+        drop(sse);
+        let nf = http(&addr, "GET /nope HTTP/1.1\r\nHost: x\r\n\r\n");
+        assert!(nf.starts_with("HTTP/1.1 404"));
+        shutdown.store(true, Ordering::Relaxed);
+        h.join().unwrap();
+    }
+
+    #[test]
+    fn listen_rejects_non_loopback() {
+        let engine = engine_with(|_| {});
+        let sink = LineSink::new(Some(&tmpdir("lb").join("o.jsonl"))).unwrap();
+        let r = run_listen("0.0.0.0:0", engine, HttpAuth::default(), Box::new(sink), Arc::new(AtomicBool::new(true)));
+        assert!(r.is_err());
+    }
+}

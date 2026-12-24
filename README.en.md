@@ -344,6 +344,28 @@ rust/artex-log-matcher/target/release/artex-log-matcher match --rules artex-shie
   --events normalized.jsonl --out alerts.json --ecs-out alerts.ecs.jsonl
 ```
 
+### ARTEX Shield: Real-Time Stream Watch & Live SSE Dashboard (v0.3.0)
+
+```bash
+# 1) Real-time stdin watch (presets: jsonl | railway | falco | auditd)
+cat falco_events.jsonl | python3 -m artex_shield watch --preset falco --dry-run
+
+# 2) Local HTTP ingest server + live SSE dashboard (127.0.0.1 loopback only)
+python3 -m artex_shield serve --host 127.0.0.1 --port 8790 --preset falco --dry-run
+# → Browser: http://127.0.0.1:8790/ (SSE: /events · Health: /health · Metrics: /metrics · Ingest: POST /ingest)
+
+# 3) [Opt-in] Masked webhook delivery (OFF by default — sends 8 allowlisted fields only)
+python3 -m artex_shield serve --preset railway --webhook-url https://hooks.example.invalid/services/XXX
+# Note: --mask-pii is ON by default (IPv4 /24, secret/PII redaction). Raw log lines and cmdlines are never sent.
+
+# 4) Rust single-binary streaming core (zero external crates, std-only)
+./rust/artex-log-matcher/target/release/artex-log-matcher stream --rules artex-shield/rules/sigma --stdin
+```
+
+- **Live SSE Dashboard (`127.0.0.1` only):** Single top status strip (`● LIVE` / `RECONNECTING` / `BATCH`, `EPS`, dropped count, last event time), 1000ms batched DOM flush with a 200-row cap, scroll `AUTO-PAUSE` + manual pause/resume, and a bottom meta bar showing Webhook Opt-in status and HITL notice with zero external CDNs or fonts.
+- **HITL Enforced:** Real-time mode is strictly for detection, alerting, and local evidence logging (no automatic blocking or retaliation). All response actions and legal notifications require human and legal review.
+- **Trademark Notice:** Falco™ is a trademark of the Cloud Native Computing Foundation (CNCF). ARTEX Shield's `--preset falco` parser is an independent, non-affiliated clean-room implementation.
+
 ### ARTEX Shield: labs, forensics, dashboard
 
 ```bash

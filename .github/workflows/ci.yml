@@ -39,6 +39,8 @@ jobs:
           python -m leakledger --help
           python -m artex_shield --help
           python -m artex_shield detect --logs "$RUNNER_TEMP/sandbox/combined_events.jsonl" --out-dir "$RUNNER_TEMP/det" --ecs
+          python -m artex_shield watch --help
+          python -m artex_shield serve --help
 
       - name: Build wheel (오프라인 검증용)
         run: python -m pip wheel . --no-deps -w "$RUNNER_TEMP/dist"

@@ -223,10 +223,162 @@ def _filter_r18_window(
     return matched_secs, matched_dbs
 
 
+
+_PATH_FIELDS = frozenset({"target_path", "path", "uri", "image", "parent_image"})
+_ANSI_ESC_RE = re.compile(r"\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\))")
+_HEX_PAIR_RE = re.compile(r"%([0-9A-Fa-f]{2})")
+
+
+def _percent_decode_once(text: str) -> str:
+    def _repl(m: re.Match[str]) -> str:
+        val = int(m.group(1), 16)
+        if val == 0:
+            return ""
+        return chr(val)
+    return _HEX_PAIR_RE.sub(_repl, text).replace("\x00", "")
+
+
+def normalize_posix_path(raw: str, cwd: str | None = None) -> str:
+    """POSIX 경로 정규화: 최대 2회 안전 퍼센트 디코딩, //·/./·/../ 축약, 후행 / 정리."""
+    decoded = raw.strip()
+    for _ in range(2):
+        nxt = _percent_decode_once(decoded)
+        if nxt == decoded:
+            break
+        decoded = nxt
+    if not decoded:
+        return ""
+    if not decoded.startswith("/") and cwd and cwd.strip():
+        decoded = f"{cwd.strip().rstrip('/')}/{decoded}"
+    is_abs = decoded.startswith("/")
+    stack: list[str] = []
+    for seg in decoded.split("/"):
+        if not seg or seg == ".":
+            continue
+        if seg == "..":
+            if stack and stack[-1] != "..":
+                stack.pop()
+            elif not is_abs:
+                stack.append("..")
+        else:
+            stack.append(seg)
+    if is_abs:
+        return "/" if not stack else "/" + "/".join(stack)
+    return "." if not stack else "/".join(stack)
+
+
+def escape_control_chars(text: str) -> str:
+    """ANSI 이스케이프 및 제어문자·개행을 제거/치환해 로그 인젝션을 차단한다."""
+    cleaned = _ANSI_ESC_RE.sub("", text)
+    out: list[str] = []
+    for ch in cleaned:
+        code = ord(ch)
+        if ch in ("\r", "\n", "\t"):
+            out.append(" ")
+        elif code < 0x20 or code == 0x7F:
+            continue
+        else:
+            out.append(ch)
+    return "".join(out)
+
+
+def _sanitize_value(val: Any) -> Any:
+    if isinstance(val, str):
+        return escape_control_chars(val)
+    if isinstance(val, list):
+        return [_sanitize_value(v) for v in val]
+    if isinstance(val, dict):
+        return {escape_control_chars(str(k)): _sanitize_value(v) for k, v in val.items()}
+    return val
+
+
+def normalize_event_for_ingest(ev: dict[str, Any]) -> dict[str, Any]:
+    """헤더·키 대소문자 정규화 및 제어문자·개행 이스케이프를 적용한다."""
+    out: dict[str, Any] = {}
+    header_ua: str | None = None
+    header_host: str | None = None
+    for k, v in ev.items():
+        clean_k = escape_control_chars(str(k))
+        lower_k = clean_k.lower()
+        if lower_k in ("user-agent", "user_agent"):
+            norm_k = "user_agent"
+        elif lower_k in ("target-host", "target_host"):
+            norm_k = "target_host"
+        elif lower_k == "host":
+            norm_k = "host"
+        else:
+            norm_k = clean_k
+        if lower_k == "headers" and isinstance(v, dict):
+            nh: dict[str, Any] = {}
+            for hk, hv in v.items():
+                lhk = escape_control_chars(str(hk)).lower()
+                sv = _sanitize_value(hv)
+                if lhk == "user-agent" and header_ua is None:
+                    header_ua = str(sv)
+                elif lhk == "host" and header_host is None:
+                    header_host = str(sv)
+                nh[lhk] = sv
+            out[norm_k] = nh
+        else:
+            out[norm_k] = _sanitize_value(v)
+    if "user_agent" not in out and header_ua is not None:
+        out["user_agent"] = header_ua
+    if "host" not in out and header_host is not None:
+        out["host"] = header_host
+    return out
+
+
+def _target_host_of(ev: dict[str, Any]) -> str:
+    th = str(ev.get("target_host") or "").strip()
+    if th:
+        return th
+    return str(ev.get("host") or "unknown")
+
+
+def _best_sum_window(
+    events: list[dict[str, Any]],
+    window_seconds: int,
+    field_key: str,
+) -> tuple[list[dict[str, Any]], int]:
+    if not events:
+        return [], 0
+    if window_seconds <= 0 or len(events) <= 1:
+        return events, sum(_safe_int(e.get(field_key), 0) for e in events)
+    parsed: list[tuple[int, int, dict[str, Any], int]] = []
+    for idx, ev in enumerate(events):
+        ep = _parse_iso_epoch_seconds(ev.get("timestamp"))
+        val = _safe_int(ev.get(field_key), 0)
+        if ep is None:
+            return events, sum(int(e.get(field_key, 0)) for e in events)
+        parsed.append((ep, idx, ev, val))
+    parsed.sort(key=lambda x: (x[0], x[1]))
+    best_l = best_r = 0
+    best_sum = -1
+    cur_sum = 0
+    left = 0
+    for right in range(len(parsed)):
+        cur_sum += parsed[right][3]
+        while parsed[right][0] - parsed[left][0] > window_seconds:
+            cur_sum -= parsed[left][3]
+            left += 1
+        if cur_sum > best_sum:
+            best_sum = cur_sum
+            best_l, best_r = left, right
+    return [item[2] for item in parsed[best_l : best_r + 1]], max(best_sum, 0)
+
+
+def _path_field_str(event: dict[str, Any], key: str) -> str:
+    raw = str(event.get(key, ""))
+    if key in _PATH_FIELDS:
+        cwd = str(event.get("cwd", "")) if key in ("target_path", "path") and event.get("cwd") else None
+        return normalize_posix_path(raw, cwd=cwd)
+    return raw
+
+
 def _match_field(event: dict[str, Any], key: str, expected: Any) -> bool:
     if key.endswith("_contains"):
         base_field = key[: -len("_contains")]
-        raw_actual = str(event.get(base_field, ""))
+        raw_actual = _path_field_str(event, base_field)
         needles = expected if isinstance(expected, list) else [expected]
         if base_field == "command":
             actual = _normalize_command(raw_actual)
@@ -236,12 +388,12 @@ def _match_field(event: dict[str, Any], key: str, expected: Any) -> bool:
 
     if key.endswith("_prefix"):
         base_field = key[: -len("_prefix")]
-        actual = str(event.get(base_field, "")).lower()
+        actual = _path_field_str(event, base_field).lower()
         last_seg = actual.rsplit("/", 1)[-1]
         prefixes = expected if isinstance(expected, list) else [expected]
         return any(actual.startswith(str(p).lower()) or last_seg.startswith(str(p).lower()) for p in prefixes)
 
-    actual_val = str(event.get(key, ""))
+    actual_val = _path_field_str(event, key)
     if isinstance(expected, list):
         return any(actual_val == str(item) or actual_val.endswith("/" + str(item)) for item in expected)
     return actual_val == str(expected) or actual_val.lower() == str(expected).lower()
@@ -287,6 +439,7 @@ class SigmaDetector:
             ]
         alerts: list[Alert] = []
         fired_by_src: dict[str, set[str]] = defaultdict(set)
+        host_hits: list[tuple[str, str, str, int | None, dict[str, Any]]] = []
         deception_hits: dict[str, list[dict[str, Any]]] = defaultdict(list)
 
         # 1) R16 1계층 디셉션 이벤트 선집계
@@ -295,6 +448,7 @@ class SigmaDetector:
                 src = str(ev.get("src_ip", "unknown"))
                 deception_hits[src].append(ev)
                 fired_by_src[src].add("R16")
+                host_hits.append((_target_host_of(ev), "R16", src, _parse_iso_epoch_seconds(ev.get("timestamp")), ev))
                 alerts.append(
                     Alert(
                         rule_id="R16",
@@ -326,24 +480,55 @@ class SigmaDetector:
             # 특수 집계 룰 처리
             if rule_id == "R11":
                 min_bytes = self.thresholds["r11_outbound_bytes_min"]
-                over = [ev for ev in matched if _safe_int(ev.get("bytes_out"), 0) >= min_bytes]
-                for ev in over:
-                    src = str(ev.get("src_ip", "unknown"))
-                    fired_by_src[src].add(rule_id)
-                    alerts.append(
-                        Alert(
-                            rule_id=rule_id,
-                            title=title,
-                            level=level,
-                            src_ip=src,
-                            host=str(ev.get("host", "unknown")),
-                            timestamp=str(ev.get("timestamp", "")),
-                            matched_count=1,
-                            evidence_summary=f"서버 대역 대용량 외부 송신: {_safe_int(ev.get('bytes_out'), 0):,} bytes",
-                            recommended_action="외부 송신 세션 확인 및 아웃바운드 차단 검토(HITL 필수)",
-                            requires_hitl=True,
+                single_ids: set[int] = set()
+                for idx_m, ev in enumerate(matched):
+                    bytes_out = _safe_int(ev.get("bytes_out"), 0)
+                    if bytes_out >= min_bytes:
+                        single_ids.add(idx_m)
+                        src = str(ev.get("src_ip", "unknown"))
+                        fired_by_src[src].add(rule_id)
+                        alerts.append(
+                            Alert(
+                                rule_id=rule_id,
+                                title=title,
+                                level=level,
+                                src_ip=src,
+                                host=str(ev.get("host", "unknown")),
+                                timestamp=str(ev.get("timestamp", "")),
+                                matched_count=1,
+                                evidence_summary=f"서버 대역 대용량 외부 송신: {bytes_out:,} bytes",
+                                recommended_action="외부 송신 세션 확인 및 아웃바운드 차단 검토(HITL 필수)",
+                                requires_hitl=True,
+                            )
                         )
-                    )
+                by_flow: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+                for idx_m, ev in enumerate(matched):
+                    if idx_m in single_ids:
+                        continue
+                    dst = str(ev.get("dst_ip") or ev.get("src_ip") or "unknown")
+                    by_flow[(str(ev.get("host", "unknown")), dst)].append(ev)
+                for (host, _dst), grp in by_flow.items():
+                    if len(grp) < 2:
+                        continue
+                    win, total = _best_sum_window(grp, win_secs, "bytes_out")
+                    if len(win) >= 2 and total >= min_bytes:
+                        last_ev = win[-1]
+                        src = str(last_ev.get("src_ip", "unknown"))
+                        fired_by_src[src].add(rule_id)
+                        alerts.append(
+                            Alert(
+                                rule_id=rule_id,
+                                title=title,
+                                level=level,
+                                src_ip=src,
+                                host=host,
+                                timestamp=str(last_ev.get("timestamp", "")),
+                                matched_count=len(win),
+                                evidence_summary=f"서버 대역 분할 누적 대용량 외부 송신({len(win)}건): {total:,} bytes",
+                                recommended_action="외부 송신 세션 확인 및 아웃바운드 차단 검토(HITL 필수)",
+                                requires_hitl=True,
+                            )
+                        )
                 continue
 
             if rule_id == "R18":
@@ -353,14 +538,18 @@ class SigmaDetector:
                     by_host[str(ev.get("host", "unknown"))].append(ev)
                 for host, host_events in by_host.items():
                     secret_reads = [e for e in host_events if e.get("event_type") == "secret_file_read"]
-                    bulk_dbs = [
-                        e
-                        for e in host_events
-                        if e.get("event_type") == "db_audit" and _safe_int(e.get("rows_returned"), 0) >= min_rows
-                    ]
+                    all_dbs = [e for e in host_events if e.get("event_type") == "db_audit"]
+                    bulk_dbs = [e for e in all_dbs if _safe_int(e.get("rows_returned"), 0) >= min_rows]
+                    w_secs: list[dict[str, Any]] = []
+                    w_dbs: list[dict[str, Any]] = []
                     if secret_reads and bulk_dbs:
                         w_secs, w_dbs = _filter_r18_window(secret_reads, bulk_dbs, win_secs)
-                        if w_secs and w_dbs:
+                    elif secret_reads and len(all_dbs) >= 2:
+                        ws, wd = _filter_r18_window(secret_reads, all_dbs, win_secs)
+                        if sum(_safe_int(e.get("rows_returned"), 0) for e in wd) >= min_rows:
+                            w_secs, w_dbs = ws, wd
+                    if w_secs and w_dbs:
+                        if True:
                             src = str(w_dbs[0].get("src_ip", w_secs[0].get("src_ip", "unknown")))
                             fired_by_src[src].add(rule_id)
                             total_rows = sum(_safe_int(e.get("rows_returned"), 0) for e in w_dbs)
@@ -392,6 +581,7 @@ class SigmaDetector:
                     ports = {str(e.get("dst_port", "")) for e in win if e.get("dst_port")}
                     if len(subnets) >= min_subnets and len(ports) >= min_ports:
                         fired_by_src[src].add(rule_id)
+                        host_hits.append((_target_host_of(win[-1]), rule_id, src, _parse_iso_epoch_seconds(win[-1].get("timestamp")), win[-1]))
                         alerts.append(
                             Alert(
                                 rule_id=rule_id,
@@ -439,10 +629,14 @@ class SigmaDetector:
                 grouped: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
                 for ev in matched:
                     grouped[(str(ev.get("src_ip", "unknown")), str(ev.get("host", "unknown")))].append(ev)
+                single_src_fired: set[tuple[str, str]] = set()
                 for (src, host), grp in grouped.items():
                     win = _best_count_window(grp, win_secs)
                     if len(win) >= min_count:
                         fired_by_src[src].add(rule_id)
+                        thost = _target_host_of(win[-1])
+                        single_src_fired.add((src, thost))
+                        host_hits.append((thost, rule_id, src, _parse_iso_epoch_seconds(win[-1].get("timestamp")), win[-1]))
                         alerts.append(
                             Alert(
                                 rule_id=rule_id,
@@ -461,11 +655,41 @@ class SigmaDetector:
                                 requires_hitl=requires_hitl,
                             )
                         )
+                if rule_id == "R03":
+                    by_thost: dict[str, list[dict[str, Any]]] = defaultdict(list)
+                    for ev in matched:
+                        by_thost[_target_host_of(ev)].append(ev)
+                    for thost, grp in by_thost.items():
+                        win = _best_count_window(grp, win_secs)
+                        if len(win) >= min_count:
+                            distinct_srcs = list(dict.fromkeys(str(e.get("src_ip", "unknown")) for e in win))
+                            if len(distinct_srcs) >= 4 and any((s, thost) not in single_src_fired for s in distinct_srcs):
+                                dist_src = f"distributed:{len(distinct_srcs)}ips"
+                                host_hits.append((thost, rule_id, dist_src, _parse_iso_epoch_seconds(win[-1].get("timestamp")), win[-1]))
+                                alerts.append(
+                                    Alert(
+                                        rule_id=rule_id,
+                                        title=title,
+                                        level=level,
+                                        src_ip=dist_src,
+                                        host=thost,
+                                        timestamp=str(win[-1].get("timestamp", "")),
+                                        matched_count=len(win),
+                                        evidence_summary=f"대상 호스트({thost}) 분산 요청({len(distinct_srcs)}개 IP): 임계치({min_count}건) 초과 {len(win)}건 탐지",
+                                        recommended_action=(
+                                            "비파괴 증거 수집 후 격리·차단 승인 요청(HITL 필수)"
+                                            if requires_hitl
+                                            else "분산 정찰 보강 신호로 기록(단독 차단 금지)"
+                                        ),
+                                        requires_hitl=requires_hitl,
+                                    )
+                                )
             else:
                 # 단건 고위험 또는 보강 신호
                 for ev in matched:
                     src = str(ev.get("src_ip", "unknown"))
                     fired_by_src[src].add(rule_id)
+                    host_hits.append((_target_host_of(ev), rule_id, src, _parse_iso_epoch_seconds(ev.get("timestamp")), ev))
                     alerts.append(
                         Alert(
                             rule_id=rule_id,
@@ -506,6 +730,45 @@ class SigmaDetector:
                             correlated_rules=["R16", *correlated],
                         )
                     )
+
+        # 3b) target_host 기준 교차 IP 상관 승격 (RT-E1: 30분 창 [가정], level=high)
+        cross_window_secs = 1800
+        seen_cross_hosts: set[str] = set()
+        for thost, r_id, r16_src, r16_ep, r16_ev in host_hits:
+            if r_id != "R16" or thost == "unknown" or thost in seen_cross_hosts:
+                continue
+            cross_rules: list[str] = []
+            other_srcs: list[str] = []
+            for h2, r2, s2, ep2, _ in host_hits:
+                if h2 != thost or s2 == r16_src or r2 not in ("R03", "R06", "R21"):
+                    continue
+                within = True if (r16_ep is None or ep2 is None) else abs(r16_ep - ep2) <= cross_window_secs
+                if within:
+                    if r2 not in cross_rules:
+                        cross_rules.append(r2)
+                    if s2 not in other_srcs:
+                        other_srcs.append(s2)
+            cross_rules.sort()
+            if cross_rules:
+                seen_cross_hosts.add(thost)
+                alerts.append(
+                    Alert(
+                        rule_id="CORR-R16",
+                        title="ARTEX-CORR Cross-IP Target-Host Deception + Recon Correlation",
+                        level="high",
+                        src_ip=f"cross-ip:{r16_src}+{other_srcs[0]}",
+                        host=thost,
+                        timestamp=str(r16_ev.get("timestamp", "")),
+                        matched_count=len(cross_rules) + 1,
+                        evidence_summary=(
+                            f"동일 대상 호스트({thost})에서 교차 IP(디셉션 {r16_src}, 정찰 {','.join(other_srcs)}) "
+                            f"R16 + {', '.join(cross_rules)} 상관 탐지"
+                        ),
+                        recommended_action="교차 IP 분산 침투 의심 — 대상 호스트 초동 포렌식 및 격리 검토(HITL 필수)",
+                        requires_hitl=True,
+                        correlated_rules=["R16", *cross_rules],
+                    )
+                )
 
         return alerts
 

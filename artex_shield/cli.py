@@ -172,6 +172,106 @@ def cmd_normalize(args: argparse.Namespace) -> int:
     return 0
 
 
+
+
+def cmd_watch(args: argparse.Namespace) -> int:
+    root = ensure_import_path()
+    from engine.realtime import run_watch_stream
+
+    rules_dir = Path(args.rules) if args.rules else root / "rules" / "sigma"
+    thresholds_path = Path(args.thresholds) if args.thresholds else root / "config" / "thresholds.example.yaml"
+
+    if args.input and not args.stdin:
+        fh = Path(args.input).open("r", encoding="utf-8", errors="replace")
+        close_in = True
+    else:
+        fh = sys.stdin
+        close_in = False
+
+    out_fh = None
+    close_out = False
+    if args.out and args.out != "-":
+        out_p = Path(args.out)
+        out_p.parent.mkdir(parents=True, exist_ok=True)
+        out_fh = out_p.open("w", encoding="utf-8")
+        close_out = True
+    elif args.out == "-":
+        out_fh = sys.stdout
+
+    try:
+        _, summary = run_watch_stream(
+            fh,
+            rules_dir=rules_dir,
+            thresholds_path=thresholds_path,
+            preset=args.preset,
+            ignore_paths=args.ignore_path or [],
+            dry_run=bool(args.dry_run),
+            mask_pii=bool(args.mask_pii),
+            webhook_url=args.webhook_url,
+            out_stream=out_fh,
+            use_rust=(args.engine != "python"),
+            shield_root=root,
+            snapshot_dir=Path(args.snapshot_dir) if args.snapshot_dir else None,
+            leakledger_dir=Path(args.leakledger_dir) if args.leakledger_dir else None,
+        )
+    finally:
+        if close_in:
+            fh.close()
+        if close_out and out_fh is not None:
+            out_fh.close()
+
+    if not args.quiet:
+        print(
+            f"[watch] engine={summary.engine_used} preset={args.preset} "
+            f"processed={summary.processed} normalized={summary.normalized} "
+            f"ignored={summary.ignored} dropped={summary.dropped} "
+            f"parse_errors={summary.parse_errors} alerts={summary.alerts_emitted} "
+            f"webhooks_sent={summary.webhooks_sent}",
+            file=sys.stderr,
+        )
+    return 0
+
+
+def cmd_serve(args: argparse.Namespace) -> int:
+    root = ensure_import_path()
+    from engine.realtime import IngestServerState, build_startup_banner, create_ingest_server
+
+    rules_dir = Path(args.rules) if args.rules else root / "rules" / "sigma"
+    thresholds_path = Path(args.thresholds) if args.thresholds else root / "config" / "thresholds.example.yaml"
+
+    state = IngestServerState(
+        rules_dir=rules_dir,
+        thresholds_path=thresholds_path,
+        preset=args.preset,
+        ignore_paths=args.ignore_path or [],
+        bearer_token=args.token,
+        hmac_secret=args.hmac_secret,
+        dry_run=bool(args.dry_run),
+        mask_pii=bool(args.mask_pii),
+        webhook_url=args.webhook_url,
+        out_path=Path(args.out) if args.out else None,
+    )
+    server = create_ingest_server(args.host, int(args.port), state)
+    actual_port = server.server_address[1]
+    banner = build_startup_banner(
+        args.host,
+        actual_port,
+        preset=args.preset,
+        token=args.token,
+        hmac_enabled=bool(args.hmac_secret),
+        dry_run=bool(args.dry_run),
+        webhook_enabled=bool(args.webhook_url and not args.dry_run),
+    )
+    print(banner, file=sys.stderr, flush=True)
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="artex-shield", description="ARTEX-Shield — 기업·보안팀용 오픈소스 방어 코어 CLI")
     p.add_argument("--version", action="version", version=f"artex-shield {__version__}")
@@ -228,7 +328,7 @@ def build_parser() -> argparse.ArgumentParser:
         "민감 쿼리 파라미터 값은 [REDACTED]로 마스킹합니다. 집계 기준값 기본값은 예시 출발값([가정])입니다.",
     )
     n.add_argument("--input", nargs="+", required=True, help="원본 로그 파일(복수 가능)")
-    n.add_argument("--format", default="auto", choices=["auto", "cloudtrail", "k8s-audit", "web-access", "railway-http", "railway-logs", "railway_http", "railway_logs"])
+    n.add_argument("--format", default="auto", choices=["auto", "cloudtrail", "k8s-audit", "web-access", "railway-http", "railway-logs", "railway_http", "railway_logs", "falco", "auditd"])
     n.add_argument("--out", default="-", help="정규화 JSONL 출력 경로(기본: 표준출력)")
     n.add_argument("--approved-actor", action="append", default=[], help="승인된 작업 주체(여러 번 지정 가능)")
     n.add_argument("--approved-src-ip", action="append", default=[], help="승인된 출발지 IP(여러 번 지정 가능)")
@@ -241,6 +341,64 @@ def build_parser() -> argparse.ArgumentParser:
     n.add_argument("--drop-unmatched", action="store_true", help="룰 비대상 일반 이벤트는 출력하지 않음")
     n.add_argument("--quiet", action="store_true", help="표준오류 요약 생략")
     n.set_defaults(func=cmd_normalize)
+
+    w = sub.add_parser(
+        "watch",
+        help="실시간 stdin/파일 스트림 방어 모니터링 (Falco™는 CNCF 상표이며 비제휴 독립 파서입니다)",
+    )
+    w.add_argument("--stdin", action="store_true", help="표준입력(stdin) 스트림에서 실시간 수신")
+    w.add_argument("--input", default=None, help="입력 JSONL/auditd 로그 파일 경로(--stdin 미지정 시)")
+    w.add_argument(
+        "--preset",
+        default="jsonl",
+        choices=["jsonl", "railway", "falco", "auditd"],
+        help="로그 프리셋 (jsonl|railway|falco|auditd). Falco™ is a CNCF trademark (non-affiliated parser).",
+    )
+    w.add_argument("--ignore-path", action="append", default=[], help="제외할 경로 프리픽스(복수 지정 가능)")
+    w.add_argument("--dry-run", action="store_true", help="외부 웹훅을 전송하지 않고 로컬 탐지/마스킹 미리보기만 수행")
+    w.add_argument(
+        "--mask-pii",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="경보 출력 및 웹훅에서 IP(/24)·시크릿·PII 기본 마스킹(기본 ON)",
+    )
+    w.add_argument("--webhook-url", default=None, help="[Opt-in] 마스킹 허용 필드만 전송할 웹훅 URL(기본 OFF)")
+    w.add_argument("--rules", default=None, help="Sigma 룰 디렉터리")
+    w.add_argument("--thresholds", default=None, help="임계치 YAML 경로")
+    w.add_argument("--out", default="-", help="경보 JSONL 출력 경로(기본: stdout)")
+    w.add_argument("--snapshot-dir", default=None, help="DFIR SHA-256 해시체인 스냅샷 저장 디렉터리")
+    w.add_argument("--leakledger-dir", default=None, help="LeakLedger 초안(artex.stream_to_leakledger.v1) 저장 디렉터리")
+    w.add_argument("--engine", default="auto", choices=["auto", "rust", "python"], help="스트림 탐지 엔진 선택")
+    w.add_argument("--quiet", action="store_true", help="표준오류 요약 생략")
+    w.set_defaults(func=cmd_watch)
+
+    sv = sub.add_parser(
+        "serve",
+        help="127.0.0.1 로컬 HTTP /ingest 실시간 수신 서버 (단건/배열/NDJSON 202 Accepted, Bearer/HMAC)",
+    )
+    sv.add_argument("--host", default="127.0.0.1", help="바인딩 호스트(루프백 전용, 기본 127.0.0.1)")
+    sv.add_argument("--port", type=int, default=8790, help="바인딩 포트(기본 8790)")
+    sv.add_argument(
+        "--preset",
+        default="jsonl",
+        choices=["jsonl", "railway", "falco", "auditd"],
+        help="수신 로그 프리셋 (jsonl|railway|falco|auditd). Falco™ is a CNCF trademark (non-affiliated parser).",
+    )
+    sv.add_argument("--ignore-path", action="append", default=[], help="제외할 경로 프리픽스(복수 지정 가능)")
+    sv.add_argument("--token", default=None, help="Authorization: Bearer 인증 토큰")
+    sv.add_argument("--hmac-secret", default=None, help="선택 HMAC-SHA256 서명 비밀키(X-Artex-Signature + X-Artex-Timestamp)")
+    sv.add_argument("--dry-run", action="store_true", help="외부 웹훅을 전송하지 않고 로컬 수신·탐지만 수행")
+    sv.add_argument(
+        "--mask-pii",
+        action=argparse.BooleanOptionalAction,
+        default=True,
+        help="경보 기록 및 웹훅에서 IP(/24)·시크릿·PII 기본 마스킹(기본 ON)",
+    )
+    sv.add_argument("--webhook-url", default=None, help="[Opt-in] 마스킹 허용 필드만 전송할 웹훅 URL(기본 OFF)")
+    sv.add_argument("--rules", default=None, help="Sigma 룰 디렉터리")
+    sv.add_argument("--thresholds", default=None, help="임계치 YAML 경로")
+    sv.add_argument("--out", default=None, help="경보 JSONL 누적 저장 경로")
+    sv.set_defaults(func=cmd_serve)
     return p
 
 

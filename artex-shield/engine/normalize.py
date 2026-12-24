@@ -29,7 +29,7 @@ from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import unquote_plus
 
-FORMATS = ("cloudtrail", "k8s-audit", "web-access", "railway-http", "railway-logs")
+FORMATS = ("cloudtrail", "k8s-audit", "web-access", "railway-http", "railway-logs", "falco", "auditd")
 FORMAT_ALIASES = {"railway_http": "railway-http", "railway_logs": "railway-logs"}
 REDACTED = "[REDACTED]"
 
@@ -902,7 +902,7 @@ def normalize_file(
 ) -> NormalizeResult:
     fmt = detect_format(path) if source_format in ("auto", "", None) else FORMAT_ALIASES.get(source_format, source_format)
     if fmt not in FORMATS:
-        raise ValueError(f"지원하지 않는 형식: {fmt!r} (cloudtrail|k8s-audit|web-access|railway-http|railway-logs|auto)")
+        raise ValueError(f"지원하지 않는 형식: {fmt!r} (cloudtrail|k8s-audit|web-access|railway-http|railway-logs|falco|auditd|auto)")
     text = Path(path).read_text(encoding="utf-8", errors="replace")
     if fmt == "cloudtrail":
         return normalize_cloudtrail(text, opts)
@@ -912,6 +912,14 @@ def normalize_file(
         return normalize_railway_http(text, opts)
     if fmt == "railway-logs":
         return normalize_railway_logs(text, opts)
+    if fmt == "falco":
+        from .parsers import normalize_falco
+        evs, total, skipped = normalize_falco(text, host_override=opts.host_name if opts else None)
+        return NormalizeResult(evs, "falco", total, skipped)
+    if fmt == "auditd":
+        from .parsers import normalize_auditd
+        evs, total, skipped = normalize_auditd(text, host_override=opts.host_name if opts else None)
+        return NormalizeResult(evs, "auditd", total, skipped)
     return normalize_web_access(text, opts)
 
 

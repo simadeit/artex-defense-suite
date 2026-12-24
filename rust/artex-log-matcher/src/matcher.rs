@@ -444,9 +444,307 @@ fn filter_r18_window(events: &[Json], secret_reads: &[usize], bulk_dbs: &[usize]
     (matched_secs, matched_dbs)
 }
 
+
+const PATH_FIELDS: &[&str] = &["target_path", "path", "uri", "image", "parent_image"];
+
+fn hex_val(b: u8) -> Option<u8> {
+    match b {
+        b'0'..=b'9' => Some(b - b'0'),
+        b'a'..=b'f' => Some(b - b'a' + 10),
+        b'A'..=b'F' => Some(b - b'A' + 10),
+        _ => None,
+    }
+}
+
+fn percent_decode_once(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out: Vec<u8> = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let (Some(hi), Some(lo)) = (hex_val(bytes[i + 1]), hex_val(bytes[i + 2])) {
+                let val = (hi << 4) | lo;
+                if val != 0 {
+                    out.push(val);
+                }
+                i += 3;
+                continue;
+            }
+        }
+        if bytes[i] != 0 {
+            out.push(bytes[i]);
+        }
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).into_owned()
+}
+
+/// POSIX 경로 정규화: 최대 2회 안전 퍼센트 디코딩, //·/./·/../ 축약, 후행 / 정리.
+pub fn normalize_posix_path(raw: &str) -> String {
+    let mut decoded = raw.trim().to_string();
+    for _ in 0..2 {
+        let next = percent_decode_once(&decoded);
+        if next == decoded {
+            break;
+        }
+        decoded = next;
+    }
+    if decoded.is_empty() {
+        return String::new();
+    }
+    let abs = decoded.starts_with('/');
+    let mut stack: Vec<&str> = Vec::new();
+    for seg in decoded.split('/') {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if let Some(last) = stack.last() {
+                if *last != ".." {
+                    stack.pop();
+                    continue;
+                }
+            }
+            if !abs {
+                stack.push("..");
+            }
+        } else {
+            stack.push(seg);
+        }
+    }
+    if abs {
+        if stack.is_empty() {
+            "/".to_string()
+        } else {
+            format!("/{}", stack.join("/"))
+        }
+    } else if stack.is_empty() {
+        ".".to_string()
+    } else {
+        stack.join("/")
+    }
+}
+
+/// 상대 경로일 때 cwd 와 결합해 POSIX 정규화한다.
+pub fn normalize_posix_path_with_cwd(raw: &str, cwd: Option<&str>) -> String {
+    let mut decoded = raw.trim().to_string();
+    for _ in 0..2 {
+        let next = percent_decode_once(&decoded);
+        if next == decoded {
+            break;
+        }
+        decoded = next;
+    }
+    if !decoded.starts_with('/') {
+        if let Some(base) = cwd {
+            let b = base.trim();
+            if !b.is_empty() {
+                return normalize_posix_path(&format!("{}/{}", b.trim_end_matches('/'), decoded));
+            }
+        }
+    }
+    normalize_posix_path(&decoded)
+}
+
+/// 제어문자·개행·ANSI 이스케이프를 제거/치환해 로그 인젝션을 차단한다.
+pub fn escape_control_chars(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = String::with_capacity(input.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == 0x1b {
+            i += 1;
+            if i < bytes.len() && bytes[i] == b'[' {
+                i += 1;
+                while i < bytes.len() && !(0x40..=0x7e).contains(&bytes[i]) {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            } else if i < bytes.len() && bytes[i] == b']' {
+                i += 1;
+                while i < bytes.len() && bytes[i] != 0x07 && bytes[i] != 0x1b {
+                    i += 1;
+                }
+                if i < bytes.len() {
+                    i += 1;
+                }
+            }
+            continue;
+        }
+        if b == b'\r' || b == b'\n' || b == b'\t' {
+            out.push(' ');
+            i += 1;
+            continue;
+        }
+        if b < 0x20 || b == 0x7f {
+            i += 1;
+            continue;
+        }
+        let ch = input[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn sanitize_json_strings(v: &Json) -> Json {
+    match v {
+        Json::Str(s) => Json::Str(escape_control_chars(s)),
+        Json::Array(arr) => Json::Array(arr.iter().map(sanitize_json_strings).collect()),
+        Json::Object(entries) => Json::Object(
+            entries.iter().map(|(k, val)| (escape_control_chars(k), sanitize_json_strings(val))).collect(),
+        ),
+        other => other.clone(),
+    }
+}
+
+/// 헤더·키 대소문자 정규화 및 제어문자/개행 이스케이프를 적용한다.
+pub fn normalize_event_for_ingest(ev: &Json) -> Json {
+    let Json::Object(entries) = ev else {
+        return sanitize_json_strings(ev);
+    };
+    let mut out: Vec<(String, Json)> = Vec::with_capacity(entries.len() + 2);
+    let mut has_user_agent = false;
+    let mut has_host = false;
+    let mut has_target_host = false;
+    let mut header_ua: Option<String> = None;
+    let mut header_host: Option<String> = None;
+
+    for (k, v) in entries {
+        let clean_k = escape_control_chars(k);
+        let lower_k = clean_k.to_lowercase();
+        let norm_k = match lower_k.as_str() {
+            "user-agent" | "user_agent" => {
+                has_user_agent = true;
+                "user_agent".to_string()
+            }
+            "target-host" | "target_host" => {
+                has_target_host = true;
+                "target_host".to_string()
+            }
+            "host" => {
+                has_host = true;
+                "host".to_string()
+            }
+            _ => clean_k,
+        };
+        let norm_v = if lower_k == "headers" {
+            if let Json::Object(hdrs) = v {
+                let mut nh = Vec::with_capacity(hdrs.len());
+                for (hk, hv) in hdrs {
+                    let lhk = escape_control_chars(hk).to_lowercase();
+                    let sv = sanitize_json_strings(hv);
+                    if lhk == "user-agent" && header_ua.is_none() {
+                        header_ua = Some(sv.py_str());
+                    } else if lhk == "host" && header_host.is_none() {
+                        header_host = Some(sv.py_str());
+                    }
+                    nh.push((lhk, sv));
+                }
+                Json::Object(nh)
+            } else {
+                sanitize_json_strings(v)
+            }
+        } else {
+            sanitize_json_strings(v)
+        };
+        if let Some(existing) = out.iter_mut().find(|(ek, _)| *ek == norm_k) {
+            existing.1 = norm_v;
+        } else {
+            out.push((norm_k, norm_v));
+        }
+    }
+    if !has_user_agent {
+        if let Some(ua) = header_ua {
+            out.push(("user_agent".to_string(), Json::Str(ua)));
+        }
+    }
+    if !has_host {
+        if let Some(h) = header_host {
+            out.push(("host".to_string(), Json::Str(h)));
+        }
+    }
+    let _ = has_target_host;
+    Json::Object(out)
+}
+
+fn target_host_of(ev: &Json) -> String {
+    if let Some(v) = ev.get("target_host") {
+        let s = v.py_str();
+        if !s.is_empty() {
+            return s;
+        }
+    }
+    field_str(ev, "host", "unknown")
+}
+
+fn best_sum_window(events: &[Json], group: &[usize], window_seconds: i64, field_key: &str) -> Result<(Vec<usize>, i128), String> {
+    if group.is_empty() {
+        return Ok((Vec::new(), 0));
+    }
+    if window_seconds <= 0 || group.len() <= 1 {
+        let mut sum: i128 = 0;
+        for &i in group {
+            sum += field_int(&events[i], field_key)?;
+        }
+        return Ok((group.to_vec(), sum));
+    }
+    let mut parsed: Vec<(i64, usize, usize, i128)> = Vec::with_capacity(group.len());
+    for (ord, &idx) in group.iter().enumerate() {
+        let val = field_int(&events[idx], field_key)?;
+        match event_epoch(&events[idx]) {
+            Some(ep) => parsed.push((ep, ord, idx, val)),
+            None => {
+                let mut sum: i128 = 0;
+                for &i in group {
+                    sum += field_int(&events[i], field_key)?;
+                }
+                return Ok((group.to_vec(), sum));
+            }
+        }
+    }
+    parsed.sort_by_key(|&(ep, ord, _, _)| (ep, ord));
+    let mut best_l = 0usize;
+    let mut best_r = 0usize;
+    let mut best_sum: i128 = -1;
+    let mut cur_sum: i128 = 0;
+    let mut left = 0usize;
+    for right in 0..parsed.len() {
+        cur_sum += parsed[right].3;
+        while parsed[right].0 - parsed[left].0 > window_seconds {
+            cur_sum -= parsed[left].3;
+            left += 1;
+        }
+        if cur_sum > best_sum {
+            best_sum = cur_sum;
+            best_l = left;
+            best_r = right;
+        }
+    }
+    let win = parsed[best_l..=best_r].iter().map(|&(_, _, idx, _)| idx).collect();
+    Ok((win, best_sum.max(0)))
+}
+
+fn path_field_str(event: &Json, key: &str) -> String {
+    let raw = field_str(event, key, "");
+    if PATH_FIELDS.contains(&key) {
+        let cwd = if key == "target_path" || key == "path" {
+            event.get("cwd").map(|v| v.py_str())
+        } else {
+            None
+        };
+        normalize_posix_path_with_cwd(&raw, cwd.as_deref())
+    } else {
+        raw
+    }
+}
+
 fn match_field(event: &Json, key: &str, expected: &Yaml) -> bool {
     if let Some(base) = key.strip_suffix("_contains") {
-        let raw_actual = field_str(event, base, "");
+        let raw_actual = path_field_str(event, base);
         let needles: Vec<String> = match expected {
             Yaml::List(l) => l.iter().map(|n| n.py_str()).collect(),
             other => vec![other.py_str()],
@@ -459,7 +757,7 @@ fn match_field(event: &Json, key: &str, expected: &Yaml) -> bool {
         return needles.iter().any(|n| actual.contains(&n.to_lowercase()));
     }
     if let Some(base) = key.strip_suffix("_prefix") {
-        let actual = field_str(event, base, "").to_lowercase();
+        let actual = path_field_str(event, base).to_lowercase();
         let last_seg = actual.rsplit('/').next().unwrap_or("");
         let prefixes: Vec<String> = match expected {
             Yaml::List(l) => l.iter().map(|n| n.py_str().to_lowercase()).collect(),
@@ -467,7 +765,7 @@ fn match_field(event: &Json, key: &str, expected: &Yaml) -> bool {
         };
         return prefixes.iter().any(|p| actual.starts_with(p.as_str()) || last_seg.starts_with(p.as_str()));
     }
-    let actual = field_str(event, key, "");
+    let actual = path_field_str(event, key);
     if let Yaml::List(items) = expected {
         return items.iter().any(|item| {
             let it = item.py_str();
@@ -526,17 +824,20 @@ impl Detector {
         };
         let mut alerts: Vec<Alert> = Vec::new();
         let mut fired = FiredBySrc::new();
+        let mut host_hits: Vec<(String, String, String, Option<i64>, usize)> = Vec::new();
         let mut deception_hits: Vec<(String, Vec<usize>)> = Vec::new();
 
         // 1) R16 1계층 디셉션 이벤트 선집계
         for (idx, ev) in events.iter().enumerate() {
             if field_or(ev, "event_type") == Some(&Json::Str("deception_hit".to_string())) {
                 let src = field_str(ev, "src_ip", "unknown");
+                let thost = target_host_of(ev);
                 match deception_hits.iter_mut().find(|(s, _)| *s == src) {
                     Some((_, v)) => v.push(idx),
                     None => deception_hits.push((src.clone(), vec![idx])),
                 }
                 fired.add(&src, "R16");
+                host_hits.push((thost, "R16".to_string(), src.clone(), event_epoch(ev), idx));
                 alerts.push(Alert {
                     rule_id: "R16".into(),
                     title: "ARTEX-R16 Layer-1 Deception Decoy Path Hit".into(),
@@ -577,14 +878,48 @@ impl Detector {
 
             if rule_id == "R11" {
                 let min_bytes = self.th("r11_outbound_bytes_min");
+                let mut single_fired: Vec<usize> = Vec::new();
                 for &i in &matched {
                     let ev = &events[i];
                     let bytes = field_int(ev, "bytes_out")?;
                     if bytes >= min_bytes {
+                        single_fired.push(i);
                         fired.add(&field_str(ev, "src_ip", "unknown"), rule_id);
                         let mut a = base(ev, rule.level.clone(), 1, format!("서버 대역 대용량 외부 송신: {} bytes", thousands(bytes)), "외부 송신 세션 확인 및 아웃바운드 차단 검토(HITL 필수)", true);
                         a.host = field_str(ev, "host", "unknown");
                         a.timestamp = field_str(ev, "timestamp", "");
+                        alerts.push(a);
+                    }
+                }
+                // 분할 송신 누적 집계 (RT-B3)
+                let mut by_flow: OrderedGroups<(String, String)> = OrderedGroups::new();
+                for &i in &matched {
+                    if single_fired.contains(&i) {
+                        continue;
+                    }
+                    let ev = &events[i];
+                    let dst = ev.get("dst_ip").map(|v| v.py_str()).filter(|s| !s.is_empty()).unwrap_or_else(|| field_str(ev, "src_ip", "unknown"));
+                    by_flow.add((field_str(ev, "host", "unknown"), dst), i);
+                }
+                for ((host, _dst), grp) in by_flow.keys.iter().zip(by_flow.groups.iter()) {
+                    if grp.len() < 2 {
+                        continue;
+                    }
+                    let (win, total) = best_sum_window(events, grp, win_secs, "bytes_out")?;
+                    if win.len() >= 2 && total >= min_bytes {
+                        let last_ev = &events[*win.last().unwrap()];
+                        let src = field_str(last_ev, "src_ip", "unknown");
+                        fired.add(&src, rule_id);
+                        let mut a = base(
+                            last_ev,
+                            rule.level.clone(),
+                            win.len() as i128,
+                            format!("서버 대역 분할 누적 대용량 외부 송신({}건): {} bytes", win.len(), thousands(total)),
+                            "외부 송신 세션 확인 및 아웃바운드 차단 검토(HITL 필수)",
+                            true,
+                        );
+                        a.host = host.clone();
+                        a.timestamp = field_str(last_ev, "timestamp", "");
                         alerts.push(a);
                     }
                 }
@@ -600,14 +935,28 @@ impl Detector {
                 for (host, host_events) in by_host.keys.iter().zip(by_host.groups.iter()) {
                     let secret_reads: Vec<usize> = host_events.iter().copied().filter(|&i| field_or(&events[i], "event_type") == Some(&Json::Str("secret_file_read".into()))).collect();
                     let mut bulk_dbs = Vec::new();
+                    let mut all_dbs = Vec::new();
                     for &i in host_events {
-                        if field_or(&events[i], "event_type") == Some(&Json::Str("db_audit".into())) && field_int(&events[i], "rows_returned")? >= min_rows {
-                            bulk_dbs.push(i);
+                        if field_or(&events[i], "event_type") == Some(&Json::Str("db_audit".into())) {
+                            all_dbs.push(i);
+                            if field_int(&events[i], "rows_returned")? >= min_rows {
+                                bulk_dbs.push(i);
+                            }
                         }
                     }
-                    if !secret_reads.is_empty() && !bulk_dbs.is_empty() {
-                        let (w_secs, w_dbs) = filter_r18_window(events, &secret_reads, &bulk_dbs, win_secs);
-                        if !w_secs.is_empty() && !w_dbs.is_empty() {
+                    let (w_secs, w_dbs) = if !secret_reads.is_empty() && !bulk_dbs.is_empty() {
+                        filter_r18_window(events, &secret_reads, &bulk_dbs, win_secs)
+                    } else if !secret_reads.is_empty() && all_dbs.len() >= 2 {
+                        let (ws, wd) = filter_r18_window(events, &secret_reads, &all_dbs, win_secs);
+                        let mut cum_rows: i128 = 0;
+                        for &i in &wd {
+                            cum_rows += field_int(&events[i], "rows_returned")?;
+                        }
+                        if cum_rows >= min_rows { (ws, wd) } else { (Vec::new(), Vec::new()) }
+                    } else {
+                        (Vec::new(), Vec::new())
+                    };
+                    if !w_secs.is_empty() && !w_dbs.is_empty() {
                             let first_db = &events[w_dbs[0]];
                             let src = match first_db.get("src_ip") {
                                 Some(v) => v.py_str(),
@@ -629,9 +978,8 @@ impl Detector {
                                 evidence_summary: format!("런타임 시크릿 열람({}건) 직후 DB 대량 조회({}행)", w_secs.len(), thousands(total)),
                                 recommended_action: "DB 계정 자격증명 교체·세션 차단 검토(HITL 필수)".into(),
                                 requires_hitl: true,
-                                correlated_rules: vec![],
-                            });
-                        }
+                            correlated_rules: vec![],
+                        });
                     }
                 }
                 continue;
@@ -665,6 +1013,8 @@ impl Detector {
                     }
                     if subnets.len() >= min_subnets && ports.len() >= min_ports {
                         fired.add(src, rule_id);
+                        let last_i = *win.last().unwrap();
+                        host_hits.push((target_host_of(&events[last_i]), rule_id.to_string(), src.clone(), event_epoch(&events[last_i]), last_i));
                         alerts.push(Alert {
                             rule_id: rule.id.clone(),
                             title: rule.title.clone(),
@@ -726,17 +1076,22 @@ impl Detector {
                 for &i in &matched {
                     grouped.add((field_str(&events[i], "src_ip", "unknown"), field_str(&events[i], "host", "unknown")), i);
                 }
+                let mut single_src_fired: Vec<(String, String)> = Vec::new();
                 for ((src, host), grp) in grouped.keys.iter().zip(grouped.groups.iter()) {
                     let win = best_count_window(events, grp, win_secs);
                     if win.len() as i128 >= min_count {
                         fired.add(src, rule_id);
+                        let last_i = *win.last().unwrap();
+                        let thost = target_host_of(&events[last_i]);
+                        host_hits.push((thost.clone(), rule_id.to_string(), src.clone(), event_epoch(&events[last_i]), last_i));
+                        single_src_fired.push((src.clone(), thost));
                         alerts.push(Alert {
                             rule_id: rule.id.clone(),
                             title: rule.title.clone(),
                             level: rule.level.clone(),
                             src_ip: src.clone(),
                             host: host.clone(),
-                            timestamp: field_str(&events[*win.last().unwrap()], "timestamp", ""),
+                            timestamp: field_str(&events[last_i], "timestamp", ""),
                             matched_count: win.len() as i128,
                             evidence_summary: format!("임계치({}건) 초과: {}건 탐지", min_count, win.len()),
                             recommended_action: if rule.requires_hitl { "비파괴 증거 수집 후 격리·차단 승인 요청(HITL 필수)".into() } else { "보강 신호로 기록(단독 차단 금지)".into() },
@@ -745,11 +1100,50 @@ impl Detector {
                         });
                     }
                 }
+                // target_host 기준 분산 요청 보조 집계 (RT-B2: R03 교차 IP 분산 404 등)
+                if rule_id == "R03" {
+                    let mut by_thost: OrderedGroups<String> = OrderedGroups::new();
+                    for &i in &matched {
+                        by_thost.add(target_host_of(&events[i]), i);
+                    }
+                    for (thost, grp) in by_thost.keys.iter().zip(by_thost.groups.iter()) {
+                        let win = best_count_window(events, grp, win_secs);
+                        if win.len() as i128 >= min_count {
+                            let mut distinct_srcs: Vec<String> = Vec::new();
+                            for &idx in &win {
+                                let s = field_str(&events[idx], "src_ip", "unknown");
+                                if !distinct_srcs.contains(&s) {
+                                    distinct_srcs.push(s);
+                                }
+                            }
+                            let any_unfired = distinct_srcs.iter().any(|s| !single_src_fired.iter().any(|(fs, fh)| fs == s && fh == thost));
+                            if distinct_srcs.len() >= 4 && any_unfired {
+                                let last_i = *win.last().unwrap();
+                                let dist_src = format!("distributed:{}ips", distinct_srcs.len());
+                                host_hits.push((thost.clone(), rule_id.to_string(), dist_src.clone(), event_epoch(&events[last_i]), last_i));
+                                alerts.push(Alert {
+                                    rule_id: rule.id.clone(),
+                                    title: rule.title.clone(),
+                                    level: rule.level.clone(),
+                                    src_ip: dist_src,
+                                    host: thost.clone(),
+                                    timestamp: field_str(&events[last_i], "timestamp", ""),
+                                    matched_count: win.len() as i128,
+                                    evidence_summary: format!("대상 호스트({}) 분산 요청({}개 IP): 임계치({}건) 초과 {}건 탐지", thost, distinct_srcs.len(), min_count, win.len()),
+                                    recommended_action: if rule.requires_hitl { "비파괴 증거 수집 후 격리·차단 승인 요청(HITL 필수)".into() } else { "분산 정찰 보강 신호로 기록(단독 차단 금지)".into() },
+                                    requires_hitl: rule.requires_hitl,
+                                    correlated_rules: vec![],
+                                });
+                            }
+                        }
+                    }
+                }
             } else {
                 for &i in &matched {
                     let ev = &events[i];
                     let src = field_str(ev, "src_ip", "unknown");
                     fired.add(&src, rule_id);
+                    host_hits.push((target_host_of(ev), rule_id.to_string(), src.clone(), event_epoch(ev), i));
                     let detail = match ev.get("command") {
                         Some(v) => v.py_str(),
                         None => match ev.get("target_path") {
@@ -804,6 +1198,63 @@ impl Detector {
             }
         }
 
+        // 3b) target_host 기준 교차 IP 상관 승격 (RT-E1: 30분 창 [가정], level=high)
+        let cross_window_secs: i64 = 1800;
+        let mut seen_cross_hosts: Vec<String> = Vec::new();
+        for (thost, r_id, r16_src, r16_ep, r16_idx) in &host_hits {
+            if r_id != "R16" || thost == "unknown" || seen_cross_hosts.contains(thost) {
+                continue;
+            }
+            let mut cross_rules: Vec<String> = Vec::new();
+            let mut other_srcs: Vec<String> = Vec::new();
+            for (h2, r2, s2, ep2, _) in &host_hits {
+                if h2 != thost || s2 == r16_src {
+                    continue;
+                }
+                if !matches!(r2.as_str(), "R03" | "R06" | "R21") {
+                    continue;
+                }
+                let within = match (r16_ep, ep2) {
+                    (Some(t1), Some(t2)) => (t1 - t2).abs() <= cross_window_secs,
+                    _ => true,
+                };
+                if within {
+                    if !cross_rules.contains(r2) {
+                        cross_rules.push(r2.clone());
+                    }
+                    if !other_srcs.contains(s2) {
+                        other_srcs.push(s2.clone());
+                    }
+                }
+            }
+            cross_rules.sort();
+            if !cross_rules.is_empty() {
+                seen_cross_hosts.push(thost.clone());
+                let mut corr = vec!["R16".to_string()];
+                corr.extend(cross_rules.iter().cloned());
+                let ts = field_str(&events[*r16_idx], "timestamp", "");
+                alerts.push(Alert {
+                    rule_id: "CORR-R16".into(),
+                    title: "ARTEX-CORR Cross-IP Target-Host Deception + Recon Correlation".into(),
+                    level: "high".into(),
+                    src_ip: format!("cross-ip:{}+{}", r16_src, other_srcs[0]),
+                    host: thost.clone(),
+                    timestamp: ts,
+                    matched_count: (cross_rules.len() + 1) as i128,
+                    evidence_summary: format!(
+                        "동일 대상 호스트({})에서 교차 IP(디셉션 {}, 정찰 {}) R16 + {} 상관 탐지",
+                        thost,
+                        r16_src,
+                        other_srcs.join(","),
+                        cross_rules.join(", ")
+                    ),
+                    recommended_action: "교차 IP 분산 침투 의심 — 대상 호스트 초동 포렌식 및 격리 검토(HITL 필수)".into(),
+                    requires_hitl: true,
+                    correlated_rules: corr,
+                });
+            }
+        }
+
         // 안전선: 고위험(high·critical) 경보는 requires_hitl=true 강제
         for a in alerts.iter_mut() {
             let lvl = a.level.to_lowercase();
@@ -812,5 +1263,85 @@ impl Detector {
             }
         }
         Ok(alerts)
+    }
+}
+
+#[cfg(test)]
+mod phase2_norm_tests {
+    use super::*;
+    use crate::json;
+
+    #[test]
+    fn posix_path_normalization_handles_traversal_and_double_encoding() {
+        assert_eq!(normalize_posix_path("/var/tmp/../www//shell.php/"), "/var/www/shell.php");
+        assert_eq!(normalize_posix_path("/var/www/%2e%2e/www/./a.php"), "/var/www/a.php");
+        assert_eq!(normalize_posix_path("/var/tmp/%252e%252e/www/x.php"), "/var/www/x.php");
+        assert_eq!(normalize_posix_path_with_cwd("../www/backdoor.php", Some("/var/tmp")), "/var/www/backdoor.php");
+        assert_eq!(normalize_posix_path("/"), "/");
+    }
+
+    #[test]
+    fn header_case_and_control_chars_sanitized() {
+        let ev = json::parse("{\"Host\":\"web-01\\nFAKE\",\"User-Agent\":\"Bad\\u001b[31mUA\\r\\n\",\"headers\":{\"X-Custom\":\"a\\nb\"}}").unwrap();
+        let norm = normalize_event_for_ingest(&ev);
+        assert_eq!(field_str(&norm, "host", ""), "web-01 FAKE");
+        assert_eq!(field_str(&norm, "user_agent", ""), "BadUA  ");
+        let hdrs = norm.get("headers").unwrap();
+        assert_eq!(field_str(hdrs, "x-custom", ""), "a b");
+    }
+
+    #[test]
+    fn r19_matches_relative_and_encoded_paths() {
+        let det = Detector::new(Path::new("../../artex-shield/rules/sigma"), Some(Path::new("../../artex-shield/config/thresholds.example.yaml"))).unwrap();
+        let ev1 = json::parse(r#"{"timestamp":"2026-12-25T00:00:00Z","event_type":"file_write","host":"web-01","src_ip":"10.0.0.5","target_path":"/var/tmp/../www/shell.php"}"#).unwrap();
+        let ev2 = json::parse(r#"{"timestamp":"2026-12-25T00:00:01Z","event_type":"file_write","host":"web-01","src_ip":"10.0.0.5","cwd":"/var/tmp","target_path":"../www/shell2.php"}"#).unwrap();
+        let alerts = det.evaluate_events(&[ev1, ev2]).unwrap();
+        assert_eq!(alerts.iter().filter(|a| a.rule_id == "R19").count(), 2);
+    }
+
+    #[test]
+    fn target_host_distributed_r03_and_cross_ip_corr_r16() {
+        let det = Detector::new(Path::new("../../artex-shield/rules/sigma"), Some(Path::new("../../artex-shield/config/thresholds.example.yaml"))).unwrap();
+        let mut events = Vec::new();
+        // 10 distinct IPs each sending 1 404 (= 10 total >= 6 threshold) to same target_host
+        for ip_idx in 0..10 {
+            let s = format!(
+                r#"{{"timestamp":"2026-12-25T00:00:{:02}Z","event_type":"web_access","status_code":"404","host":"edge-1","target_host":"app.example.local","src_ip":"198.51.100.{}"}}"#,
+                ip_idx * 2,
+                ip_idx + 1
+            );
+            events.push(json::parse(&s).unwrap());
+        }
+        // Deception hit from a different IP on the same target_host
+        events.push(json::parse(r#"{"timestamp":"2026-12-25T00:01:00Z","event_type":"deception_hit","host":"edge-1","target_host":"app.example.local","src_ip":"203.0.113.9","path":"/.env.backup"}"#).unwrap());
+        let alerts = det.evaluate_events(&events).unwrap();
+        assert!(alerts.iter().any(|a| a.rule_id == "R03" && a.src_ip.starts_with("distributed:")));
+        assert!(alerts.iter().any(|a| a.rule_id == "CORR-R16" && a.level == "high" && a.src_ip.starts_with("cross-ip:")));
+    }
+
+    #[test]
+    fn cumulative_r11_and_r18_windows() {
+        let det = Detector::new(Path::new("../../artex-shield/rules/sigma"), Some(Path::new("../../artex-shield/config/thresholds.example.yaml"))).unwrap();
+        let mut events = Vec::new();
+        // R11: 3 x 4.5MB (= 13.5MB >= 10MB default)
+        for i in 0..3 {
+            let s = format!(
+                r#"{{"timestamp":"2026-12-25T00:00:{:02}Z","event_type":"network_transfer","direction":"outbound","segment":"server","host":"db-01","src_ip":"10.0.0.9","dst_ip":"198.51.100.77","bytes_out":4500000}}"#,
+                i * 10
+            );
+            events.push(json::parse(&s).unwrap());
+        }
+        // R18: secret_file_read + 4 x 400 rows (= 1600 >= 1000 default)
+        events.push(json::parse(r#"{"timestamp":"2026-12-25T00:02:00Z","event_type":"secret_file_read","host":"app-02","src_ip":"10.0.0.8","target_path":"/app/.env"}"#).unwrap());
+        for i in 0..4 {
+            let s = format!(
+                r#"{{"timestamp":"2026-12-25T00:02:{:02}Z","event_type":"db_audit","host":"app-02","src_ip":"10.0.0.8","rows_returned":400}}"#,
+                10 + i * 5
+            );
+            events.push(json::parse(&s).unwrap());
+        }
+        let alerts = det.evaluate_events(&events).unwrap();
+        assert!(alerts.iter().any(|a| a.rule_id == "R11"));
+        assert!(alerts.iter().any(|a| a.rule_id == "R18"));
     }
 }

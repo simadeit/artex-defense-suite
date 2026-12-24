@@ -1,7 +1,7 @@
-"""ARTEX-Shield 로컬 탐지 결과·피해추정 웹 대시보드 (127.0.0.1 바인딩 전용, 읽기 전용).
+"""ARTEX-Shield 로컬 탐지 결과·피해추정 및 실시간 SSE 웹 대시보드 (127.0.0.1 바인딩 전용, 읽기 전용).
 
 - 표준 라이브러리만 사용, 외부 CDN·폰트·스크립트 0건.
-- 샌드박스 랩/탐지 CLI가 저장한 리포트(JSON)를 읽어 표시한다.
+- 배치 리포트(JSON) 모드(BATCH)와 실시간 serve SSE(/events) 모드(LIVE)를 단일 CDO 디자인 토큰으로 지원한다.
 - 보안 헤더(CSP, nosniff, X-Frame-Options DENY) 적용, 화면 렌더링은 textContent 기반.
 """
 
@@ -34,17 +34,30 @@ HTML = r"""<!doctype html>
  *{box-sizing:border-box}
  html,body{max-width:100%}
  body{margin:0;font-family:system-ui,-apple-system,"Apple SD Gothic Neo","Malgun Gothic","Noto Sans KR",sans-serif;background:var(--canvas);color:var(--ink);font-size:14px;line-height:1.5}
- .mono,.pill,.sev,.hitl,.kpi .v,.kv dd,code,#checks-grid,.chip{font-family:var(--mono);font-variant-numeric:tabular-nums}
+ .mono,.pill,.sev,.hitl,.kpi .v,.kv dd,code,#checks-grid,.chip,.st-val,.st-badge{font-family:var(--mono);font-variant-numeric:tabular-nums}
  .wrap{max-width:1200px;margin:0 auto;padding:0 20px}
  .vh{position:absolute!important;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
  header{background:var(--canvas);border-bottom:1px solid var(--line)}
  header .bar{display:flex;align-items:center;justify-content:space-between;gap:12px;flex-wrap:wrap;padding-top:14px;padding-bottom:14px}
  .brand{display:flex;align-items:center;gap:12px;flex-wrap:wrap;min-width:0}
  header h1{margin:0;font-size:20px;font-weight:700;letter-spacing:-0.2px}
- .pill{display:inline-block;border:1px solid var(--line);background:var(--surface);color:var(--sub);font-size:11px;letter-spacing:0.04em;padding:3px 8px;border-radius:3px;white-space:nowrap}
+ .pill{display:inline-block;border:1px solid var(--line);background:var(--surface);color:var(--sub);font-size:11px;letter-spacing:0.04em;padding:3px 8px;border-radius:3px;white-space:nowrap;max-width:100%}
  .evid{font-size:12px;color:var(--sub);border-left:3px solid var(--accent);padding:2px 0 2px 10px}
  .evid strong{color:var(--ink);font-weight:600}
- main{padding-top:18px;padding-bottom:32px;display:grid;gap:22px}
+
+ .status-strip{background:var(--surface);border-bottom:1px solid var(--line)}
+ .status-strip .strip-inner{display:flex;align-items:center;justify-content:space-between;gap:10px 18px;flex-wrap:wrap;padding-top:8px;padding-bottom:8px;font-size:12px}
+ .st-group{display:flex;align-items:center;gap:10px 16px;flex-wrap:wrap;min-width:0}
+ .st-badge{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--line);background:var(--canvas);padding:2px 8px;border-radius:3px;font-size:11px;font-weight:700;letter-spacing:0.05em;white-space:nowrap}
+ .st-badge.live{color:var(--pass);border-color:var(--pass)}
+ .st-badge.reconn{color:var(--med);border-color:var(--med)}
+ .st-badge.batch{color:var(--sub);border-color:var(--line)}
+ .st-item{color:var(--sub);white-space:nowrap}
+ .st-val{color:var(--ink);font-weight:600;margin-left:4px}
+ .st-ctrl{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+ .pause-tag{font-family:var(--mono);font-variant-numeric:tabular-nums;font-size:11px;font-weight:700;color:var(--med);border:1px solid var(--med);padding:2px 7px;border-radius:3px;white-space:nowrap}
+
+ main{padding-top:18px;padding-bottom:32px;display:grid;gap:22px;min-width:0}
  h2{margin:0 0 10px;font-size:16px;font-weight:700}
  section{min-width:0}
 
@@ -74,6 +87,8 @@ HTML = r"""<!doctype html>
  .info{color:var(--sub);font-size:12px;white-space:nowrap}
  #alerts th:last-child,#alerts td:last-child{white-space:nowrap}
  tr.critical td:first-child{border-left:3px solid var(--crit)}
+ tr.row-new td:first-child{border-left:2px solid var(--accent)}
+ tr.critical.row-new td:first-child{border-left:2px solid var(--crit)}
 
  details.checks{border-top:1px solid var(--line);border-bottom:1px solid var(--line)}
  details.checks summary{cursor:pointer;padding:10px 0;list-style:none;display:flex;align-items:center;gap:10px;font-weight:700;font-size:15px}
@@ -93,11 +108,15 @@ HTML = r"""<!doctype html>
  #legal-list{margin:6px 0 0;padding-left:18px;font-size:13px;color:var(--sub)}
  #legal-list li{padding:2px 0}
  .notice{background:var(--surface);border:1px solid var(--line);border-left:3px solid var(--med);color:var(--ink);padding:10px 14px;border-radius:0;font-size:13px}
- footer.legal{border-top:1px solid var(--line);background:var(--surface);color:var(--sub);font-size:12px;padding:14px 0 18px}
- footer.legal p{margin:0}
+ footer.legal{border-top:1px solid var(--line);background:var(--surface);color:var(--sub);font-size:12px;padding:12px 0 16px}
+ .meta-bar{display:flex;align-items:center;justify-content:space-between;gap:6px 16px;flex-wrap:wrap;margin:0}
+ .meta-bar span{min-width:0;overflow-wrap:anywhere}
+ .meta-wh{font-family:var(--mono);font-variant-numeric:tabular-nums;color:var(--ink)}
+ .meta-wh.off{color:var(--sub)}
  @media(max-width:900px){#checks-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
  @media(max-width:600px){
    .wrap{padding:0 16px}
+   .pill{white-space:normal;overflow-wrap:anywhere}
    .kpis{grid-template-columns:repeat(2,minmax(0,1fr))}
    .kpi{padding:12px 10px}
    .kpi:nth-child(odd){border-left:none;padding-left:0}
@@ -112,19 +131,33 @@ HTML = r"""<!doctype html>
 <body>
 <header><div class="wrap bar">
  <div class="brand"><h1>ARTEX Shield</h1><span class="pill">127.0.0.1 · READ-ONLY · HITL ENFORCED</span><span class="vh">ARTEX-Shield 로컬 대시보드</span></div>
- <div class="evid" id="evid-strip">증거 수준: <strong id="c-evid">-</strong></div>
+ <div class="evid" id="evid-strip"><span id="evid-label">증거 수준</span>: <strong id="c-evid">-</strong></div>
 </div></header>
+<div class="status-strip" role="status" aria-live="polite" aria-label="스트림 상태">
+ <div class="wrap strip-inner">
+  <div class="st-group">
+   <span id="st-badge" class="st-badge batch">BATCH</span>
+   <span class="st-item">EPS<span class="st-val" id="st-eps">-</span></span>
+   <span class="st-item">드롭<span class="st-val" id="st-drop">0</span></span>
+   <span class="st-item">마지막 이벤트<span class="st-val" id="st-last">-</span></span>
+  </div>
+  <div class="st-ctrl" id="live-ctrl" hidden>
+   <span id="pause-tag" class="pause-tag" hidden>AUTO-PAUSE</span>
+   <button type="button" id="btn-pause" class="chip" aria-pressed="false">일시정지</button>
+  </div>
+ </div>
+</div>
 <main class="wrap">
  <div id="empty" class="notice" hidden>표시할 리포트가 없습니다. 먼저 <code>python3 -m artex_shield lab</code> 또는 <code>detect</code>를 실행하세요.</div>
  <section class="kpis" aria-label="요약 지표">
-  <div class="kpi"><div class="l">전체 경보</div><div class="v" id="c-alerts">-</div></div>
-  <div class="kpi crit"><div class="l">CRITICAL</div><div class="v" id="c-crit">-</div></div>
-  <div class="kpi"><div class="l">기대 룰 탐지율</div><div class="v" id="c-rate">-</div></div>
-  <div class="kpi"><div class="l">확정 노출 (행)</div><div class="v" id="c-rows">-</div></div>
+  <div class="kpi"><div class="l" id="l-kpi-1">전체 경보</div><div class="v" id="c-alerts">-</div></div>
+  <div class="kpi crit"><div class="l" id="l-kpi-2">CRITICAL</div><div class="v" id="c-crit">-</div></div>
+  <div class="kpi"><div class="l" id="l-kpi-3">기대 룰 탐지율</div><div class="v" id="c-rate">-</div></div>
+  <div class="kpi"><div class="l" id="l-kpi-4">확정 노출 (행)</div><div class="v" id="c-rows">-</div></div>
  </section>
  <section id="sec-alerts">
   <div class="sec-head"><h2>탐지 경보</h2><div class="filters" id="filters" role="group" aria-label="심각도 필터"></div></div>
-  <div class="scroll"><table id="alerts"><thead><tr><th>룰</th><th>등급</th><th>출발지</th><th>호스트</th><th>근거</th><th>권고</th><th>HITL</th></tr></thead><tbody></tbody></table></div>
+  <div class="scroll" id="alerts-scroll"><table id="alerts"><thead><tr><th>룰</th><th>등급</th><th>출발지</th><th>호스트</th><th>근거</th><th>권고</th><th>HITL</th></tr></thead><tbody></tbody></table></div>
  </section>
  <details class="checks" id="checks-box" open>
   <summary><span id="checks-sum">검증 체크</span></summary>
@@ -133,22 +166,87 @@ HTML = r"""<!doctype html>
  <section id="sec-damage"><h2>6단계 피해규모 추정</h2><div id="damage"></div>
   <div class="notice" style="margin-top:12px">과징금 산정: (공란 유지) · 법정 신고·통지 요건은 [외부 변호사 최종 확인 필요]</div></section>
 </main>
-<footer class="legal"><div class="wrap"><p>ARTEX-Shield 로컬 대시보드 · 127.0.0.1 전용 · 읽기 전용 · 외부 통신 0건 · 파괴적 대응은 항상 사람 승인(HITL) 필요</p></div></footer>
+<footer class="legal"><div class="wrap"><div class="meta-bar">
+ <span id="meta-wh" class="meta-wh off">Webhook Opt-in: OFF (기본)</span>
+ <span id="meta-hitl">HITL 필수 · 127.0.0.1 전용 · 읽기 전용 · 자동 차단·보복 금지</span>
+</div></div></footer>
 <script>
 function td(tr, text, cls){var c=document.createElement('td');c.textContent=text==null?'':String(text);if(cls)c.className=cls;tr.appendChild(c);}
 var ORDER={critical:0,high:1,medium:2,low:3};
-function lvl(a){return String(a.level||'').toLowerCase();}
+var MAX_ROWS=200;
+function lvl(a){return String(a.level||a.severity||'').toLowerCase();}
 function rank(a){var l=lvl(a);return ORDER.hasOwnProperty(l)?ORDER[l]:9;}
-var ALERTS=[], FILTER='all';
+var ALERTS=[], FILTER='all', MODE='batch';
+var PENDING_ALERTS=[], PENDING_METRICS=null;
+var MANUAL_PAUSED=false, AUTO_PAUSED=false;
+var NEW_IDS={};
+var SEEN_IDS={};
+
+function setStatusBadge(kind, label){
+ var b=document.getElementById('st-badge');
+ b.className='st-badge '+kind;
+ b.textContent=label;
+}
+function fmtTime(ts){
+ if(!ts)return '-';
+ var s=String(ts);
+ var m=s.match(/T(\d{2}:\d{2}:\d{2})/);
+ return m?m[1]+'Z':s.slice(0,19);
+}
+function updateMetaBar(whEnabled, maskPii){
+ var el=document.getElementById('meta-wh');
+ if(whEnabled){
+  el.className='meta-wh';
+  el.textContent='Webhook Opt-in: ON · '+(maskPii!==false?'마스킹 적용':'마스킹 해제');
+ } else {
+  el.className='meta-wh off';
+  el.textContent='Webhook Opt-in: OFF (기본)';
+ }
+}
+function updatePauseUi(){
+ var tag=document.getElementById('pause-tag');
+ var btn=document.getElementById('btn-pause');
+ var paused=MANUAL_PAUSED||AUTO_PAUSED;
+ if(paused){
+  var pending=PENDING_ALERTS.length;
+  var base=MANUAL_PAUSED?'일시정지':'AUTO-PAUSE';
+  tag.textContent=pending>0?(base+' (+'+pending+')'):base;
+  tag.hidden=false;
+ } else {
+  tag.hidden=true;
+ }
+ btn.textContent=paused?'재개':'일시정지';
+ btn.setAttribute('aria-pressed',paused?'true':'false');
+}
+function applyMetrics(m){
+ if(!m)return;
+ var eps=(typeof m.eps==='number')?m.eps.toFixed(1)+'/s':'0.0/s';
+ document.getElementById('st-eps').textContent=eps;
+ document.getElementById('st-drop').textContent=String(m.dropped||0);
+ document.getElementById('st-last').textContent=fmtTime(m.last_event_at);
+ if(MODE==='live'){
+  document.getElementById('c-rate').textContent=Number(m.ingested||0).toLocaleString();
+  document.getElementById('c-rows').textContent=m.webhook_enabled?Number(m.webhooks_sent||0).toLocaleString():'OFF';
+  updateMetaBar(!!m.webhook_enabled, m.mask_pii);
+ }
+}
 function renderAlerts(){
  var tb=document.querySelector('#alerts tbody');tb.textContent='';
+ var now=Date.now();
  ALERTS.filter(function(a){return FILTER==='all'||lvl(a)===FILTER;}).forEach(function(a){
-  var l=lvl(a), tr=document.createElement('tr');tr.className=l;
+  var l=lvl(a), tr=document.createElement('tr');
+  var aid=a.alert_id||'';
+  var isNew=aid&&NEW_IDS[aid]&&NEW_IDS[aid]>now;
+  tr.className=l+(isNew?' row-new':'');
+  if(aid)tr.dataset.aid=aid;
   td(tr,a.rule_id,'rid');
   var c=document.createElement('td');var b=document.createElement('span');b.className='sev '+(ORDER.hasOwnProperty(l)?l:'other');b.textContent=(l||'-').toUpperCase();c.appendChild(b);tr.appendChild(c);
-  td(tr,a.src_ip,'ip');td(tr,a.host,'host');td(tr,a.evidence_summary);td(tr,a.recommended_action);
+  td(tr,a.src_ip||a.masked_ip,'ip');
+  td(tr,a.host||a.target_host,'host');
+  td(tr,a.evidence_summary||('events='+String(a.event_count||a.matched_count||1)));
+  td(tr,a.recommended_action||'운영자 검토 및 승인(HITL)');
   var h=document.createElement('td');var s=document.createElement('span');
-  if(a.requires_hitl){s.className='hitl';s.textContent='HITL 필수';}else{s.className='info';s.textContent='알림';}
+  if(a.requires_hitl!==false){s.className='hitl';s.textContent='HITL 필수';}else{s.className='info';s.textContent='알림';}
   h.appendChild(s);tr.appendChild(h);
   tb.appendChild(tr);});
 }
@@ -161,10 +259,118 @@ function renderFilters(){
   b.addEventListener('click',function(){FILTER=x[0];renderFilters();renderAlerts();});
   f.appendChild(b);});
 }
+function updateAlertKpis(){
+ document.getElementById('c-alerts').textContent=String(ALERTS.length);
+ document.getElementById('c-crit').textContent=String(ALERTS.filter(function(a){return lvl(a)==='critical';}).length);
+}
+function flushLive(){
+ if(PENDING_METRICS){applyMetrics(PENDING_METRICS);PENDING_METRICS=null;}
+ if(MANUAL_PAUSED||AUTO_PAUSED){updatePauseUi();return;}
+ if(PENDING_ALERTS.length===0){return;}
+ var batch=PENDING_ALERTS.splice(0,PENDING_ALERTS.length);
+ var expiry=Date.now()+1500;
+ var added=[];
+ for(var i=0;i<batch.length;i++){
+  var a=batch[i], aid=a.alert_id||'';
+  if(aid&&SEEN_IDS[aid])continue;
+  if(aid){SEEN_IDS[aid]=true;NEW_IDS[aid]=expiry;}
+  added.push(a);
+ }
+ if(added.length>0){
+  ALERTS=added.reverse().concat(ALERTS);
+  if(ALERTS.length>MAX_ROWS){ALERTS=ALERTS.slice(0,MAX_ROWS);}
+  updateAlertKpis();
+  renderFilters();
+  renderAlerts();
+  (function(ids){
+   setTimeout(function(){
+    for(var j=0;j<ids.length;j++){
+     delete NEW_IDS[ids[j]];
+     var row=document.querySelector('#alerts tbody tr[data-aid="'+ids[j]+'"]');
+     if(row)row.classList.remove('row-new');
+    }
+   },1500);
+  })(added.map(function(x){return x.alert_id||'';}).filter(Boolean));
+ }
+ updatePauseUi();
+}
+function initLiveMode(initial){
+ MODE='live';
+ setStatusBadge('live','● LIVE');
+ document.getElementById('live-ctrl').hidden=false;
+ document.getElementById('evid-label').textContent='수신 프리셋';
+ document.getElementById('c-evid').textContent=String(initial.preset||'jsonl').toUpperCase();
+ document.getElementById('l-kpi-3').textContent='수신 이벤트';
+ document.getElementById('l-kpi-4').textContent='웹훅 전송';
+ document.getElementById('checks-box').hidden=true;
+ document.getElementById('sec-damage').hidden=true;
+
+ var initAlerts=(initial.alerts||[]).slice(-MAX_ROWS).reverse();
+ ALERTS=[];SEEN_IDS={};
+ initAlerts.forEach(function(a){if(a.alert_id)SEEN_IDS[a.alert_id]=true;ALERTS.push(a);});
+ updateAlertKpis();
+ applyMetrics(initial.metrics||{});
+ updateMetaBar(!!initial.webhook_enabled, initial.mask_pii);
+ renderFilters();
+ renderAlerts();
+
+ function checkScrollPause(){
+  var y=window.scrollY||document.documentElement.scrollTop||0;
+  var sc=document.getElementById('alerts-scroll');
+  var sy=sc?sc.scrollTop:0;
+  if(y>8||sy>8){
+   if(!AUTO_PAUSED){AUTO_PAUSED=true;updatePauseUi();}
+  } else {
+   if(AUTO_PAUSED){AUTO_PAUSED=false;updatePauseUi();if(!MANUAL_PAUSED)flushLive();}
+  }
+ }
+ window.addEventListener('scroll',checkScrollPause,{passive:true});
+ var scEl=document.getElementById('alerts-scroll');
+ if(scEl)scEl.addEventListener('scroll',checkScrollPause,{passive:true});
+
+ document.getElementById('btn-pause').addEventListener('click',function(){
+  if(MANUAL_PAUSED||AUTO_PAUSED){
+   MANUAL_PAUSED=false;AUTO_PAUSED=false;
+   if((window.scrollY||0)>8)window.scrollTo(0,0);
+   updatePauseUi();flushLive();
+  } else {
+   MANUAL_PAUSED=true;updatePauseUi();
+  }
+ });
+
+ setInterval(flushLive,1000);
+
+ if(typeof EventSource!=='undefined'){
+  var es=new EventSource('/events');
+  es.addEventListener('open',function(){setStatusBadge('live','● LIVE');});
+  es.addEventListener('error',function(){setStatusBadge('reconn','RECONNECTING');});
+  es.addEventListener('snapshot',function(ev){
+   try{
+    var s=JSON.parse(ev.data);
+    setStatusBadge('live','● LIVE');
+    if(s.metrics)applyMetrics(s.metrics);
+    if(Array.isArray(s.alerts)&&ALERTS.length===0&&s.alerts.length>0){
+     s.alerts.forEach(function(a){PENDING_ALERTS.push(a);});
+     flushLive();
+    }
+   }catch(_e){}
+  });
+  es.addEventListener('alert',function(ev){
+   try{PENDING_ALERTS.push(JSON.parse(ev.data));updatePauseUi();}catch(_e){}
+  });
+  es.addEventListener('metrics',function(ev){
+   try{PENDING_METRICS=JSON.parse(ev.data);}catch(_e){}
+  });
+ }
+}
+
 fetch('/api/report').then(r=>r.json()).then(function(d){
- if(!d.available){document.getElementById('empty').hidden=false;return;}
+ if(d&&d.mode==='live'){initLiveMode(d);return;}
+ setStatusBadge('batch','BATCH');
+ updateMetaBar(false,true);
+ if(!d||!d.available){document.getElementById('empty').hidden=false;return;}
  var alerts=(d.alerts||[]).slice(), dmg=d.damage_report||{}, s=(d.steps&&d.steps['3_detection'])||d.summary||{};
- ALERTS=alerts.map(function(a,i){return {a:a,i:i};}).sort(function(x,y){return rank(x.a)-rank(y.a)||x.i-y.i;}).map(function(x){return x.a;});
+ ALERTS=alerts.map(function(a,i){return {a:a,i:i};}).sort(function(x,y){return rank(x.a)-rank(y.a)||x.i-y.i;}).map(function(x){return x.a;}).slice(0,MAX_ROWS);
  document.getElementById('c-alerts').textContent=alerts.length;
  document.getElementById('c-crit').textContent=alerts.filter(function(a){return lvl(a)==='critical';}).length;
  document.getElementById('c-rate').textContent=(s.detection_rate_percent!=null?s.detection_rate_percent+'%':'-');
@@ -195,9 +401,10 @@ def load_report(report_path: Path | None) -> dict[str, Any]:
     if report_path and Path(report_path).exists():
         data = json.loads(Path(report_path).read_text(encoding="utf-8"))
         data["available"] = True
+        data["mode"] = "batch"
         data["source"] = str(report_path)
         return data
-    return {"available": False}
+    return {"available": False, "mode": "batch"}
 
 
 def _container_bind_allowed() -> bool:

@@ -2,6 +2,8 @@
 
 mod ecs;
 mod json;
+mod crypto;
+mod stream;
 mod matcher;
 mod yaml;
 
@@ -14,7 +16,11 @@ use std::time::Instant;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const USAGE: &str = "artex-log-matcher — ARTEX-Shield 고속 로그·Sigma 룰 매칭 CLI (std 전용)\n\n사용법:\n  artex-log-matcher --version\n  artex-log-matcher match --rules <dir> --events <jsonl> [--thresholds <yaml>] [--out <json>] [--ecs-out <jsonl>] [--strict] [--untrusted-input]\n  artex-log-matcher bench --rules <dir> --events <jsonl> [--thresholds <yaml>] --repeat <N>\n";
+fn usage() -> String {
+    USAGE.replacen("{}", stream::STREAM_USAGE.trim_end(), 1).replacen("{}", stream::HITL_NOTICE, 1)
+}
+
+const USAGE: &str = "artex-log-matcher — ARTEX-Shield 고속 로그·Sigma 룰 매칭 CLI (std 전용)\n\n사용법:\n  artex-log-matcher --version\n  artex-log-matcher match --rules <dir> --events <jsonl> [--thresholds <yaml>] [--out <json>] [--ecs-out <jsonl>] [--strict] [--untrusted-input]\n  artex-log-matcher bench --rules <dir> --events <jsonl> [--thresholds <yaml>] --repeat <N>\n{}\n{}\n";
 
 struct Args {
     rules: Option<PathBuf>,
@@ -139,7 +145,7 @@ fn run_bench(a: &Args) -> Result<(), String> {
 fn main() {
     let argv: Vec<String> = std::env::args().skip(1).collect();
     if argv.is_empty() || argv[0] == "--help" || argv[0] == "-h" {
-        print!("{}", USAGE);
+        print!("{}", usage());
         exit(if argv.is_empty() { 2 } else { 0 });
     }
     if argv[0] == "--version" || argv[0] == "-V" {
@@ -149,7 +155,8 @@ fn main() {
     let result = match argv[0].as_str() {
         "match" => parse_args(&argv[1..]).and_then(|a| run_match(&a)),
         "bench" => parse_args(&argv[1..]).and_then(|a| run_bench(&a)),
-        other => Err(format!("알 수 없는 서브커맨드: {}\n{}", other, USAGE)),
+        "stream" => stream::run_stream_cli(&argv[1..]),
+        other => Err(format!("알 수 없는 서브커맨드: {}\n{}", other, usage())),
     };
     if let Err(e) = result {
         eprintln!("오류: {}", e);

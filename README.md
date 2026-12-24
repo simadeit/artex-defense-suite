@@ -344,6 +344,28 @@ rust/artex-log-matcher/target/release/artex-log-matcher match --rules artex-shie
   --events normalized.jsonl --out alerts.json --ecs-out alerts.ecs.jsonl
 ```
 
+### ARTEX Shield: 실시간 스트림 감시 · SSE 라이브 대시보드 (v0.3.0)
+
+```bash
+# 1) stdin 파이프 실시간 감시 (프리셋: jsonl | railway | falco | auditd)
+cat falco_events.jsonl | python3 -m artex_shield watch --preset falco --dry-run
+
+# 2) 로컬 HTTP 수신 서버 + 실시간 SSE 대시보드 (127.0.0.1 루프백 전용)
+python3 -m artex_shield serve --host 127.0.0.1 --port 8790 --preset falco --dry-run
+# → 브라우저: http://127.0.0.1:8790/ (SSE: /events · 상태: /health · 지표: /metrics · 수신: POST /ingest)
+
+# 3) [Opt-in] 마스킹 웹훅 활성화 (기본 OFF — 명시적 URL 지정 시 허용 8개 필드만 전송)
+python3 -m artex_shield serve --preset railway --webhook-url https://hooks.example.invalid/services/XXX
+# ※ --mask-pii 기본 ON(IPv4 /24 · 시크릿/PII 자동 마스킹). 원본 로그·cmdline은 외부 전송하지 않습니다.
+
+# 4) Rust 단일 바이너리 실시간 스트리밍 (외부 크레이트 0건, std 전용)
+./rust/artex-log-matcher/target/release/artex-log-matcher stream --rules artex-shield/rules/sigma --stdin
+```
+
+- **실시간 SSE 대시보드 (`127.0.0.1` 전용):** 상단 단일 상태 스트립(`● LIVE` / `RECONNECTING` / `BATCH`, `EPS` · 드롭 · 마지막 이벤트 시각), 1000ms 배치 DOM 플러시·최대 200행 캡·스크롤 시 `AUTO-PAUSE` 및 수동 일시정지/재개, 하단 Webhook Opt-in 상태·HITL 1줄 고지를 외부 CDN/폰트 없이 제공합니다.
+- **HITL 원칙:** 실시간 모드도 탐지·알림·로컬 증거 기록 전용이며 자동 차단·보복 조치를 수행하지 않습니다. 모든 대응·외부 신고 판단은 운영자·법무 최종 확인이 필요합니다.
+- **상표 고지:** Falco™ is a trademark of the Cloud Native Computing Foundation (CNCF). ARTEX Shield의 `--preset falco` 파서는 CNCF·Falco와 무관한 독립 비제휴 클린룸 구현입니다.
+
 ### ARTEX Shield: 랩 · 포렌식 · 대시보드
 
 ```bash
