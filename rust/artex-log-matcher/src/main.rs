@@ -14,7 +14,7 @@ use std::time::Instant;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
-const USAGE: &str = "artex-log-matcher — ARTEX-Shield 고속 로그·Sigma 룰 매칭 CLI (std 전용)\n\n사용법:\n  artex-log-matcher --version\n  artex-log-matcher match --rules <dir> --events <jsonl> [--thresholds <yaml>] [--out <json>] [--ecs-out <jsonl>]\n  artex-log-matcher bench --rules <dir> --events <jsonl> [--thresholds <yaml>] --repeat <N>\n";
+const USAGE: &str = "artex-log-matcher — ARTEX-Shield 고속 로그·Sigma 룰 매칭 CLI (std 전용)\n\n사용법:\n  artex-log-matcher --version\n  artex-log-matcher match --rules <dir> --events <jsonl> [--thresholds <yaml>] [--out <json>] [--ecs-out <jsonl>] [--strict] [--untrusted-input]\n  artex-log-matcher bench --rules <dir> --events <jsonl> [--thresholds <yaml>] --repeat <N>\n";
 
 struct Args {
     rules: Option<PathBuf>,
@@ -23,10 +23,12 @@ struct Args {
     out: Option<PathBuf>,
     ecs_out: Option<PathBuf>,
     repeat: usize,
+    strict: bool,
+    untrusted_input: bool,
 }
 
 fn parse_args(rest: &[String]) -> Result<Args, String> {
-    let mut a = Args { rules: None, events: None, thresholds: None, out: None, ecs_out: None, repeat: 1 };
+    let mut a = Args { rules: None, events: None, thresholds: None, out: None, ecs_out: None, repeat: 1, strict: false, untrusted_input: false };
     let mut i = 0;
     while i < rest.len() {
         let key = rest[i].as_str();
@@ -34,6 +36,8 @@ fn parse_args(rest: &[String]) -> Result<Args, String> {
             rest.get(i + 1).cloned().ok_or_else(|| format!("{} 값이 필요합니다.", key))
         };
         match key {
+            "--strict" => { a.strict = true; i += 1; continue; }
+            "--untrusted-input" => { a.untrusted_input = true; i += 1; continue; }
             "--rules" => a.rules = Some(PathBuf::from(val()?)),
             "--events" => a.events = Some(PathBuf::from(val()?)),
             "--thresholds" => a.thresholds = Some(PathBuf::from(val()?)),
@@ -50,9 +54,13 @@ fn parse_args(rest: &[String]) -> Result<Args, String> {
     Ok(a)
 }
 
-fn read_events(path: &Path) -> Result<Vec<Json>, String> {
+fn read_events(path: &Path, strict: bool) -> Result<(Vec<Json>, Vec<String>), String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("이벤트 파일 읽기 실패 {}: {}", path.display(), e))?;
-    json::parse_jsonl(&text)
+    if strict {
+        Ok((json::parse_jsonl(&text)?, Vec::new()))
+    } else {
+        Ok(json::parse_jsonl_lenient(&text))
+    }
 }
 
 fn write_file(path: &Path, content: &str) -> Result<(), String> {
@@ -70,8 +78,12 @@ fn detected_ids(alerts: &[Alert]) -> Vec<String> {
 }
 
 fn run_match(a: &Args) -> Result<(), String> {
-    let det = Detector::new(a.rules.as_ref().unwrap(), a.thresholds.as_deref())?;
-    let events = read_events(a.events.as_ref().unwrap())?;
+    let mut det = Detector::new(a.rules.as_ref().unwrap(), a.thresholds.as_deref())?;
+    det.trust_approved = !a.untrusted_input;
+    let (events, parse_warnings) = read_events(a.events.as_ref().unwrap(), a.strict)?;
+    for w in &parse_warnings {
+        eprintln!("경고: {}", w);
+    }
     let alerts = det.evaluate_events(&events)?;
     let ids = detected_ids(&alerts);
     let high_hitl = alerts.iter().filter(|x| matches!(x.level.to_lowercase().as_str(), "high" | "critical")).all(|x| x.requires_hitl);
@@ -80,6 +92,7 @@ fn run_match(a: &Args) -> Result<(), String> {
         ("version", Json::Str(VERSION.into())),
         ("rules_loaded", Json::Int(det.rules.len() as i128)),
         ("events_processed", Json::Int(events.len() as i128)),
+        ("parse_errors", Json::Int(parse_warnings.len() as i128)),
         ("alerts_generated", Json::Int(alerts.len() as i128)),
         ("detected_rule_ids", json::arr_str(&ids)),
         ("all_high_alerts_require_hitl", Json::Bool(high_hitl)),
@@ -98,7 +111,7 @@ fn run_match(a: &Args) -> Result<(), String> {
 
 fn run_bench(a: &Args) -> Result<(), String> {
     let det = Detector::new(a.rules.as_ref().unwrap(), a.thresholds.as_deref())?;
-    let events = read_events(a.events.as_ref().unwrap())?;
+    let (events, _) = read_events(a.events.as_ref().unwrap(), a.strict)?;
     let repeat = a.repeat.max(1);
     let mut total_alerts = 0usize;
     let t0 = Instant::now();
@@ -196,5 +209,59 @@ mod tests {
         let r18 = alerts.iter().find(|a| a.rule_id == "R18").expect("R18");
         assert!(r18.evidence_summary.contains("2,450행"), "{}", r18.evidence_summary);
         assert!(r18.requires_hitl);
+    }
+
+    #[test]
+    fn gate1_sliding_window_and_evasion_hardening() {
+        let mut d = Detector::new(&rules_dir(), None).unwrap();
+        // H1: 7일간 하루 1건 404 -> R03 미발화
+        let spread: Vec<Json> = (17..24).map(|day| {
+            ev(vec![
+                ("timestamp", s(&format!("2026-12-{:02}T00:00:00Z", day))),
+                ("event_type", s("web_access")),
+                ("host", s("web-01")),
+                ("src_ip", s("198.51.100.50")),
+                ("status_code", s("404")),
+            ])
+        }).collect();
+        assert!(d.evaluate_events(&spread).unwrap().is_empty());
+
+        // H2: R09 대소문자 무시 + Azure 슬래시 세그먼트
+        let r09_evs: Vec<Json> = (0..5).map(|i| {
+            ev(vec![
+                ("timestamp", s(&format!("2026-12-24T00:00:0{}Z", i))),
+                ("event_type", s("cloud_api")),
+                ("host", s("cloud-01")),
+                ("src_ip", s("198.51.100.51")),
+                ("action", s(if i < 3 { "listBuckets" } else { "Microsoft.Compute/virtualMachines/list" })),
+            ])
+        }).collect();
+        assert_eq!(detected_ids(&d.evaluate_events(&r09_evs).unwrap()), vec!["R09"]);
+
+        // H3: 명령어 따옴표·탭 정규화
+        let r07_ev = vec![ev(vec![
+            ("timestamp", s("2026-12-24T00:00:01Z")),
+            ("event_type", s("process_creation")),
+            ("host", s("h1")),
+            ("src_ip", s("10.0.0.2")),
+            ("command", s("m'i'nidump -ma 420")),
+        ])];
+        assert_eq!(detected_ids(&d.evaluate_events(&r07_ev).unwrap()), vec!["R07"]);
+
+        // H7: trust_approved=false 시 approved="true" 우회 차단
+        d.trust_approved = false;
+        let r22_ev = vec![ev(vec![
+            ("timestamp", s("2026-12-24T00:00:01Z")),
+            ("event_type", s("cloud_remote_command")),
+            ("host", s("h1")),
+            ("src_ip", s("198.51.100.9")),
+            ("approved", s("true")),
+        ])];
+        assert_eq!(detected_ids(&d.evaluate_events(&r22_ev).unwrap()), vec!["R22"]);
+
+        // H9: 관대 JSONL 파싱
+        let (evs, warns) = json::parse_jsonl_lenient("{\"a\":1}\n{broken\n[1,2]\n{\"b\":2}\n");
+        assert_eq!(evs.len(), 2);
+        assert_eq!(warns.len(), 2);
     }
 }

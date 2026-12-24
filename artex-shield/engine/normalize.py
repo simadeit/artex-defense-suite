@@ -115,14 +115,22 @@ class NormalizeResult:
         counts: dict[str, int] = {}
         for ev in self.events:
             counts[ev["event_type"]] = counts.get(ev["event_type"], 0) + 1
+        skipped_rate = round((self.skipped_records / self.input_records) * 100.0, 2) if self.input_records > 0 else 0.0
+        warnings = list(self.warnings[:20])
+        if self.skipped_records > 0:
+            warnings.append(
+                f"{self.source_format}: 비표준·파싱 불가 레코드 {self.skipped_records}건({skipped_rate}%) 제외됨"
+            )
         return {
             "source_format": self.source_format,
             "input_records": self.input_records,
             "skipped_records": self.skipped_records,
+            "skipped_rate_pct": skipped_rate,
             "normalized_events": len(self.events),
             "approved_true": sum(1 for e in self.events if e.get("approved") == "true"),
             "event_type_counts": dict(sorted(counts.items())),
-            "warnings": self.warnings[:20],
+            "warnings": warnings,
+            "parse_warnings": warnings,
         }
 
 
@@ -539,6 +547,17 @@ SQLI_RE = re.compile(
 )
 
 
+def _unquote_iterative(text: str, max_passes: int = 5) -> str:
+    """다중 URL 인코딩 우회를 막기 위해 안정화될 때까지 최대 max_passes회 반복 디코딩한다."""
+    cur = text
+    for _ in range(max_passes):
+        nxt = unquote_plus(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    return cur
+
+
 def _parse_clf_time(value: str) -> tuple[str, float | None]:
     try:
         dt = datetime.strptime(value, "%d/%b/%Y:%H:%M:%S %z")
@@ -591,7 +610,7 @@ def normalize_web_access(text: str, opts: NormalizeOptions | None = None) -> Nor
         ev["response_bytes"] = nbytes
         ev["bytes_sent"] = nbytes
         ev["user_agent"] = _clean(mask_sensitive_params(m.group("ua") or ""), 256)
-        decoded = unquote_plus(unquote_plus(target))
+        decoded = _unquote_iterative(target, max_passes=5)
         sqli = bool(SQLI_RE.search(decoded))
         rows.append({"ev": ev, "epoch": epoch, "sqli": sqli, "path": path, "status": status, "bytes": nbytes})
         if opts.keep_unmatched:

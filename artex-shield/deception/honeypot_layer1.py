@@ -17,8 +17,10 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import posixpath
 import re
 import secrets
+from urllib.parse import unquote
 from datetime import datetime, timezone, timedelta
 from pathlib import Path
 from typing import Any
@@ -77,6 +79,25 @@ def split_path_and_query(path: str) -> tuple[str, str]:
     return base or "/", query
 
 
+def normalize_decoy_path(path: str) -> str:
+    """미끼 경로 비교용 정규화: 최대 5회 URL 디코딩, 중복 슬래시·상대 세그먼트 정리, 끝 슬래시 제거, 소문자화."""
+    cur = path
+    for _ in range(5):
+        nxt = unquote(cur)
+        if nxt == cur:
+            break
+        cur = nxt
+    cur = cur.replace("\\", "/")
+    if not cur.startswith("/"):
+        cur = "/" + cur
+    norm = posixpath.normpath(cur)
+    if norm.startswith("//"):
+        norm = "/" + norm.lstrip("/")
+    if len(norm) > 1 and norm.endswith("/"):
+        norm = norm.rstrip("/")
+    return norm.lower()
+
+
 def _cap_utf8(text: str, max_bytes: int) -> str:
     return text.encode("utf-8")[:max_bytes].decode("utf-8", errors="ignore")
 
@@ -93,6 +114,7 @@ class Layer1DeceptionSensor:
     ) -> None:
         cfg = load_yaml_file(config_path)
         self.decoy_paths: set[str] = {str(p) for p in cfg.get("decoy_paths", [])}
+        self._normalized_decoy_paths: set[str] = {normalize_decoy_path(p) for p in self.decoy_paths}
         self.max_body_bytes: int = min(int(cfg.get("max_body_bytes", DEFAULT_MAX_BODY_BYTES)), DEFAULT_MAX_BODY_BYTES)
         # 법무 권고: 응답 상태는 404로 고정하고(설정값 무시), 응답 바디는 512바이트로 상한을 둔다.
         self.response_status: int = FIXED_RESPONSE_STATUS
@@ -125,7 +147,11 @@ class Layer1DeceptionSensor:
     ) -> dict[str, Any]:
         """요청을 검사하고 미끼 경로 적중 시 구조화 메타데이터를 JSONL에 기록한다."""
         path_only, query = split_path_and_query(path)
-        is_hit = path_only in self.decoy_paths or path in self.decoy_paths
+        is_hit = (
+            path_only in self.decoy_paths
+            or path in self.decoy_paths
+            or normalize_decoy_path(path_only) in self._normalized_decoy_paths
+        )
         truncated_body = raw_body[: self.max_body_bytes]
         was_truncated = len(raw_body) > self.max_body_bytes
         body_sha256 = hashlib.sha256(truncated_body).hexdigest() if truncated_body else ""

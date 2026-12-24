@@ -12,6 +12,7 @@ pub struct Rule {
     pub level: String,
     pub requires_hitl: bool,
     pub threshold_key: Option<String>,
+    pub window_seconds: Option<i64>,
     pub selection: Vec<(String, Yaml)>,
     pub tags: Vec<String>,
 }
@@ -164,6 +165,10 @@ pub fn load_sigma_rules(rules_dir: &Path) -> Result<Vec<Rule>, String> {
         let level = doc.get("level").map(|v| v.py_str()).unwrap_or_else(|| "medium".to_string());
         let requires_hitl = doc.get("requires_hitl").map(|v| v.is_truthy()).unwrap_or(true);
         let threshold_key = doc.get("threshold_key").map(|v| v.py_str());
+        let window_seconds = doc
+            .get("window_seconds")
+            .and_then(|v| v.py_str().parse::<i64>().ok())
+            .or_else(|| doc.get("window_minutes").and_then(|v| v.py_str().parse::<i64>().ok()).map(|m| m * 60));
         let selection = match doc.get("detection").and_then(|d| d.get("selection")) {
             Some(Yaml::Map(m)) => m.clone(),
             _ => Vec::new(),
@@ -178,6 +183,7 @@ pub fn load_sigma_rules(rules_dir: &Path) -> Result<Vec<Rule>, String> {
             level,
             requires_hitl,
             threshold_key,
+            window_seconds,
             selection,
             tags,
         });
@@ -198,6 +204,7 @@ pub fn default_thresholds() -> BTreeMap<String, i64> {
         ("r18_db_bulk_rows_min", 1000),
         ("r21_parallel_subnets_min", 3),
         ("r21_parallel_ports_min", 4),
+        ("threshold_window_seconds", 3600),
     ]
     .iter()
     .map(|(k, v)| (k.to_string(), *v))
@@ -218,22 +225,244 @@ pub fn load_thresholds(path: Option<&Path>) -> Result<BTreeMap<String, i64>, Str
     Ok(merged)
 }
 
+fn normalize_command(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut prev_ws = false;
+    for ch in text.to_lowercase().chars() {
+        if ch == '"' || ch == '\'' {
+            continue;
+        }
+        if matches!(ch, ' ' | '\t' | '\r' | '\n') {
+            if !prev_ws {
+                out.push(' ');
+                prev_ws = true;
+            }
+        } else {
+            out.push(ch);
+            prev_ws = false;
+        }
+    }
+    out
+}
+
+fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
+    let y = y - if m <= 2 { 1 } else { 0 };
+    let era = if y >= 0 { y } else { y - 399 } / 400;
+    let yoe = y - era * 400;
+    let doy = (153 * (m + if m > 2 { -3 } else { 9 }) + 2) / 5 + d - 1;
+    let doe = yoe * 365 + yoe / 4 - yoe / 100 + doy;
+    era * 146097 + doe - 719468
+}
+
+fn parse_iso_epoch_seconds(ts: &str) -> Option<i64> {
+    let s = ts.trim();
+    let b = s.as_bytes();
+    if b.len() < 19 || b[4] != b'-' || b[7] != b'-' || (b[10] != b'T' && b[10] != b't' && b[10] != b' ') || b[13] != b':' || b[16] != b':' {
+        return None;
+    }
+    let y: i64 = s[0..4].parse().ok()?;
+    let mo: i64 = s[5..7].parse().ok()?;
+    let d: i64 = s[8..10].parse().ok()?;
+    let h: i64 = s[11..13].parse().ok()?;
+    let mi: i64 = s[14..16].parse().ok()?;
+    let se: i64 = s[17..19].parse().ok()?;
+    if !(1..=12).contains(&mo) || !(1..=31).contains(&d) || h > 23 || mi > 59 || se > 60 {
+        return None;
+    }
+    let mut rest = &s[19..];
+    if let Some(after_dot) = rest.strip_prefix('.') {
+        let digits = after_dot.bytes().take_while(|c| c.is_ascii_digit()).count();
+        rest = &after_dot[digits..];
+    }
+    let tz_offset_secs: i64 = if rest.is_empty() || rest == "Z" || rest == "z" {
+        0
+    } else if rest.len() >= 6 && (rest.starts_with('+') || rest.starts_with('-')) && rest.as_bytes()[3] == b':' {
+        let sign = if rest.starts_with('-') { -1 } else { 1 };
+        let tzh: i64 = rest[1..3].parse().ok()?;
+        let tzm: i64 = rest[4..6].parse().ok()?;
+        if rest.len() != 6 || tzh > 23 || tzm > 59 {
+            return None;
+        }
+        sign * (tzh * 3600 + tzm * 60)
+    } else {
+        return None;
+    };
+    let days = days_from_civil(y, mo, d);
+    Some(days * 86400 + h * 3600 + mi * 60 + se - tz_offset_secs)
+}
+
+fn event_epoch(ev: &Json) -> Option<i64> {
+    match ev.get("timestamp") {
+        Some(Json::Str(s)) => parse_iso_epoch_seconds(s),
+        _ => None,
+    }
+}
+
+fn best_count_window(events: &[Json], group: &[usize], window_seconds: i64) -> Vec<usize> {
+    if window_seconds <= 0 || group.len() <= 1 {
+        return group.to_vec();
+    }
+    let mut parsed: Vec<(i64, usize, usize)> = Vec::with_capacity(group.len());
+    for (ord, &idx) in group.iter().enumerate() {
+        match event_epoch(&events[idx]) {
+            Some(ep) => parsed.push((ep, ord, idx)),
+            None => return group.to_vec(),
+        }
+    }
+    parsed.sort_by_key(|&(ep, ord, _)| (ep, ord));
+    let (mut best_l, mut best_r) = (0usize, 0usize);
+    let mut left = 0usize;
+    for right in 0..parsed.len() {
+        while parsed[right].0 - parsed[left].0 > window_seconds {
+            left += 1;
+        }
+        if (right - left) > (best_r - best_l) {
+            best_l = left;
+            best_r = right;
+        }
+    }
+    parsed[best_l..=best_r].iter().map(|&(_, _, idx)| idx).collect()
+}
+
+fn best_r08_window(events: &[Json], group: &[usize], window_seconds: i64) -> Vec<usize> {
+    if window_seconds <= 0 || group.len() <= 1 {
+        return group.to_vec();
+    }
+    let mut parsed: Vec<(i64, usize, usize)> = Vec::with_capacity(group.len());
+    for (ord, &idx) in group.iter().enumerate() {
+        match event_epoch(&events[idx]) {
+            Some(ep) => parsed.push((ep, ord, idx)),
+            None => return group.to_vec(),
+        }
+    }
+    parsed.sort_by_key(|&(ep, ord, _)| (ep, ord));
+    let mut best_slice = vec![parsed[0].2];
+    let mut best_score = (1usize, 1usize);
+    let mut left = 0usize;
+    for right in 0..parsed.len() {
+        while parsed[right].0 - parsed[left].0 > window_seconds {
+            left += 1;
+        }
+        let win: Vec<usize> = parsed[left..=right].iter().map(|&(_, _, idx)| idx).collect();
+        let mut targets: Vec<String> = Vec::new();
+        for &i in &win {
+            let ev = &events[i];
+            let t = match ev.get("dst_host") {
+                Some(v) => v.py_str(),
+                None => field_str(ev, "dst_ip", ""),
+            };
+            if !targets.contains(&t) {
+                targets.push(t);
+            }
+        }
+        let score = (targets.len(), win.len());
+        if score > best_score {
+            best_score = score;
+            best_slice = win;
+        }
+    }
+    best_slice
+}
+
+fn best_r21_window(events: &[Json], group: &[usize], window_seconds: i64, min_subnets: usize, min_ports: usize) -> Vec<usize> {
+    if window_seconds <= 0 || group.len() <= 1 {
+        return group.to_vec();
+    }
+    let mut parsed: Vec<(i64, usize, usize)> = Vec::with_capacity(group.len());
+    for (ord, &idx) in group.iter().enumerate() {
+        match event_epoch(&events[idx]) {
+            Some(ep) => parsed.push((ep, ord, idx)),
+            None => return group.to_vec(),
+        }
+    }
+    parsed.sort_by_key(|&(ep, ord, _)| (ep, ord));
+    let mut best_slice: Vec<usize> = Vec::new();
+    let mut best_score = (0usize, 0usize, 0usize);
+    let mut left = 0usize;
+    for right in 0..parsed.len() {
+        while parsed[right].0 - parsed[left].0 > window_seconds {
+            left += 1;
+        }
+        let win: Vec<usize> = parsed[left..=right].iter().map(|&(_, _, idx)| idx).collect();
+        let mut subnets: Vec<String> = Vec::new();
+        let mut ports: Vec<String> = Vec::new();
+        for &i in &win {
+            let ev = &events[i];
+            if let Some(v) = ev.get("dst_subnet") {
+                if truthy(v) {
+                    let s = v.py_str();
+                    if !subnets.contains(&s) { subnets.push(s); }
+                }
+            }
+            if let Some(v) = ev.get("dst_port") {
+                if truthy(v) {
+                    let s = v.py_str();
+                    if !ports.contains(&s) { ports.push(s); }
+                }
+            }
+        }
+        if subnets.len() >= min_subnets && ports.len() >= min_ports {
+            let score = (win.len(), subnets.len(), ports.len());
+            if score > best_score {
+                best_score = score;
+                best_slice = win;
+            }
+        }
+    }
+    best_slice
+}
+
+fn filter_r18_window(events: &[Json], secret_reads: &[usize], bulk_dbs: &[usize], window_seconds: i64) -> (Vec<usize>, Vec<usize>) {
+    if window_seconds <= 0 {
+        return (secret_reads.to_vec(), bulk_dbs.to_vec());
+    }
+    let mut sec_ts = Vec::with_capacity(secret_reads.len());
+    for &i in secret_reads {
+        match event_epoch(&events[i]) {
+            Some(ep) => sec_ts.push(ep),
+            None => return (secret_reads.to_vec(), bulk_dbs.to_vec()),
+        }
+    }
+    let mut db_ts = Vec::with_capacity(bulk_dbs.len());
+    for &i in bulk_dbs {
+        match event_epoch(&events[i]) {
+            Some(ep) => db_ts.push(ep),
+            None => return (secret_reads.to_vec(), bulk_dbs.to_vec()),
+        }
+    }
+    let matched_dbs: Vec<usize> = bulk_dbs.iter().zip(db_ts.iter())
+        .filter(|&(_, &td)| sec_ts.iter().any(|&ts| (td - ts).abs() <= window_seconds))
+        .map(|(&i, _)| i)
+        .collect();
+    let matched_secs: Vec<usize> = secret_reads.iter().zip(sec_ts.iter())
+        .filter(|&(_, &ts)| db_ts.iter().any(|&td| (td - ts).abs() <= window_seconds))
+        .map(|(&i, _)| i)
+        .collect();
+    (matched_secs, matched_dbs)
+}
+
 fn match_field(event: &Json, key: &str, expected: &Yaml) -> bool {
     if let Some(base) = key.strip_suffix("_contains") {
-        let actual = field_str(event, base, "").to_lowercase();
+        let raw_actual = field_str(event, base, "");
         let needles: Vec<String> = match expected {
             Yaml::List(l) => l.iter().map(|n| n.py_str()).collect(),
             other => vec![other.py_str()],
         };
+        if base == "command" {
+            let actual = normalize_command(&raw_actual);
+            return needles.iter().any(|n| actual.contains(&normalize_command(n)));
+        }
+        let actual = raw_actual.to_lowercase();
         return needles.iter().any(|n| actual.contains(&n.to_lowercase()));
     }
     if let Some(base) = key.strip_suffix("_prefix") {
-        let actual = field_str(event, base, "");
+        let actual = field_str(event, base, "").to_lowercase();
+        let last_seg = actual.rsplit('/').next().unwrap_or("");
         let prefixes: Vec<String> = match expected {
-            Yaml::List(l) => l.iter().map(|n| n.py_str()).collect(),
-            other => vec![other.py_str()],
+            Yaml::List(l) => l.iter().map(|n| n.py_str().to_lowercase()).collect(),
+            other => vec![other.py_str().to_lowercase()],
         };
-        return prefixes.iter().any(|p| actual.starts_with(p.as_str()));
+        return prefixes.iter().any(|p| actual.starts_with(p.as_str()) || last_seg.starts_with(p.as_str()));
     }
     let actual = field_str(event, key, "");
     if let Yaml::List(items) = expected {
@@ -256,18 +485,42 @@ pub fn event_matches_rule(event: &Json, rule: &Rule) -> bool {
 pub struct Detector {
     pub rules: Vec<Rule>,
     pub thresholds: BTreeMap<String, i64>,
+    pub trust_approved: bool,
 }
 
 impl Detector {
     pub fn new(rules_dir: &Path, thresholds_path: Option<&Path>) -> Result<Self, String> {
-        Ok(Detector { rules: load_sigma_rules(rules_dir)?, thresholds: load_thresholds(thresholds_path)? })
+        Ok(Detector {
+            rules: load_sigma_rules(rules_dir)?,
+            thresholds: load_thresholds(thresholds_path)?,
+            trust_approved: true,
+        })
     }
 
     fn th(&self, key: &str) -> i128 {
         *self.thresholds.get(key).unwrap_or(&0) as i128
     }
 
-    pub fn evaluate_events(&self, events: &[Json]) -> Result<Vec<Alert>, String> {
+    fn window_seconds(&self, rule: &Rule) -> i64 {
+        rule.window_seconds.unwrap_or_else(|| *self.thresholds.get("threshold_window_seconds").unwrap_or(&3600))
+    }
+
+    pub fn evaluate_events(&self, raw_events: &[Json]) -> Result<Vec<Alert>, String> {
+        let sanitized: Vec<Json>;
+        let events: &[Json] = if self.trust_approved {
+            raw_events
+        } else {
+            sanitized = raw_events.iter().map(|ev| match ev {
+                Json::Object(entries) if entries.iter().any(|(k, _)| k == "approved") => {
+                    let next = entries.iter().map(|(k, v)| {
+                        if k == "approved" { (k.clone(), Json::Str("false".into())) } else { (k.clone(), v.clone()) }
+                    }).collect();
+                    Json::Object(next)
+                }
+                other => other.clone(),
+            }).collect();
+            &sanitized
+        };
         let mut alerts: Vec<Alert> = Vec::new();
         let mut fired = FiredBySrc::new();
         let mut deception_hits: Vec<(String, Vec<usize>)> = Vec::new();
@@ -300,6 +553,7 @@ impl Detector {
         // 2) 각 Sigma 룰별 매칭 및 임계치 평가
         for rule in &self.rules {
             let rule_id = rule.id.as_str();
+            let win_secs = self.window_seconds(rule);
             let matched: Vec<usize> = (0..events.len()).filter(|&i| event_matches_rule(&events[i], rule)).collect();
             if matched.is_empty() {
                 continue;
@@ -349,29 +603,32 @@ impl Detector {
                         }
                     }
                     if !secret_reads.is_empty() && !bulk_dbs.is_empty() {
-                        let first_db = &events[bulk_dbs[0]];
-                        let src = match first_db.get("src_ip") {
-                            Some(v) => v.py_str(),
-                            None => field_str(&events[secret_reads[0]], "src_ip", "unknown"),
-                        };
-                        fired.add(&src, rule_id);
-                        let mut total: i128 = 0;
-                        for &i in &bulk_dbs {
-                            total += field_int(&events[i], "rows_returned")?;
+                        let (w_secs, w_dbs) = filter_r18_window(events, &secret_reads, &bulk_dbs, win_secs);
+                        if !w_secs.is_empty() && !w_dbs.is_empty() {
+                            let first_db = &events[w_dbs[0]];
+                            let src = match first_db.get("src_ip") {
+                                Some(v) => v.py_str(),
+                                None => field_str(&events[w_secs[0]], "src_ip", "unknown"),
+                            };
+                            fired.add(&src, rule_id);
+                            let mut total: i128 = 0;
+                            for &i in &w_dbs {
+                                total += field_int(&events[i], "rows_returned")?;
+                            }
+                            alerts.push(Alert {
+                                rule_id: rule.id.clone(),
+                                title: rule.title.clone(),
+                                level: "high".into(),
+                                src_ip: src,
+                                host: host.clone(),
+                                timestamp: field_str(first_db, "timestamp", ""),
+                                matched_count: (w_secs.len() + w_dbs.len()) as i128,
+                                evidence_summary: format!("런타임 시크릿 열람({}건) 직후 DB 대량 조회({}행)", w_secs.len(), thousands(total)),
+                                recommended_action: "DB 계정 자격증명 교체·세션 차단 검토(HITL 필수)".into(),
+                                requires_hitl: true,
+                                correlated_rules: vec![],
+                            });
                         }
-                        alerts.push(Alert {
-                            rule_id: rule.id.clone(),
-                            title: rule.title.clone(),
-                            level: "high".into(),
-                            src_ip: src,
-                            host: host.clone(),
-                            timestamp: field_str(first_db, "timestamp", ""),
-                            matched_count: (secret_reads.len() + bulk_dbs.len()) as i128,
-                            evidence_summary: format!("런타임 시크릿 열람({}건) 직후 DB 대량 조회({}행)", secret_reads.len(), thousands(total)),
-                            recommended_action: "DB 계정 자격증명 교체·세션 차단 검토(HITL 필수)".into(),
-                            requires_hitl: true,
-                            correlated_rules: vec![],
-                        });
                     }
                 }
                 continue;
@@ -385,24 +642,21 @@ impl Detector {
                     by_src.add(field_str(&events[i], "src_ip", "unknown"), i);
                 }
                 for (src, src_events) in by_src.keys.iter().zip(by_src.groups.iter()) {
+                    let win = best_r21_window(events, src_events, win_secs, min_subnets, min_ports);
                     let mut subnets: Vec<String> = Vec::new();
                     let mut ports: Vec<String> = Vec::new();
-                    for &i in src_events {
+                    for &i in &win {
                         let ev = &events[i];
                         if let Some(v) = ev.get("dst_subnet") {
                             if truthy(v) {
                                 let s = v.py_str();
-                                if !subnets.contains(&s) {
-                                    subnets.push(s);
-                                }
+                                if !subnets.contains(&s) { subnets.push(s); }
                             }
                         }
                         if let Some(v) = ev.get("dst_port") {
                             if truthy(v) {
                                 let s = v.py_str();
-                                if !ports.contains(&s) {
-                                    ports.push(s);
-                                }
+                                if !ports.contains(&s) { ports.push(s); }
                             }
                         }
                     }
@@ -413,9 +667,9 @@ impl Detector {
                             title: rule.title.clone(),
                             level: "medium".into(),
                             src_ip: src.clone(),
-                            host: field_str(&events[src_events[0]], "host", "network-sensor"),
-                            timestamp: field_str(&events[*src_events.last().unwrap()], "timestamp", ""),
-                            matched_count: src_events.len() as i128,
+                            host: field_str(&events[win[0]], "host", "network-sensor"),
+                            timestamp: field_str(&events[*win.last().unwrap()], "timestamp", ""),
+                            matched_count: win.len() as i128,
                             evidence_summary: format!("병렬 팬아웃 탐지: 서브넷 {}개 · 포트 {}개 접촉", subnets.len(), ports.len()),
                             recommended_action: "출발지 세그먼트 격리 검토(HITL 필수)".into(),
                             requires_hitl: true,
@@ -433,16 +687,15 @@ impl Detector {
                     by_src.add(field_str(&events[i], "src_ip", "unknown"), i);
                 }
                 for (src, src_events) in by_src.keys.iter().zip(by_src.groups.iter()) {
+                    let win = best_r08_window(events, src_events, win_secs);
                     let mut targets: Vec<String> = Vec::new();
-                    for &i in src_events {
+                    for &i in &win {
                         let ev = &events[i];
                         let t = match ev.get("dst_host") {
                             Some(v) => v.py_str(),
                             None => field_str(ev, "dst_ip", ""),
                         };
-                        if !targets.contains(&t) {
-                            targets.push(t);
-                        }
+                        if !targets.contains(&t) { targets.push(t); }
                     }
                     if targets.len() >= min_targets {
                         fired.add(src, rule_id);
@@ -451,9 +704,9 @@ impl Detector {
                             title: rule.title.clone(),
                             level: rule.level.clone(),
                             src_ip: src.clone(),
-                            host: field_str(&events[src_events[0]], "host", "unknown"),
-                            timestamp: field_str(&events[*src_events.last().unwrap()], "timestamp", ""),
-                            matched_count: src_events.len() as i128,
+                            host: field_str(&events[win[0]], "host", "unknown"),
+                            timestamp: field_str(&events[*win.last().unwrap()], "timestamp", ""),
+                            matched_count: win.len() as i128,
                             evidence_summary: format!("원격 관리 포트 다중 서버 확산: 대상 {}대", targets.len()),
                             recommended_action: "내부 확산 출발지 호스트 격리 검토(HITL 필수)".into(),
                             requires_hitl: true,
@@ -471,7 +724,8 @@ impl Detector {
                     grouped.add((field_str(&events[i], "src_ip", "unknown"), field_str(&events[i], "host", "unknown")), i);
                 }
                 for ((src, host), grp) in grouped.keys.iter().zip(grouped.groups.iter()) {
-                    if grp.len() as i128 >= min_count {
+                    let win = best_count_window(events, grp, win_secs);
+                    if win.len() as i128 >= min_count {
                         fired.add(src, rule_id);
                         alerts.push(Alert {
                             rule_id: rule.id.clone(),
@@ -479,9 +733,9 @@ impl Detector {
                             level: rule.level.clone(),
                             src_ip: src.clone(),
                             host: host.clone(),
-                            timestamp: field_str(&events[*grp.last().unwrap()], "timestamp", ""),
-                            matched_count: grp.len() as i128,
-                            evidence_summary: format!("임계치({}건) 초과: {}건 탐지", min_count, grp.len()),
+                            timestamp: field_str(&events[*win.last().unwrap()], "timestamp", ""),
+                            matched_count: win.len() as i128,
+                            evidence_summary: format!("임계치({}건) 초과: {}건 탐지", min_count, win.len()),
                             recommended_action: if rule.requires_hitl { "비파괴 증거 수집 후 격리·차단 승인 요청(HITL 필수)".into() } else { "보강 신호로 기록(단독 차단 금지)".into() },
                             requires_hitl: rule.requires_hitl,
                             correlated_rules: vec![],

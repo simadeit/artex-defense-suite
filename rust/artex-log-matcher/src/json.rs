@@ -283,7 +283,7 @@ pub fn parse(text: &str) -> Result<Json, String> {
     Ok(v)
 }
 
-/// JSONL 텍스트를 줄 단위로 파싱한다(빈 줄 무시, Python evaluate_jsonl_file과 동일).
+/// JSONL 텍스트를 줄 단위로 파싱한다(빈 줄 무시, strict 모드).
 pub fn parse_jsonl(text: &str) -> Result<Vec<Json>, String> {
     let mut out = Vec::new();
     for (idx, line) in text.lines().enumerate() {
@@ -291,9 +291,31 @@ pub fn parse_jsonl(text: &str) -> Result<Vec<Json>, String> {
         if line.is_empty() {
             continue;
         }
-        out.push(parse(line).map_err(|e| format!("JSONL {}행 파싱 오류: {}", idx + 1, e))?);
+        let val = parse(line).map_err(|e| format!("JSONL {}행 파싱 오류: {}", idx + 1, e))?;
+        if !matches!(val, Json::Object(_)) {
+            return Err(format!("JSONL {}행 파싱 오류: JSON 객체가 아님", idx + 1));
+        }
+        out.push(val);
     }
     Ok(out)
+}
+
+/// JSONL 텍스트를 관대 모드로 파싱한다: 깨진 줄은 건너뛰고 경고 목록을 기록한다.
+pub fn parse_jsonl_lenient(text: &str) -> (Vec<Json>, Vec<String>) {
+    let mut out = Vec::new();
+    let mut warnings = Vec::new();
+    for (idx, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() {
+            continue;
+        }
+        match parse(line) {
+            Ok(Json::Object(o)) => out.push(Json::Object(o)),
+            Ok(_) => warnings.push(format!("JSONL {}행 오류: JSON 객체가 아님", idx + 1)),
+            Err(e) => warnings.push(format!("JSONL {}행 파싱 오류: {}", idx + 1, e)),
+        }
+    }
+    (out, warnings)
 }
 
 pub fn escape_string(s: &str, out: &mut String) {

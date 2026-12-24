@@ -222,5 +222,11 @@ def test_rust_rejects_malformed_jsonl(tmp_path: Path) -> None:
     binary = _rust_bin()
     bad = tmp_path / "bad.jsonl"
     bad.write_text('{"a": 1}\n{"b": }\n', encoding="utf-8")
-    proc = subprocess.run([str(binary), "match", "--rules", str(RULES), "--events", str(bad)], capture_output=True, text=True)
-    assert proc.returncode == 1 and "2행" in proc.stderr
+    # 기본(관대 모드): 깨진 줄을 건너뛰고 parse_errors=1 기록, 정상 종료
+    lenient = subprocess.run([str(binary), "match", "--rules", str(RULES), "--events", str(bad)], capture_output=True, text=True)
+    assert lenient.returncode == 0 and "2행" in lenient.stderr
+    doc = json.loads(lenient.stdout)
+    assert doc["events_processed"] == 1 and doc["parse_errors"] == 1
+    # --strict 모드: 기존과 동일하게 종료 코드 1로 거부
+    strict = subprocess.run([str(binary), "match", "--rules", str(RULES), "--events", str(bad), "--strict"], capture_output=True, text=True)
+    assert strict.returncode == 1 and "2행" in strict.stderr

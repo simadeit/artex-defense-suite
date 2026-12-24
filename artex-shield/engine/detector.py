@@ -5,13 +5,17 @@
 - 기본 동작은 비파괴(탐지·경보 생성 전용)이며, 격리·차단 등 파괴적 대응 권고에는
   반드시 requires_hitl=True 플래그를 강제한다.
 - R16(1계층 디셉션 적중)과 R03/R06/R21의 동일 출발지 상관을 지원한다.
+- 임계치 집계는 슬라이딩 시간 창(기본 3600초, threshold_window_seconds=0 시 비활성)을 적용해
+  장기 정상 로그 누적 오탐을 방지한다.
 """
 
 from __future__ import annotations
 
 import json
+import re
 from collections import defaultdict
 from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Iterable
 
@@ -29,7 +33,10 @@ DEFAULT_THRESHOLDS: dict[str, int] = {
     "r18_db_bulk_rows_min": 1000,
     "r21_parallel_subnets_min": 3,
     "r21_parallel_ports_min": 4,
+    "threshold_window_seconds": 3600,
 }
+
+_WS_RE = re.compile(r"[ \t\r\n]+")
 
 
 @dataclass
@@ -83,18 +90,147 @@ def load_thresholds(config_path: str | Path | None = None) -> dict[str, int]:
     return merged
 
 
+def _normalize_command(text: str) -> str:
+    """명령어 문자열 정규화: 소문자화, 셸 따옴표(" / ') 제거, 연속 ASCII 공백 단일화."""
+    s = text.lower().replace('"', "").replace("'", "")
+    return _WS_RE.sub(" ", s)
+
+
+def _parse_iso_epoch_seconds(ts: Any) -> int | None:
+    """ISO-8601 타임스탬프를 UTC 정수 초(epoch seconds)로 파싱한다. 실패 시 None."""
+    if not isinstance(ts, str):
+        return None
+    s = ts.strip()
+    if len(s) < 19:
+        return None
+    if s.endswith("Z") or s.endswith("z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return int(dt.timestamp())
+
+
+def _best_count_window(events: list[dict[str, Any]], window_seconds: int) -> list[dict[str, Any]]:
+    """슬라이딩 시간 창(window_seconds) 내 최대 건수 구간을 반환한다. 타임스탬프 누락 시 전체 반환."""
+    if window_seconds <= 0 or len(events) <= 1:
+        return events
+    parsed: list[tuple[int, int, dict[str, Any]]] = []
+    for idx, ev in enumerate(events):
+        ep = _parse_iso_epoch_seconds(ev.get("timestamp"))
+        if ep is None:
+            return events
+        parsed.append((ep, idx, ev))
+    parsed.sort(key=lambda x: (x[0], x[1]))
+    best_l, best_r = 0, 0
+    left = 0
+    for right in range(len(parsed)):
+        while parsed[right][0] - parsed[left][0] > window_seconds:
+            left += 1
+        if (right - left) > (best_r - best_l):
+            best_l, best_r = left, right
+    return [item[2] for item in parsed[best_l : best_r + 1]]
+
+
+def _best_r08_window(events: list[dict[str, Any]], window_seconds: int) -> list[dict[str, Any]]:
+    """R08 원격 관리 팬아웃용 슬라이딩 시간 창: 고유 대상 호스트 수가 최대인 구간 반환."""
+    if window_seconds <= 0 or len(events) <= 1:
+        return events
+    parsed: list[tuple[int, int, dict[str, Any]]] = []
+    for idx, ev in enumerate(events):
+        ep = _parse_iso_epoch_seconds(ev.get("timestamp"))
+        if ep is None:
+            return events
+        parsed.append((ep, idx, ev))
+    parsed.sort(key=lambda x: (x[0], x[1]))
+    best_slice = [parsed[0][2]]
+    best_score = (len({str(parsed[0][2].get("dst_host", parsed[0][2].get("dst_ip", "")))}), 1)
+    left = 0
+    for right in range(len(parsed)):
+        while parsed[right][0] - parsed[left][0] > window_seconds:
+            left += 1
+        win = [item[2] for item in parsed[left : right + 1]]
+        targets = {str(e.get("dst_host", e.get("dst_ip", ""))) for e in win}
+        score = (len(targets), len(win))
+        if score > best_score:
+            best_score = score
+            best_slice = win
+    return best_slice
+
+
+def _best_r21_window(
+    events: list[dict[str, Any]], window_seconds: int, min_subnets: int, min_ports: int
+) -> list[dict[str, Any]]:
+    """R21 병렬 스캔용 슬라이딩 시간 창: 임계치를 충족하는 최대 구간 반환."""
+    if window_seconds <= 0 or len(events) <= 1:
+        return events
+    parsed: list[tuple[int, int, dict[str, Any]]] = []
+    for idx, ev in enumerate(events):
+        ep = _parse_iso_epoch_seconds(ev.get("timestamp"))
+        if ep is None:
+            return events
+        parsed.append((ep, idx, ev))
+    parsed.sort(key=lambda x: (x[0], x[1]))
+    best_slice: list[dict[str, Any]] = []
+    best_score = (0, 0, 0)
+    left = 0
+    for right in range(len(parsed)):
+        while parsed[right][0] - parsed[left][0] > window_seconds:
+            left += 1
+        win = [item[2] for item in parsed[left : right + 1]]
+        subnets = {str(e.get("dst_subnet", "")) for e in win if e.get("dst_subnet")}
+        ports = {str(e.get("dst_port", "")) for e in win if e.get("dst_port")}
+        if len(subnets) >= min_subnets and len(ports) >= min_ports:
+            score = (len(win), len(subnets), len(ports))
+            if score > best_score:
+                best_score = score
+                best_slice = win
+    return best_slice
+
+
+def _filter_r18_window(
+    secret_reads: list[dict[str, Any]],
+    bulk_dbs: list[dict[str, Any]],
+    window_seconds: int,
+) -> tuple[list[dict[str, Any]], list[dict[str, Any]]]:
+    """R18 시크릿 열람과 DB 대량 조회가 window_seconds 이내에 발생했는지 확인한다."""
+    if window_seconds <= 0:
+        return secret_reads, bulk_dbs
+    sec_ts = [_parse_iso_epoch_seconds(e.get("timestamp")) for e in secret_reads]
+    db_ts = [_parse_iso_epoch_seconds(e.get("timestamp")) for e in bulk_dbs]
+    if any(t is None for t in sec_ts) or any(t is None for t in db_ts):
+        return secret_reads, bulk_dbs
+    matched_dbs = [
+        db for db, td in zip(bulk_dbs, db_ts)
+        if any(abs(td - ts) <= window_seconds for ts in sec_ts if ts is not None and td is not None)
+    ]
+    matched_secs = [
+        sec for sec, ts in zip(secret_reads, sec_ts)
+        if any(abs(td - ts) <= window_seconds for td in db_ts if ts is not None and td is not None)
+    ]
+    return matched_secs, matched_dbs
+
+
 def _match_field(event: dict[str, Any], key: str, expected: Any) -> bool:
     if key.endswith("_contains"):
         base_field = key[: -len("_contains")]
-        actual = str(event.get(base_field, "")).lower()
+        raw_actual = str(event.get(base_field, ""))
         needles = expected if isinstance(expected, list) else [expected]
+        if base_field == "command":
+            actual = _normalize_command(raw_actual)
+            return any(_normalize_command(str(n)) in actual for n in needles)
+        actual = raw_actual.lower()
         return any(str(n).lower() in actual for n in needles)
 
     if key.endswith("_prefix"):
         base_field = key[: -len("_prefix")]
-        actual = str(event.get(base_field, ""))
+        actual = str(event.get(base_field, "")).lower()
+        last_seg = actual.rsplit("/", 1)[-1]
         prefixes = expected if isinstance(expected, list) else [expected]
-        return any(actual.startswith(str(p)) for p in prefixes)
+        return any(actual.startswith(str(p).lower()) or last_seg.startswith(str(p).lower()) for p in prefixes)
 
     actual_val = str(event.get(key, ""))
     if isinstance(expected, list):
@@ -116,12 +252,30 @@ class SigmaDetector:
         self,
         rules_dir: str | Path,
         thresholds_path: str | Path | None = None,
+        *,
+        trust_approved: bool = True,
     ) -> None:
         self.rules = load_sigma_rules(rules_dir)
         self.thresholds = load_thresholds(thresholds_path)
+        self.trust_approved = trust_approved
+        self.last_parse_errors: int = 0
+        self.last_parse_warnings: list[str] = []
+
+    def _window_seconds(self, rule: dict[str, Any]) -> int:
+        if "window_seconds" in rule and isinstance(rule["window_seconds"], (int, float)):
+            return int(rule["window_seconds"])
+        if "window_minutes" in rule and isinstance(rule["window_minutes"], (int, float)):
+            return int(rule["window_minutes"]) * 60
+        return int(self.thresholds.get("threshold_window_seconds", 3600))
 
     def evaluate_events(self, events: Iterable[dict[str, Any]]) -> list[Alert]:
-        event_list = list(events)
+        if self.trust_approved:
+            event_list = list(events)
+        else:
+            event_list = [
+                ({**ev, "approved": "false"} if "approved" in ev else ev)
+                for ev in events
+            ]
         alerts: list[Alert] = []
         fired_by_src: dict[str, set[str]] = defaultdict(set)
         deception_hits: dict[str, list[dict[str, Any]]] = defaultdict(list)
@@ -154,6 +308,7 @@ class SigmaDetector:
             level = str(rule.get("level", "medium"))
             requires_hitl = bool(rule.get("requires_hitl", True))
             threshold_key = rule.get("threshold_key")
+            win_secs = self._window_seconds(rule)
 
             matched = [ev for ev in event_list if event_matches_rule(ev, rule)]
             if not matched:
@@ -195,23 +350,25 @@ class SigmaDetector:
                         if e.get("event_type") == "db_audit" and int(e.get("rows_returned", 0)) >= min_rows
                     ]
                     if secret_reads and bulk_dbs:
-                        src = str(bulk_dbs[0].get("src_ip", secret_reads[0].get("src_ip", "unknown")))
-                        fired_by_src[src].add(rule_id)
-                        total_rows = sum(int(e.get("rows_returned", 0)) for e in bulk_dbs)
-                        alerts.append(
-                            Alert(
-                                rule_id=rule_id,
-                                title=title,
-                                level="high",
-                                src_ip=src,
-                                host=host,
-                                timestamp=str(bulk_dbs[0].get("timestamp", "")),
-                                matched_count=len(secret_reads) + len(bulk_dbs),
-                                evidence_summary=f"런타임 시크릿 열람({len(secret_reads)}건) 직후 DB 대량 조회({total_rows:,}행)",
-                                recommended_action="DB 계정 자격증명 교체·세션 차단 검토(HITL 필수)",
-                                requires_hitl=True,
+                        w_secs, w_dbs = _filter_r18_window(secret_reads, bulk_dbs, win_secs)
+                        if w_secs and w_dbs:
+                            src = str(w_dbs[0].get("src_ip", w_secs[0].get("src_ip", "unknown")))
+                            fired_by_src[src].add(rule_id)
+                            total_rows = sum(int(e.get("rows_returned", 0)) for e in w_dbs)
+                            alerts.append(
+                                Alert(
+                                    rule_id=rule_id,
+                                    title=title,
+                                    level="high",
+                                    src_ip=src,
+                                    host=host,
+                                    timestamp=str(w_dbs[0].get("timestamp", "")),
+                                    matched_count=len(w_secs) + len(w_dbs),
+                                    evidence_summary=f"런타임 시크릿 열람({len(w_secs)}건) 직후 DB 대량 조회({total_rows:,}행)",
+                                    recommended_action="DB 계정 자격증명 교체·세션 차단 검토(HITL 필수)",
+                                    requires_hitl=True,
+                                )
                             )
-                        )
                 continue
 
             if rule_id == "R21":
@@ -221,8 +378,9 @@ class SigmaDetector:
                 for ev in matched:
                     by_src[str(ev.get("src_ip", "unknown"))].append(ev)
                 for src, src_events in by_src.items():
-                    subnets = {str(e.get("dst_subnet", "")) for e in src_events if e.get("dst_subnet")}
-                    ports = {str(e.get("dst_port", "")) for e in src_events if e.get("dst_port")}
+                    win = _best_r21_window(src_events, win_secs, min_subnets, min_ports)
+                    subnets = {str(e.get("dst_subnet", "")) for e in win if e.get("dst_subnet")}
+                    ports = {str(e.get("dst_port", "")) for e in win if e.get("dst_port")}
                     if len(subnets) >= min_subnets and len(ports) >= min_ports:
                         fired_by_src[src].add(rule_id)
                         alerts.append(
@@ -231,9 +389,9 @@ class SigmaDetector:
                                 title=title,
                                 level="medium",
                                 src_ip=src,
-                                host=str(src_events[0].get("host", "network-sensor")),
-                                timestamp=str(src_events[-1].get("timestamp", "")),
-                                matched_count=len(src_events),
+                                host=str(win[0].get("host", "network-sensor")),
+                                timestamp=str(win[-1].get("timestamp", "")),
+                                matched_count=len(win),
                                 evidence_summary=f"병렬 팬아웃 탐지: 서브넷 {len(subnets)}개 · 포트 {len(ports)}개 접촉",
                                 recommended_action="출발지 세그먼트 격리 검토(HITL 필수)",
                                 requires_hitl=True,
@@ -247,7 +405,8 @@ class SigmaDetector:
                 for ev in matched:
                     by_src_r08[str(ev.get("src_ip", "unknown"))].append(ev)
                 for src, src_events in by_src_r08.items():
-                    targets = {str(e.get("dst_host", e.get("dst_ip", ""))) for e in src_events}
+                    win = _best_r08_window(src_events, win_secs)
+                    targets = {str(e.get("dst_host", e.get("dst_ip", ""))) for e in win}
                     if len(targets) >= min_targets:
                         fired_by_src[src].add(rule_id)
                         alerts.append(
@@ -256,9 +415,9 @@ class SigmaDetector:
                                 title=title,
                                 level=level,
                                 src_ip=src,
-                                host=str(src_events[0].get("host", "unknown")),
-                                timestamp=str(src_events[-1].get("timestamp", "")),
-                                matched_count=len(src_events),
+                                host=str(win[0].get("host", "unknown")),
+                                timestamp=str(win[-1].get("timestamp", "")),
+                                matched_count=len(win),
                                 evidence_summary=f"원격 관리 포트 다중 서버 확산: 대상 {len(targets)}대",
                                 recommended_action="내부 확산 출발지 호스트 격리 검토(HITL 필수)",
                                 requires_hitl=True,
@@ -272,7 +431,8 @@ class SigmaDetector:
                 for ev in matched:
                     grouped[(str(ev.get("src_ip", "unknown")), str(ev.get("host", "unknown")))].append(ev)
                 for (src, host), grp in grouped.items():
-                    if len(grp) >= min_count:
+                    win = _best_count_window(grp, win_secs)
+                    if len(win) >= min_count:
                         fired_by_src[src].add(rule_id)
                         alerts.append(
                             Alert(
@@ -281,9 +441,9 @@ class SigmaDetector:
                                 level=level,
                                 src_ip=src,
                                 host=host,
-                                timestamp=str(grp[-1].get("timestamp", "")),
-                                matched_count=len(grp),
-                                evidence_summary=f"임계치({min_count}건) 초과: {len(grp)}건 탐지",
+                                timestamp=str(win[-1].get("timestamp", "")),
+                                matched_count=len(win),
+                                evidence_summary=f"임계치({min_count}건) 초과: {len(win)}건 탐지",
                                 recommended_action=(
                                     "비파괴 증거 수집 후 격리·차단 승인 요청(HITL 필수)"
                                     if requires_hitl
@@ -340,11 +500,28 @@ class SigmaDetector:
 
         return alerts
 
-    def evaluate_jsonl_file(self, jsonl_path: str | Path) -> list[Alert]:
+    def evaluate_jsonl_file(self, jsonl_path: str | Path, *, strict: bool = False) -> list[Alert]:
         events: list[dict[str, Any]] = []
+        self.last_parse_errors = 0
+        self.last_parse_warnings = []
         with Path(jsonl_path).open("r", encoding="utf-8") as fh:
-            for line in fh:
-                line = line.strip()
-                if line:
-                    events.append(json.loads(line))
+            for line_no, raw_line in enumerate(fh, start=1):
+                line = raw_line.strip()
+                if not line:
+                    continue
+                try:
+                    parsed = json.loads(line)
+                except json.JSONDecodeError as exc:
+                    if strict:
+                        raise
+                    self.last_parse_errors += 1
+                    self.last_parse_warnings.append(f"JSONL {line_no}행 파싱 오류: {exc}")
+                    continue
+                if not isinstance(parsed, dict):
+                    if strict:
+                        raise ValueError(f"JSONL {line_no}행이 JSON 객체가 아닙니다.")
+                    self.last_parse_errors += 1
+                    self.last_parse_warnings.append(f"JSONL {line_no}행 오류: JSON 객체가 아님")
+                    continue
+                events.append(parsed)
         return self.evaluate_events(events)

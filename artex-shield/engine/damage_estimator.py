@@ -14,7 +14,8 @@
 from __future__ import annotations
 
 from collections import defaultdict
-from dataclasses import dataclass
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
 from typing import Any, Iterable
 
 LEGAL_REVIEW_TAG = "[외부 변호사 최종 확인 필요]"
@@ -34,6 +35,7 @@ class DamageReport:
     three_point_estimates: dict[str, dict[str, Any]]
     legal_notification_checklist: list[dict[str, str]]
     regulatory_fine_estimate: str  # 항상 공란("") 유지
+    log_continuity_warnings: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict[str, Any]:
         return {
@@ -47,14 +49,43 @@ class DamageReport:
             "three_point_estimates": self.three_point_estimates,
             "legal_notification_checklist": self.legal_notification_checklist,
             "regulatory_fine_estimate": self.regulatory_fine_estimate,
+            "log_continuity_warnings": self.log_continuity_warnings,
             "disclaimer": f"{LEGAL_REVIEW_TAG} 본 리포트는 로그 기반 기술적 피해규모 추정치이며, 법률 판단·과징금 산정을 대체하지 않습니다.",
         }
+
+
+def _parse_iso_utc(ts: str) -> datetime | None:
+    s = ts.strip()
+    if len(s) < 19:
+        return None
+    if s.endswith("Z") or s.endswith("z"):
+        s = s[:-1] + "+00:00"
+    try:
+        dt = datetime.fromisoformat(s)
+    except ValueError:
+        return None
+    if dt.tzinfo is None:
+        dt = dt.replace(tzinfo=timezone.utc)
+    return dt.astimezone(timezone.utc)
+
+
+def _is_explicitly_benign(ev: dict[str, Any]) -> bool:
+    if ev.get("is_benign") is True:
+        return True
+    if str(ev.get("query_type", "")).lower() == "health_check":
+        return True
+    if str(ev.get("action", "")).lower() == "health_check":
+        return True
+    return False
 
 
 def estimate_damage(events: Iterable[dict[str, Any]]) -> DamageReport:
     """웹·인증·DB 감사·동서 프록시 JSONL 이벤트를 집계해 6단계 피해 추정 리포트를 생성한다."""
     event_list = list(events)
     timestamps: list[str] = []
+    parsed_timestamps: list[tuple[datetime, str]] = []
+    log_continuity_warnings: list[str] = []
+    has_log_gap = False
     compromised_accounts: set[str] = set()
     affected_hosts: set[str] = set()
     affected_tables: dict[str, int] = defaultdict(int)
@@ -80,9 +111,26 @@ def estimate_damage(events: Iterable[dict[str, Any]]) -> DamageReport:
         host = str(ev.get("host", ""))
         account = str(ev.get("account", ev.get("user", "")))
 
+        if etype == "log_gap" or ev.get("log_gap") is True:
+            has_log_gap = True
+            log_continuity_warnings.append(f"로그 연속성 누락 이벤트 감지({host or 'unknown'})")
+            continue
+
+        if _is_explicitly_benign(ev):
+            continue
+
         if etype in compromise_event_types:
             if ts:
                 timestamps.append(ts)
+                parsed = _parse_iso_utc(ts)
+                if parsed is not None:
+                    parsed_timestamps.append((parsed, ts))
+                else:
+                    has_log_gap = True
+                    log_continuity_warnings.append(f"비표준 타임스탬프 감지({etype}): {ts}")
+            else:
+                has_log_gap = True
+                log_continuity_warnings.append(f"타임스탬프 누락 이벤트 감지({etype})")
             if host:
                 affected_hosts.add(host)
             if account:
@@ -100,12 +148,19 @@ def estimate_damage(events: Iterable[dict[str, Any]]) -> DamageReport:
         if etype in ("peer_egress_relay", "network_transfer"):
             has_proxy_or_egress = True
 
-    earliest = min(timestamps) if timestamps else None
+    if parsed_timestamps:
+        earliest = min(parsed_timestamps, key=lambda pair: pair[0])[1]
+    else:
+        earliest = min(timestamps) if timestamps else None
 
     # 증거 수준 분류 (기술 로그상 확정(법적 확정 아님) / 추정 / 미확인)
-    if has_db_audit and confirmed_rows > 0 and has_proxy_or_egress:
+    if has_db_audit and confirmed_rows > 0 and has_proxy_or_egress and not has_log_gap:
         evidence_level = EVIDENCE_CONFIRMED_TECHNICAL
         upper_bound = int(confirmed_rows * 1.2)
+    elif has_db_audit and confirmed_rows > 0 and has_proxy_or_egress and has_log_gap:
+        evidence_level = "추정"
+        upper_bound = int(confirmed_rows * 1.5)
+        log_continuity_warnings.append("로그 연속성 누락으로 증거 수준을 '추정'으로 자동 하향함")
     elif has_db_audit and confirmed_rows > 0:
         evidence_level = "추정"
         upper_bound = int(confirmed_rows * 1.5)
@@ -193,4 +248,5 @@ def estimate_damage(events: Iterable[dict[str, Any]]) -> DamageReport:
         three_point_estimates=three_point,
         legal_notification_checklist=legal_checklist,
         regulatory_fine_estimate="",  # 과징금 공란 유지 (법무 경계)
+        log_continuity_warnings=log_continuity_warnings,
     )
