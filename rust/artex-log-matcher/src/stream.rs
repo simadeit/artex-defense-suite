@@ -10,7 +10,8 @@
 use crate::crypto::{constant_time_eq, hmac_sha256_hex, sha256_hex};
 use crate::json::{self, Json};
 use crate::matcher::{Alert, Detector};
-use std::collections::{BTreeMap, HashMap, VecDeque};
+use crate::state_store::{self, LoadOutcome, PersistentState};
+use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{TcpListener, TcpStream};
@@ -27,6 +28,17 @@ const RING_MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HTTP_BODY: usize = 8 * 1024 * 1024;
 const MAX_HTTP_HEADER: usize = 16 * 1024;
 const META_COOLDOWN_SECS: i64 = 300;
+static SALT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
+fn generate_ephemeral_salt() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    let seq = SALT_SEQ.fetch_add(1, Ordering::Relaxed);
+    let pid = std::process::id();
+    sha256_hex(format!("artex-ephemeral-salt|{}|{}|{}", nanos, pid, seq).as_bytes())
+}
 
 pub const HITL_NOTICE: &str = "[NOTICE] Detection, alerting & local SHA-256 snapshot only (HITL). No auto-blocking or hack-back. Alerts are masked by default; operator is responsible for authorization, PII/cross-border compliance, and statutory reporting.";
 
@@ -51,6 +63,14 @@ pub struct StreamConfig {
     pub eval_every: usize,
     /// 평가 주기 상한(밀리초).
     pub eval_interval_ms: u64,
+    /// Phase 3 opt-in 장기 영속 상태 파일 경로.
+    pub state_file: Option<PathBuf>,
+    /// Phase 3 상태 파일 크기 상한(기본 64MiB, KC-P3-1).
+    pub max_state_bytes: usize,
+    /// Phase 3 opt-in 익명화 솔트 영속화(기본 false — 법무·프라이버시 검토 반영).
+    pub persist_anon_salt: bool,
+    /// Phase 3 환경변수 기반 익명화 솔트 이름(지정 시 미설정이면 fail-closed).
+    pub anon_salt_env: Option<String>,
 }
 
 impl Default for StreamConfig {
@@ -58,7 +78,7 @@ impl Default for StreamConfig {
         StreamConfig {
             max_keys: 100_000,
             short_window_secs: 900,
-            long_window_secs: 57_600,
+            long_window_secs: 72_000,
             max_line_bytes: 65_536,
             untrusted_input: true,
             max_future_skew_secs: 300,
@@ -71,6 +91,10 @@ impl Default for StreamConfig {
             thresholds: None,
             eval_every: 32,
             eval_interval_ms: 250,
+            state_file: None,
+            max_state_bytes: state_store::DEFAULT_MAX_STATE_BYTES,
+            persist_anon_salt: false,
+            anon_salt_env: None,
         }
     }
 }
@@ -488,22 +512,83 @@ pub struct StreamEngine {
     prev_bundle_hash: String,
     started: Instant,
     recent_alerts: VecDeque<String>,
+    persistent: PersistentState,
+    dirty_buckets: BTreeSet<String>,
+    anon_salt: String,
+    anon_to_src: HashMap<String, String>,
+    state_corrupted_recovered: bool,
 }
 
 impl StreamEngine {
     pub fn new(cfg: StreamConfig) -> Result<Self, String> {
+        let env_salt = match cfg.anon_salt_env.as_deref() {
+            Some(env_name) => {
+                let trimmed = env_name.trim();
+                let val = std::env::var(trimmed).unwrap_or_default();
+                if val.is_empty() {
+                    return Err(format!(
+                        "환경변수 '{}'가 비어 있거나 설정되지 않았습니다(--anon-salt-env fail-closed).",
+                        trimmed
+                    ));
+                }
+                Some(val)
+            }
+            None => None,
+        };
+
         let mut detector = Detector::new(&cfg.rules_dir, cfg.thresholds.as_deref())?;
         detector.trust_approved = !cfg.untrusted_input;
         let keys = BoundedState::new(cfg.max_keys);
-        let cooldowns = BoundedState::new(cfg.max_keys);
-        Ok(StreamEngine {
+        let mut cooldowns = BoundedState::new(cfg.max_keys);
+
+        let mut persistent = PersistentState::default();
+        let mut state_corrupted_recovered = false;
+        let mut corrupt_warning: Option<String> = None;
+        if let Some(path) = cfg.state_file.as_deref() {
+            match state_store::load_or_recover(path) {
+                LoadOutcome::Fresh => {}
+                LoadOutcome::Loaded(loaded) => {
+                    for (k, v) in &loaded.cooldowns {
+                        cooldowns.insert(k.clone(), v.clone());
+                    }
+                    persistent = loaded;
+                }
+                LoadOutcome::Corrupted { warning } => {
+                    eprintln!("[경고][state-store] {}", warning);
+                    state_corrupted_recovered = true;
+                    corrupt_warning = Some(warning);
+                }
+            }
+        }
+
+        let anon_salt = if let Some(s) = env_salt {
+            persistent.anon_salt = None;
+            s
+        } else if cfg.persist_anon_salt {
+            if let Some(ref saved) = persistent.anon_salt {
+                saved.clone()
+            } else {
+                let fresh = generate_ephemeral_salt();
+                persistent.anon_salt = Some(fresh.clone());
+                fresh
+            }
+        } else {
+            persistent.anon_salt = None;
+            generate_ephemeral_salt()
+        };
+
+        let watermark = persistent.watermark;
+        let alert_seq = persistent.alert_seq;
+        let prev_bundle_hash = persistent.prev_bundle_hash.clone();
+
+        let mut engine = StreamEngine {
             cfg,
             detector,
             window: VecDeque::new(),
             ring: Ring::new(),
             keys,
             cooldowns,
-            watermark: None,
+            watermark,
             meta_last_emit: None,
             last_evictions_seen: 0,
             stats: Stats::default(),
@@ -511,11 +596,61 @@ impl StreamEngine {
             window_dirty: false,
             last_eval: Instant::now(),
             pending_gaps: VecDeque::new(),
-            alert_seq: 0,
-            prev_bundle_hash: GENESIS.to_string(),
+            alert_seq,
+            prev_bundle_hash,
             started: Instant::now(),
             recent_alerts: VecDeque::new(),
-        })
+            persistent,
+            dirty_buckets: BTreeSet::new(),
+            anon_salt,
+            anon_to_src: HashMap::new(),
+            state_corrupted_recovered,
+        };
+        if let Some(w) = corrupt_warning {
+            engine.record_gap("state_store_corrupted", now_epoch(), vec![("detail", Json::Str(w))]);
+        }
+        Ok(engine)
+    }
+
+    /// 원본 IP 를 상태 파일·상관용 익명 ID(`anon:<16hex>`)로 변환한다.
+    /// 이미 `anon:` 접두어가 있으면 그대로 유지하며, 원본 IP 평문은 상태 파일에 절대 저장하지 않는다.
+    pub fn anon_key(&self, src_ip: &str) -> String {
+        if src_ip.starts_with("anon:") {
+            return src_ip.to_string();
+        }
+        let mac = hmac_sha256_hex(self.anon_salt.as_bytes(), src_ip.as_bytes());
+        format!("anon:{}", &mac[..16])
+    }
+
+    pub fn state_evictions(&self) -> u64 {
+        self.persistent.state_evictions
+    }
+
+    pub fn state_recovered_from_corruption(&self) -> bool {
+        self.state_corrupted_recovered
+    }
+
+    /// 현재 장기 영속 상태를 원자적으로 저장한다(--state-file 미지정 시 Ok(None)).
+    pub fn save_state(&mut self) -> Result<Option<usize>, String> {
+        let Some(path) = self.cfg.state_file.clone() else {
+            return Ok(None);
+        };
+        let retention = self.cfg.long_window_secs.max(state_store::MAX_RETENTION_SECS);
+        if let Some(w) = self.watermark {
+            self.persistent.prune_expired(w, retention);
+        }
+        self.persistent.watermark = self.watermark;
+        self.persistent.alert_seq = self.alert_seq;
+        self.persistent.prev_bundle_hash = self.prev_bundle_hash.clone();
+        self.persistent.cooldowns.clear();
+        for (k, (v, _gen)) in &self.cooldowns.map {
+            self.persistent.cooldowns.insert(k.clone(), v.clone());
+        }
+        if !self.cfg.persist_anon_salt || self.cfg.anon_salt_env.is_some() {
+            self.persistent.anon_salt = None;
+        }
+        let written = self.persistent.save_atomic(&path, self.cfg.max_state_bytes, &format_utc(now_epoch()))?;
+        Ok(Some(written))
     }
 
     pub fn rules_loaded(&self) -> usize {
@@ -658,6 +793,26 @@ impl StreamEngine {
         }
         self.maybe_meta_cardinality(now, sink);
 
+        // Phase 3 장기 영속 버킷 기록 (원본 IP 대신 익명 ID만 기록)
+        if !skewed {
+            let anon_src = self.anon_key(&src);
+            if self.anon_to_src.len() >= self.cfg.max_keys.max(1024) {
+                self.anon_to_src.clear();
+            }
+            self.anon_to_src.insert(anon_src.clone(), src.clone());
+            let et_low = field(&ev, "event_type", "").trim().to_ascii_lowercase();
+            if et_low == "auth_failed" {
+                let bkey = self.persistent.record_bucket("R02", &host, &anon_src, et, self.cfg.max_keys);
+                self.dirty_buckets.insert(bkey);
+            } else if et_low == "cloud_api" {
+                let act = field(&ev, "action_name", "");
+                if matches!(act.as_str(), "CreateUser" | "CreateAccessKey" | "CreateLoginProfile" | "CreateOpenIDConnectProvider") {
+                    let bkey = self.persistent.record_bucket("R12", &host, &anon_src, et, self.cfg.max_keys);
+                    self.dirty_buckets.insert(bkey);
+                }
+            }
+        }
+
         if self.detector.is_relevant_event(&ev) {
             self.window.push_back((et, ev));
             self.window_dirty = true;
@@ -750,26 +905,167 @@ impl StreamEngine {
     pub fn evaluate(&mut self, now: i64, sink: &mut dyn AlertSink) {
         self.since_eval = 0;
         self.last_eval = Instant::now();
-        if !self.window_dirty || self.window.is_empty() {
+        if (!self.window_dirty || self.window.is_empty()) && self.dirty_buckets.is_empty() {
             return;
         }
         self.window_dirty = false;
         self.prune_window_full();
-        if self.window.is_empty() {
-            return;
-        }
         let events: Vec<Json> = self.window.iter().map(|(_, e)| e.clone()).collect();
-        let alerts = match self.detector.evaluate_events(&events) {
-            Ok(a) => a,
-            Err(_) => return,
+        let mut alerts = if events.is_empty() {
+            Vec::new()
+        } else {
+            match self.detector.evaluate_events(&events) {
+                Ok(a) => a,
+                Err(_) => return,
+            }
         };
+
+        // Phase 3: R03/R06/R21/R16 히트를 장기 영속 버킷에 기록(CORR-R16 재시작 연속성)
+        let eval_clock = self.watermark.unwrap_or(now);
+        for a in &alerts {
+            if matches!(a.rule_id.as_str(), "R03" | "R06" | "R21" | "R16") {
+                let anon = self.anon_key(&a.src_ip);
+                let ep = parse_iso_epoch(&a.timestamp).unwrap_or(eval_clock);
+                let fam = format!("HIT:{}", a.rule_id);
+                self.persistent.record_bucket(&fam, &a.host, &anon, ep, self.cfg.max_keys);
+            }
+        }
+
+        // Phase 3: 장기 영속 R02 (20h+ 저속 분산, RT-P3-01) 및 R12 (3일/7일 분산+재시작, RT-P3-02)
+        let touched: Vec<String> = self.dirty_buckets.iter().cloned().collect();
+        self.dirty_buckets.clear();
+        let r02_win = self.cfg.long_window_secs;
+        let r02_min = (*self.detector.thresholds.get("r02_failed_logon_count").unwrap_or(&5)).max(1) as usize;
+        let r12_win = self.cfg.long_window_secs.max(state_store::MAX_RETENTION_SECS);
+        let r12_min = (*self.detector.thresholds.get("r12_cloud_identity_create_count").unwrap_or(&3)).max(1) as usize;
+        for bkey in touched {
+            let parts: Vec<&str> = bkey.splitn(3, '|').collect();
+            if parts.len() != 3 {
+                continue;
+            }
+            let (fam, host, anon) = (parts[0], parts[1], parts[2]);
+            let Some(ts_list) = self.persistent.buckets.get(&bkey) else {
+                continue;
+            };
+            let Some(&last_ts) = ts_list.last() else {
+                continue;
+            };
+            let display_src = self.anon_to_src.get(anon).cloned().unwrap_or_else(|| anon.to_string());
+            if fam == "R02" {
+                let cnt = state_store::count_in_window(ts_list, last_ts, r02_win);
+                if cnt >= r02_min && !alerts.iter().any(|a| a.rule_id == "R02" && a.host == host && a.src_ip == display_src) {
+                    alerts.push(Alert {
+                        rule_id: "R02".into(),
+                        title: "ARTEX-R02 Failed Logon Burst and Password Spraying".into(),
+                        level: "medium".into(),
+                        src_ip: display_src,
+                        host: host.to_string(),
+                        timestamp: format_utc(last_ts),
+                        matched_count: cnt as i128,
+                        evidence_summary: format!("장기 윈도우({}초) 저속 분산 로그인 실패 {}건 누적 탐지", r02_win, cnt),
+                        recommended_action: "비파괴 증거 수집 후 계정 보호·차단 승인 요청(HITL 필수)".into(),
+                        requires_hitl: true,
+                        correlated_rules: vec![],
+                    });
+                }
+            } else if fam == "R12" {
+                let cnt = state_store::count_in_window(ts_list, last_ts, r12_win);
+                if cnt >= r12_min && !alerts.iter().any(|a| a.rule_id == "R12" && a.host == host && a.src_ip == display_src) {
+                    alerts.push(Alert {
+                        rule_id: "R12".into(),
+                        title: "ARTEX-R12 Cloud Identity or Credential Creation Burst".into(),
+                        level: "high".into(),
+                        src_ip: display_src,
+                        host: host.to_string(),
+                        timestamp: format_utc(last_ts),
+                        matched_count: cnt as i128,
+                        evidence_summary: format!("장기 영속 윈도우({}초) 클라우드 자격증명 생성 {}건 누적 탐지", r12_win, cnt),
+                        recommended_action: "신규 발급 키·계정 감사 및 비활성화 승인 요청(HITL 필수)".into(),
+                        requires_hitl: true,
+                        correlated_rules: vec![],
+                    });
+                }
+            }
+        }
+
+        // Phase 3: 재시작 경계 CORR-R16 익명 ID 연속성 상관 (RT-P3-04)
+        let corr_win = self.cfg.long_window_secs.max(3600);
+        let mut extra_corr: Vec<Alert> = Vec::new();
+        for a in &alerts {
+            if a.rule_id == "R16" {
+                let anon = self.anon_key(&a.src_ip);
+                let already = alerts.iter().any(|x| x.rule_id == "CORR-R16" && x.level.eq_ignore_ascii_case("critical") && x.src_ip == a.src_ip)
+                    || extra_corr.iter().any(|x| x.src_ip == a.src_ip);
+                if already {
+                    continue;
+                }
+                let r16_ep = parse_iso_epoch(&a.timestamp).unwrap_or(eval_clock);
+                let mut matched_recon: Vec<String> = Vec::new();
+                for recon in ["R03", "R06", "R21"] {
+                    let prefix = format!("HIT:{}|", recon);
+                    let suffix = format!("|{}", anon);
+                    let hit = self.persistent.buckets.iter().any(|(k, ts_list)| {
+                        k.starts_with(&prefix) && k.ends_with(&suffix) && state_store::has_within_window(ts_list, r16_ep, corr_win)
+                    });
+                    if hit {
+                        matched_recon.push(recon.to_string());
+                    }
+                }
+                if !matched_recon.is_empty() {
+                    let mut corr = vec!["R16".to_string()];
+                    corr.extend(matched_recon.iter().cloned());
+                    extra_corr.push(Alert {
+                        rule_id: "CORR-R16".into(),
+                        title: "ARTEX-CORR High-Confidence Deception + Recon Correlation".into(),
+                        level: "critical".into(),
+                        src_ip: a.src_ip.clone(),
+                        host: a.host.clone(),
+                        timestamp: a.timestamp.clone(),
+                        matched_count: corr.len() as i128,
+                        evidence_summary: format!("영속 상태 기반 동일 익명 출발지({}) R16 디셉션 적중과 {} 상관 탐지", anon, matched_recon.join(", ")),
+                        recommended_action: "최우선 침해 대응 착수 및 출발지 차단 승인 요청(HITL 필수)".into(),
+                        requires_hitl: true,
+                        correlated_rules: corr,
+                    });
+                }
+            } else if matches!(a.rule_id.as_str(), "R03" | "R06" | "R21") {
+                let anon = self.anon_key(&a.src_ip);
+                let already = alerts.iter().any(|x| x.rule_id == "CORR-R16" && x.level.eq_ignore_ascii_case("critical") && x.src_ip == a.src_ip)
+                    || extra_corr.iter().any(|x| x.src_ip == a.src_ip);
+                if already {
+                    continue;
+                }
+                let ev_ep = parse_iso_epoch(&a.timestamp).unwrap_or(eval_clock);
+                let suffix = format!("|{}", anon);
+                let has_r16 = self.persistent.buckets.iter().any(|(k, ts_list)| {
+                    k.starts_with("HIT:R16|") && k.ends_with(&suffix) && state_store::has_within_window(ts_list, ev_ep, corr_win)
+                });
+                if has_r16 {
+                    extra_corr.push(Alert {
+                        rule_id: "CORR-R16".into(),
+                        title: "ARTEX-CORR High-Confidence Deception + Recon Correlation".into(),
+                        level: "critical".into(),
+                        src_ip: a.src_ip.clone(),
+                        host: a.host.clone(),
+                        timestamp: a.timestamp.clone(),
+                        matched_count: 2,
+                        evidence_summary: format!("영속 상태 기반 동일 익명 출발지({}) R16 디셉션 적중과 {} 상관 탐지", anon, a.rule_id),
+                        recommended_action: "최우선 침해 대응 착수 및 출발지 차단 승인 요청(HITL 필수)".into(),
+                        requires_hitl: true,
+                        correlated_rules: vec!["R16".into(), a.rule_id.clone()],
+                    });
+                }
+            }
+        }
+        alerts.extend(extra_corr);
         // 우선순위: HIGH/CRITICAL 먼저 처리·출력, 이후 LOW/MEDIUM
         let mut ordered: Vec<&Alert> = alerts.iter().collect();
         ordered.sort_by_key(|a| if is_priority(&a.level) { 0 } else { 1 });
                 for a in ordered {
             let level = a.level.to_lowercase();
             let target_key = target_key_for(a);
-            let key = format!("{}|{}|{}|{}", a.rule_id, a.host, a.src_ip, target_key);
+            let anon_cd_src = self.anon_key(&a.src_ip);
+            let key = format!("{}|{}|{}|{}", a.rule_id, a.host, anon_cd_src, target_key);
             let cooldown = match level.as_str() {
                 "critical" => self.cfg.critical_cooldown_secs,
                 "high" => self.cfg.high_cooldown_secs,
@@ -1082,12 +1378,16 @@ fn snapshot_bundle_id(host: &str, captured_at: i64, alert_id: &str) -> String {
             ("processed", Json::Int(self.stats.processed as i128)),
             ("dropped", Json::Int(self.stats.dropped as i128)),
             ("evicted", Json::Int(self.eviction_count() as i128)),
+            ("state_evictions", Json::Int(self.state_evictions() as i128)),
+            ("state_recovered_from_corruption", Json::Bool(self.state_recovered_from_corruption())),
             ("parse_errors", Json::Int(self.stats.parse_errors as i128)),
             ("oversized_lines", Json::Int(self.stats.oversized as i128)),
             ("clock_skew_events", Json::Int(self.stats.skewed as i128)),
             ("log_gaps", Json::Int(self.stats.log_gaps as i128)),
             ("suppressed_alerts", Json::Int(self.stats.suppressed as i128)),
             ("snapshots", Json::Int(self.stats.snapshots as i128)),
+            ("state_evictions", Json::Int(self.state_evictions() as i128)),
+            ("state_recovered_from_corruption", Json::Bool(self.state_recovered_from_corruption())),
             ("tracked_keys", Json::Int(self.keys.len() as i128)),
             ("window_events", Json::Int(self.window.len() as i128)),
             ("watermark_utc", self.watermark.map(|w| Json::Str(format_utc(w))).unwrap_or(Json::Null)),
@@ -1331,6 +1631,9 @@ pub fn run_stdin(engine: &mut StreamEngine, sink: &mut dyn AlertSink) -> Result<
     }
     engine.evaluate(now_epoch(), sink);
     sink.flush_low();
+    if let Err(err) = engine.save_state() {
+        eprintln!("[경고][state-store] 상태 파일 저장 실패: {}", err);
+    }
     Ok(())
 }
 
@@ -1744,12 +2047,15 @@ pub fn run_listen(addr: &str, engine: StreamEngine, auth: HttpAuth, out: Box<dyn
         o.emit(l, false);
     }
     o.flush_low();
+    if let Err(err) = e.save_state() {
+        eprintln!("[경고][state-store] 상태 파일 저장 실패: {}", err);
+    }
     Ok(())
 }
 
 // ───────────────────────────── CLI ─────────────────────────────
 
-pub const STREAM_USAGE: &str = "  artex-log-matcher stream --rules <dir> (--stdin | --listen 127.0.0.1:PORT) [--thresholds <yaml>] [--out <jsonl>]\n      [--token <bearer>] [--hmac-secret <secret>] [--trusted-input] [--max-keys <N>] [--max-line-bytes <N>]\n      [--max-future-skew-secs <N>] [--short-window-secs <N>] [--long-window-secs <N>]\n      [--critical-cooldown-secs <N>] [--high-cooldown-secs <N>] [--eval-every <N>]\n      [--snapshot-dir <dir>] [--leakledger-dir <dir>] [--summary]\n";
+pub const STREAM_USAGE: &str = "  artex-log-matcher stream --rules <dir> (--stdin | --listen 127.0.0.1:PORT) [--thresholds <yaml>] [--out <jsonl>]\n      [--token <bearer>] [--hmac-secret <secret>] [--trusted-input] [--max-keys <N>] [--max-line-bytes <N>]\n      [--max-future-skew-secs <N>] [--short-window-secs <N>] [--long-window-secs <N>]\n      [--critical-cooldown-secs <N>] [--high-cooldown-secs <N>] [--eval-every <N>]\n      [--snapshot-dir <dir>] [--leakledger-dir <dir>] [--state-file <path>] [--max-state-bytes <N>]\n      [--persist-anon-salt] [--anon-salt-env <VAR>] [--summary]\n";
 
 pub fn run_stream_cli(rest: &[String]) -> Result<(), String> {
     let mut cfg = StreamConfig::default();
@@ -1784,6 +2090,11 @@ pub fn run_stream_cli(rest: &[String]) -> Result<(), String> {
                 i += 1;
                 continue;
             }
+            "--persist-anon-salt" => {
+                cfg.persist_anon_salt = true;
+                i += 1;
+                continue;
+            }
             "--help" | "-h" => {
                 print!("{}\n{}\n", STREAM_USAGE, HITL_NOTICE);
                 return Ok(());
@@ -1800,7 +2111,10 @@ pub fn run_stream_cli(rest: &[String]) -> Result<(), String> {
             "--max-line-bytes" => cfg.max_line_bytes = num(val()?)?.max(1) as usize,
             "--max-future-skew-secs" => cfg.max_future_skew_secs = num(val()?)?,
             "--short-window-secs" => cfg.short_window_secs = num(val()?)?,
-            "--long-window-secs" => cfg.long_window_secs = num(val()?)?,
+            "--long-window-secs" | "--long-window-sec" => cfg.long_window_secs = num(val()?)?,
+            "--state-file" => cfg.state_file = Some(PathBuf::from(val()?)),
+            "--max-state-bytes" => cfg.max_state_bytes = num(val()?)?.max(256) as usize,
+            "--anon-salt-env" => cfg.anon_salt_env = Some(val()?),
             "--critical-cooldown-secs" => cfg.critical_cooldown_secs = num(val()?)?,
             "--high-cooldown-secs" => cfg.high_cooldown_secs = num(val()?)?,
             "--eval-every" => cfg.eval_every = num(val()?)?.max(1) as usize,
@@ -1891,7 +2205,9 @@ mod tests {
         let c = StreamConfig::default();
         assert_eq!(c.max_keys, 100_000);
         assert_eq!(c.short_window_secs, 900);
-        assert_eq!(c.long_window_secs, 57_600);
+        assert_eq!(c.long_window_secs, 72_000);
+        assert_eq!(c.max_state_bytes, state_store::DEFAULT_MAX_STATE_BYTES);
+        assert!(!c.persist_anon_salt);
         assert_eq!(c.max_line_bytes, 65_536);
         assert!(c.untrusted_input);
         assert_eq!(c.max_future_skew_secs, 300);
@@ -2308,5 +2624,169 @@ mod tests {
         sink.flush_low();
         let r03: Vec<_> = rule_ids(&sink.order).into_iter().filter(|r| r == "R03").collect();
         assert_eq!(r03.len(), 2, "05:30 버스트 1건 + 06:44 버스트 1건만 방출되어야 함 (중복 0건)");
+    }
+
+    #[test]
+    fn phase3_rt_p3_01_slow_20h_r02_detects_without_control_fp() {
+        let mut eng = engine_with(|c| {
+            c.long_window_secs = 72_000;
+            c.eval_every = 1;
+        });
+        let mut sink = MemSink::default();
+        let now = parse_iso_epoch("2026-12-06T00:00:00Z").unwrap();
+        // Attack: 10 events spaced 2h apart (span 18h <= 20h)
+        for h in 0..10 {
+            let line = format!(
+                r#"{{"timestamp":"2026-12-01T{:02}:00:00Z","event_type":"auth_failed","host":"bastion-lab-01","src_ip":"203.0.113.20","user":"u{}"}}"#,
+                h * 2, h
+            );
+            eng.ingest_line(line.as_bytes(), now, &mut sink);
+        }
+        // Control 1: 4 events (< 5)
+        for h in [0, 6, 12, 18] {
+            let line = format!(
+                r#"{{"timestamp":"2026-12-01T{:02}:00:00Z","event_type":"auth_failed","host":"bastion-lab-01","src_ip":"192.0.2.20","user":"ops"}}"#,
+                h
+            );
+            eng.ingest_line(line.as_bytes(), now, &mut sink);
+        }
+        // Control 2: 10 events spaced 6h apart (max 4 in any 20h window)
+        for idx in 0..10 {
+            let day = 3 + (idx * 6) / 24;
+            let hr = (idx * 6) % 24;
+            let line = format!(
+                r#"{{"timestamp":"2026-12-{:02}T{:02}:00:00Z","event_type":"auth_failed","host":"bastion-lab-02","src_ip":"192.0.2.21","user":"ops2"}}"#,
+                day, hr
+            );
+            eng.ingest_line(line.as_bytes(), now, &mut sink);
+        }
+        eng.evaluate(now, &mut sink);
+        let all: Vec<Json> = sink.order.iter().filter_map(|l| json::parse(l).ok()).collect();
+        let r02_srcs: Vec<String> = all
+            .iter()
+            .filter(|d| field(d, "rule_id", "") == "R02")
+            .map(|d| field(d, "src_ip", ""))
+            .collect();
+        assert!(r02_srcs.contains(&"203.0.113.20".to_string()));
+        assert!(!r02_srcs.contains(&"192.0.2.20".to_string()));
+        assert!(!r02_srcs.contains(&"192.0.2.21".to_string()));
+    }
+
+    #[test]
+    fn phase3_rt_p3_02_r12_3day_restart_and_no_plaintext_ip_in_state() {
+        let dir = tmpdir("rt_p3_02");
+        let state_path = dir.join("state.json");
+        let now = parse_iso_epoch("2026-12-05T00:00:00Z").unwrap();
+        let lines = [
+            r#"{"timestamp":"2026-12-01T00:00:00Z","event_type":"cloud_api","host":"cloud-audit-lab","src_ip":"203.0.113.30","action_name":"CreateAccessKey","user":"a1"}"#,
+            r#"{"timestamp":"2026-12-02T12:00:00Z","event_type":"cloud_api","host":"cloud-audit-lab","src_ip":"203.0.113.30","action_name":"CreateAccessKey","user":"a1"}"#,
+            r#"{"timestamp":"2026-12-04T00:00:00Z","event_type":"cloud_api","host":"cloud-audit-lab","src_ip":"203.0.113.30","action_name":"CreateAccessKey","user":"a1"}"#,
+        ];
+
+        // Run 1 (event 1)
+        {
+            let mut eng = engine_with(|c| {
+                c.state_file = Some(state_path.clone());
+                c.persist_anon_salt = true;
+            });
+            let mut sink = MemSink::default();
+            eng.ingest_line(lines[0].as_bytes(), now, &mut sink);
+            eng.evaluate(now, &mut sink);
+            eng.save_state().unwrap();
+            assert!(!rule_ids(&sink.order).contains(&"R12".to_string()));
+        }
+        // State file must NOT contain plaintext IP
+        let state_text = fs::read_to_string(&state_path).unwrap();
+        assert!(!state_text.contains("203.0.113.30"), "plaintext IP leaked into state file!");
+
+        // Run 2 (event 2)
+        {
+            let mut eng = engine_with(|c| {
+                c.state_file = Some(state_path.clone());
+                c.persist_anon_salt = true;
+            });
+            let mut sink = MemSink::default();
+            eng.ingest_line(lines[1].as_bytes(), now, &mut sink);
+            eng.evaluate(now, &mut sink);
+            eng.save_state().unwrap();
+            assert!(!rule_ids(&sink.order).contains(&"R12".to_string()));
+        }
+
+        // Run 3 (event 3 after restart -> R12 fires!)
+        {
+            let mut eng = engine_with(|c| {
+                c.state_file = Some(state_path.clone());
+                c.persist_anon_salt = true;
+            });
+            let mut sink = MemSink::default();
+            eng.ingest_line(lines[2].as_bytes(), now, &mut sink);
+            eng.evaluate(now, &mut sink);
+            eng.save_state().unwrap();
+            assert!(rule_ids(&sink.order).contains(&"R12".to_string()));
+        }
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn phase3_rt_p3_04_corr_r16_restart_continuity_and_ephemeral_default() {
+        let dir = tmpdir("rt_p3_04");
+        let state_persist = dir.join("persist.json");
+        let state_ephem = dir.join("ephem.json");
+        let now = parse_iso_epoch("2026-12-02T00:00:00Z").unwrap();
+
+        // 1) persist_anon_salt = true -> CORR-R16 critical fires across restart
+        {
+            let mut eng = engine_with(|c| {
+                c.state_file = Some(state_persist.clone());
+                c.persist_anon_salt = true;
+            });
+            let mut sink = MemSink::default();
+            for m in 0..6 {
+                let line = format!(
+                    r#"{{"timestamp":"2026-12-01T00:{:02}:00Z","event_type":"web_access","host":"dec-01","src_ip":"203.0.113.55","status_code":"404","path":"/p{}"}}"#,
+                    m, m
+                );
+                eng.ingest_line(line.as_bytes(), now, &mut sink);
+            }
+            eng.evaluate(now, &mut sink);
+            eng.save_state().unwrap();
+        }
+        {
+            let mut eng = engine_with(|c| {
+                c.state_file = Some(state_persist.clone());
+                c.persist_anon_salt = true;
+            });
+            let mut sink = MemSink::default();
+            eng.ingest_line(deception("2026-12-01T00:08:00Z", "203.0.113.55").as_bytes(), now, &mut sink);
+            eng.evaluate(now, &mut sink);
+            assert!(rule_ids(&sink.order).contains(&"CORR-R16".to_string()));
+        }
+
+        // 2) default persist_anon_salt = false -> ephemeral salt changes on restart -> no CORR-R16
+        {
+            let mut eng = engine_with(|c| {
+                c.state_file = Some(state_ephem.clone());
+            });
+            let mut sink = MemSink::default();
+            for m in 0..6 {
+                let line = format!(
+                    r#"{{"timestamp":"2026-12-01T00:{:02}:00Z","event_type":"web_access","host":"dec-01","src_ip":"203.0.113.55","status_code":"404","path":"/p{}"}}"#,
+                    m, m
+                );
+                eng.ingest_line(line.as_bytes(), now, &mut sink);
+            }
+            eng.evaluate(now, &mut sink);
+            eng.save_state().unwrap();
+        }
+        {
+            let mut eng = engine_with(|c| {
+                c.state_file = Some(state_ephem.clone());
+            });
+            let mut sink = MemSink::default();
+            eng.ingest_line(deception("2026-12-01T00:08:00Z", "203.0.113.55").as_bytes(), now, &mut sink);
+            eng.evaluate(now, &mut sink);
+            assert!(!rule_ids(&sink.order).contains(&"CORR-R16".to_string()));
+        }
+        let _ = fs::remove_dir_all(&dir);
     }
 }

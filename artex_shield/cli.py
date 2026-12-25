@@ -204,6 +204,98 @@ def cmd_watch(args: argparse.Namespace) -> int:
     elif args.out == "-":
         out_fh = sys.stdout
 
+    has_rust_state_opts = any([
+        getattr(args, "state_file", None),
+        getattr(args, "long_window_sec", None) is not None,
+        getattr(args, "max_state_bytes", None) is not None,
+        bool(getattr(args, "persist_anon_salt", False)),
+        getattr(args, "anon_salt_env", None),
+    ])
+    if has_rust_state_opts:
+        if args.engine == "python":
+            raise ValueError("--state-file / --long-window-sec 옵션은 Rust 스트림 엔진(--engine auto|rust)에서만 지원됩니다.")
+        from engine.realtime import find_rust_matcher, MAX_LINE_BYTES, WatchSummary
+        from engine.parsers import StreamNormalizer
+        from engine.webhook import format_masked_webhook_payload
+        import subprocess
+        rust_bin = find_rust_matcher(root)
+        if rust_bin is None:
+            raise RuntimeError("artex-log-matcher Rust 바이너리를 찾을 수 없습니다.")
+        cmd = [str(rust_bin), "stream", "--rules", str(rules_dir), "--stdin"]
+        if thresholds_path and thresholds_path.exists():
+            cmd += ["--thresholds", str(thresholds_path)]
+        if args.snapshot_dir:
+            cmd += ["--snapshot-dir", str(args.snapshot_dir)]
+        if args.leakledger_dir:
+            cmd += ["--leakledger-dir", str(args.leakledger_dir)]
+        if args.state_file:
+            cmd += ["--state-file", str(args.state_file)]
+        if args.long_window_sec is not None:
+            cmd += ["--long-window-sec", str(int(args.long_window_sec))]
+        if args.max_state_bytes is not None:
+            cmd += ["--max-state-bytes", str(int(args.max_state_bytes))]
+        if args.persist_anon_salt:
+            cmd += ["--persist-anon-salt"]
+        if args.anon_salt_env:
+            cmd += ["--anon-salt-env", str(args.anon_salt_env)]
+        normalizer = StreamNormalizer(preset=args.preset, ignore_paths=args.ignore_path or [])
+        summary = WatchSummary(engine_used="rust")
+        try:
+            normalized_lines: list[str] = []
+            for raw_line in fh:
+                if not raw_line.strip():
+                    continue
+                summary.processed += 1
+                if len(raw_line.encode("utf-8", errors="replace")) > MAX_LINE_BYTES:
+                    summary.dropped += 1
+                    continue
+                for ev in normalizer.feed_line(raw_line):
+                    summary.normalized += 1
+                    normalized_lines.append(json.dumps(ev, ensure_ascii=False))
+            proc = subprocess.run(
+                cmd,
+                input="\n".join(normalized_lines) + ("\n" if normalized_lines else ""),
+                capture_output=True,
+                text=True,
+                encoding="utf-8",
+                errors="replace",
+                check=False,
+            )
+            if proc.returncode != 0:
+                if proc.stderr:
+                    print(proc.stderr, file=sys.stderr, end="")
+                return proc.returncode
+            seq = 0
+            for ln in proc.stdout.splitlines():
+                s_ln = ln.strip()
+                if not s_ln:
+                    continue
+                try:
+                    alert = json.loads(s_ln)
+                except json.JSONDecodeError:
+                    continue
+                seq += 1
+                summary.alerts_emitted += 1
+                if out_fh is not None:
+                    doc = format_masked_webhook_payload(alert, mask_pii=bool(args.mask_pii), seq=seq) if args.mask_pii else alert
+                    out_fh.write(json.dumps(doc, ensure_ascii=False) + "\n")
+                    out_fh.flush()
+        finally:
+            if close_in:
+                fh.close()
+            if close_out and out_fh is not None:
+                out_fh.close()
+        if not args.quiet:
+            print(
+                f"[watch] engine={summary.engine_used} preset={args.preset} "
+                f"processed={summary.processed} normalized={summary.normalized} "
+                f"ignored={summary.ignored} dropped={summary.dropped} "
+                f"parse_errors={summary.parse_errors} alerts={summary.alerts_emitted} "
+                f"webhooks_sent={summary.webhooks_sent}",
+                file=sys.stderr,
+            )
+        return 0
+
     try:
         _, summary = run_watch_stream(
             fh,
@@ -416,6 +508,11 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument("--snapshot-dir", default=None, help="DFIR SHA-256 해시체인 스냅샷 저장 디렉터리")
     w.add_argument("--leakledger-dir", default=None, help="LeakLedger 초안(artex.stream_to_leakledger.v1) 저장 디렉터리")
     w.add_argument("--engine", default="auto", choices=["auto", "rust", "python"], help="스트림 탐지 엔진 선택")
+    w.add_argument("--state-file", default=None, help="[Opt-in] Phase 3 장기 영속 상태 파일 경로(원본 IP 평문 미저장)")
+    w.add_argument("--long-window-sec", "--long-window-secs", dest="long_window_sec", type=int, default=None, help="장기 슬라이딩 윈도우(초, Rust 기본 72000=20시간)")
+    w.add_argument("--max-state-bytes", type=int, default=None, help="상태 파일 크기 상한(바이트, 기본 64MiB)")
+    w.add_argument("--persist-anon-salt", action="store_true", help="[Opt-in] 재시작 간 익명 ID 연속성을 위한 솔트 영속화(기본 OFF, 법무 확인 필요)")
+    w.add_argument("--anon-salt-env", default=None, help="익명화 솔트를 읽을 환경변수 이름(미설정 시 fail-closed)")
     w.add_argument("--quiet", action="store_true", help="표준오류 요약 생략")
     w.set_defaults(func=cmd_watch)
 

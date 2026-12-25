@@ -881,6 +881,85 @@ fn promote_web_config_secret_read(ev: &Json) -> Option<Json> {
     None
 }
 
+
+const WRITE_DENIED_ERRNOS: &[&str] = &["eacces", "eperm", "erofs"];
+const R19_PERSISTENCE_PATH_MARKERS: &[&str] = &[
+    "authorized_keys",
+    "/etc/cron",
+    "/etc/systemd/system",
+    "/var/www/",
+    "/var/spool/cron/",
+    "/srv/www/",
+    "inetpub/wwwroot",
+    ".aspx",
+];
+
+fn is_r19_persistence_path(ev: &Json) -> bool {
+    for key in ["target_path", "path"] {
+        if ev.get(key).is_some() {
+            let p = path_field_str(ev, key).to_lowercase();
+            if R19_PERSISTENCE_PATH_MARKERS.iter().any(|m| p.contains(m)) {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// RT-P3-03: 읽기 전용 컨테이너·권한 거부(file_write_denied / EROFS·EACCES·EPERM) 시에도
+/// R19 지속성·웹루트 경로 쓰기 시도가 우회되지 않도록 file_write 로 승격한다.
+/// 또한 process_creation_denied / exec_denied 도 R17 매칭 대상으로 승격한다.
+fn promote_denied_persistence_event(ev: &Json) -> Option<Json> {
+    let et = match field_or(ev, "event_type") {
+        Some(Json::Str(s)) => s.trim().to_ascii_lowercase(),
+        _ => return None,
+    };
+    let errno_low = field_str(ev, "errno", "").trim().to_ascii_lowercase();
+    let res_low = {
+        let r = field_str(ev, "result", "").trim().to_ascii_lowercase();
+        if !r.is_empty() { r } else { field_str(ev, "status", "").trim().to_ascii_lowercase() }
+    };
+    let is_write_denied = et == "file_write_denied"
+        || et == "file_open_denied"
+        || (matches!(et.as_str(), "file_event" | "file_access")
+            && (WRITE_DENIED_ERRNOS.contains(&errno_low.as_str())
+                || matches!(res_low.as_str(), "denied" | "failed" | "permission_denied")));
+    if is_write_denied && is_r19_persistence_path(ev) {
+        if let Json::Object(entries) = ev {
+            let mut next: Vec<(String, Json)> = entries
+                .iter()
+                .map(|(k, v)| {
+                    if k == "event_type" {
+                        (k.clone(), Json::Str("file_write".into()))
+                    } else {
+                        (k.clone(), v.clone())
+                    }
+                })
+                .collect();
+            next.push(("_denied_attempt".into(), Json::Str(if errno_low.is_empty() { et } else { format!("{}:{}", et, errno_low.to_uppercase()) })));
+            return Some(Json::Object(next));
+        }
+    }
+    let is_exec_denied = et == "process_creation_denied" || et == "exec_denied";
+    if is_exec_denied {
+        if let Json::Object(entries) = ev {
+            let mut next: Vec<(String, Json)> = entries
+                .iter()
+                .map(|(k, v)| {
+                    if k == "event_type" {
+                        (k.clone(), Json::Str("process_creation".into()))
+                    } else {
+                        (k.clone(), v.clone())
+                    }
+                })
+                .collect();
+            next.push(("_denied_attempt".into(), Json::Str(if errno_low.is_empty() { et } else { format!("{}:{}", et, errno_low.to_uppercase()) })));
+            return Some(Json::Object(next));
+        }
+    }
+    None
+}
+
 impl Detector {
     pub fn new(rules_dir: &Path, thresholds_path: Option<&Path>) -> Result<Self, String> {
         Ok(Detector {
@@ -932,6 +1011,9 @@ impl Detector {
         if let Some(p) = promote_web_config_secret_read(ev) {
             return self.rules.iter().any(|rule| event_matches_rule(&p, rule));
         }
+        if let Some(p) = promote_denied_persistence_event(ev) {
+            return self.rules.iter().any(|rule| event_matches_rule(&p, rule));
+        }
         self.rules.iter().any(|rule| event_matches_rule(ev, rule))
     }
 
@@ -953,7 +1035,11 @@ impl Detector {
         };
         let promoted: Vec<Json> = events
             .iter()
-            .map(|ev| promote_web_config_secret_read(ev).unwrap_or_else(|| ev.clone()))
+            .map(|ev| {
+                promote_web_config_secret_read(ev)
+                    .or_else(|| promote_denied_persistence_event(ev))
+                    .unwrap_or_else(|| ev.clone())
+            })
             .collect();
         let events: &[Json] = &promoted;
         let mut alerts: Vec<Alert> = Vec::new();
@@ -1292,7 +1378,14 @@ impl Detector {
                         host: field_str(ev, "host", "unknown"),
                         timestamp: field_str(ev, "timestamp", ""),
                         matched_count: 1,
-                        evidence_summary: format!("단건 매칭({}): {}", field_str(ev, "event_type", ""), detail),
+                        evidence_summary: {
+                            let denied_tag = field_str(ev, "_denied_attempt", "");
+                            if !denied_tag.is_empty() {
+                                format!("권한·쓰기 거부 시도({}): {}", denied_tag, detail)
+                            } else {
+                                format!("단건 매칭({}): {}", field_str(ev, "event_type", ""), detail)
+                            }
+                        },
                         recommended_action: if rule.requires_hitl { "초동 포렌식 수집 및 격리 승인 요청(HITL 필수)".into() } else { "상관 분석용 보강 신호 기록".into() },
                         requires_hitl: rule.requires_hitl,
                         correlated_rules: vec![],
@@ -1592,6 +1685,23 @@ mod phase2_norm_tests {
         let alerts = det.evaluate_events(&events).unwrap();
         assert!(alerts.iter().any(|a| a.rule_id == "R03" && a.src_ip.starts_with("distributed:")));
         assert!(alerts.iter().any(|a| a.rule_id == "CORR-R16" && a.level == "high" && a.src_ip.starts_with("cross-ip:")));
+    }
+
+    #[test]
+    fn r19_and_r17_detect_denied_attempts_without_benign_fp() {
+        let det = Detector::new(Path::new("../../artex-shield/rules/sigma"), None).unwrap();
+        let evs = vec![
+            json::parse(r#"{"timestamp":"2026-12-01T00:00:00Z","event_type":"file_write_denied","host":"web-ro-01","src_ip":"10.0.10.21","target_path":"/var/www/html/cache_helper.php","errno":"EROFS"}"#).unwrap(),
+            json::parse(r#"{"timestamp":"2026-12-01T00:03:00Z","event_type":"file_write_denied","host":"web-ro-01","src_ip":"10.0.10.21","target_path":"/root/.ssh/authorized_keys","errno":"EROFS"}"#).unwrap(),
+            json::parse(r#"{"timestamp":"2026-12-01T00:06:00Z","event_type":"file_write_denied","host":"build-01","src_ip":"10.0.10.22","target_path":"/var/cache/apt/archives/lock","errno":"EACCES"}"#).unwrap(),
+            json::parse(r#"{"timestamp":"2026-12-01T00:07:00Z","event_type":"file_write_denied","host":"build-01","src_ip":"10.0.10.22","target_path":"/tmp/build-lab/output.o","errno":"EACCES"}"#).unwrap(),
+            json::parse(r#"{"timestamp":"2026-12-01T00:08:00Z","event_type":"process_creation_denied","host":"web-ro-01","src_ip":"10.0.10.21","parent_image":"nginx","image":"/bin/sh","errno":"EACCES"}"#).unwrap(),
+        ];
+        let alerts = det.evaluate_events(&evs).unwrap();
+        let r19_hosts: Vec<&str> = alerts.iter().filter(|a| a.rule_id == "R19").map(|a| a.host.as_str()).collect();
+        assert_eq!(r19_hosts, vec!["web-ro-01", "web-ro-01"]);
+        assert!(alerts.iter().any(|a| a.rule_id == "R17" && a.host == "web-ro-01"));
+        assert!(!alerts.iter().any(|a| a.host == "build-01"));
     }
 
     #[test]

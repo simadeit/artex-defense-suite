@@ -3,6 +3,7 @@
 mod ecs;
 mod json;
 mod crypto;
+mod state_store;
 mod stream;
 mod matcher;
 mod yaml;
