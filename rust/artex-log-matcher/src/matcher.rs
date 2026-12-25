@@ -51,6 +51,23 @@ impl Alert {
 }
 
 /// Python `str(ev.get(key, default))`.
+/// 필드가 문자열이거나 없으면 할당 없이 차용한다(없으면 default). 그 외 타입은 None(호출자가 py_str 경로 사용).
+fn borrow_str_field<'a>(ev: &'a Json, key: &str, default: &'a str) -> Option<&'a str> {
+    match ev.get(key) {
+        Some(Json::Str(s)) => Some(s.as_str()),
+        None => Some(default),
+        Some(_) => None,
+    }
+}
+
+pub fn field_str_pub(ev: &Json, key: &str, default: &str) -> String {
+    field_str(ev, key, default)
+}
+
+pub fn target_host_of_pub(ev: &Json) -> String {
+    target_host_of(ev)
+}
+
 fn field_str(ev: &Json, key: &str, default: &str) -> String {
     match ev.get(key) {
         Some(v) => v.py_str(),
@@ -100,20 +117,30 @@ fn thousands(n: i128) -> String {
     }
 }
 
+/// P1-2: 스트림 평가용 사전 준비 이벤트(승격 결과 + 룰 매칭 비트마스크).
+#[derive(Clone, Debug)]
+pub struct PreparedEvent {
+    pub ev: Json,
+    pub mask: u128,
+}
+
 /// 순서 보존 그룹핑(Python defaultdict 삽입 순서).
+/// P1-2: 키 조회는 HashMap 인덱스로 O(1) 평균 — 고유 키 수만 개 입력에서 O(N^2) 선형 탐색을 제거한다.
 struct OrderedGroups<K> {
     keys: Vec<K>,
     groups: Vec<Vec<usize>>,
+    index: std::collections::HashMap<K, usize>,
 }
 
-impl<K: PartialEq> OrderedGroups<K> {
+impl<K: PartialEq + Eq + std::hash::Hash + Clone> OrderedGroups<K> {
     fn new() -> Self {
-        OrderedGroups { keys: Vec::new(), groups: Vec::new() }
+        OrderedGroups { keys: Vec::new(), groups: Vec::new(), index: std::collections::HashMap::new() }
     }
     fn add(&mut self, key: K, idx: usize) {
-        if let Some(pos) = self.keys.iter().position(|k| *k == key) {
+        if let Some(&pos) = self.index.get(&key) {
             self.groups[pos].push(idx);
         } else {
+            self.index.insert(key.clone(), self.keys.len());
             self.keys.push(key);
             self.groups.push(vec![idx]);
         }
@@ -123,18 +150,20 @@ impl<K: PartialEq> OrderedGroups<K> {
 struct FiredBySrc {
     order: Vec<String>,
     sets: Vec<Vec<String>>,
+    index: std::collections::HashMap<String, usize>,
 }
 
 impl FiredBySrc {
     fn new() -> Self {
-        FiredBySrc { order: Vec::new(), sets: Vec::new() }
+        FiredBySrc { order: Vec::new(), sets: Vec::new(), index: std::collections::HashMap::new() }
     }
     fn add(&mut self, src: &str, rule: &str) {
-        let pos = match self.order.iter().position(|s| s == src) {
-            Some(p) => p,
+        let pos = match self.index.get(src) {
+            Some(&p) => p,
             None => {
                 self.order.push(src.to_string());
                 self.sets.push(Vec::new());
+                self.index.insert(src.to_string(), self.order.len() - 1);
                 self.order.len() - 1
             }
         };
@@ -301,7 +330,7 @@ fn event_epoch(ev: &Json) -> Option<i64> {
     }
 }
 
-fn count_window_clusters(events: &[Json], group: &[usize], window_seconds: i64, min_count: i128) -> Vec<Vec<usize>> {
+fn count_window_clusters(events: &[&Json], group: &[usize], window_seconds: i64, min_count: i128) -> Vec<Vec<usize>> {
     if window_seconds <= 0 || group.len() <= 1 {
         let w = best_count_window(events, group, window_seconds);
         return if w.len() as i128 >= min_count { vec![w] } else { vec![] };
@@ -353,7 +382,7 @@ fn count_window_clusters(events: &[Json], group: &[usize], window_seconds: i64, 
     out
 }
 
-fn best_count_window(events: &[Json], group: &[usize], window_seconds: i64) -> Vec<usize> {
+fn best_count_window(events: &[&Json], group: &[usize], window_seconds: i64) -> Vec<usize> {
     if window_seconds <= 0 || group.len() <= 1 {
         return group.to_vec();
     }
@@ -379,7 +408,7 @@ fn best_count_window(events: &[Json], group: &[usize], window_seconds: i64) -> V
     parsed[best_l..=best_r].iter().map(|&(_, _, idx)| idx).collect()
 }
 
-fn best_r08_window(events: &[Json], group: &[usize], window_seconds: i64) -> Vec<usize> {
+fn best_r08_window(events: &[&Json], group: &[usize], window_seconds: i64) -> Vec<usize> {
     if window_seconds <= 0 || group.len() <= 1 {
         return group.to_vec();
     }
@@ -419,7 +448,7 @@ fn best_r08_window(events: &[Json], group: &[usize], window_seconds: i64) -> Vec
     best_slice
 }
 
-fn best_r21_window(events: &[Json], group: &[usize], window_seconds: i64, min_subnets: usize, min_ports: usize) -> Vec<usize> {
+fn best_r21_window(events: &[&Json], group: &[usize], window_seconds: i64, min_subnets: usize, min_ports: usize) -> Vec<usize> {
     if window_seconds <= 0 || group.len() <= 1 {
         return group.to_vec();
     }
@@ -467,7 +496,7 @@ fn best_r21_window(events: &[Json], group: &[usize], window_seconds: i64, min_su
     best_slice
 }
 
-fn filter_r18_window(events: &[Json], secret_reads: &[usize], bulk_dbs: &[usize], window_seconds: i64) -> (Vec<usize>, Vec<usize>) {
+fn filter_r18_window(events: &[&Json], secret_reads: &[usize], bulk_dbs: &[usize], window_seconds: i64) -> (Vec<usize>, Vec<usize>) {
     if window_seconds <= 0 {
         return (secret_reads.to_vec(), bulk_dbs.to_vec());
     }
@@ -733,7 +762,7 @@ fn target_host_of(ev: &Json) -> String {
     field_str(ev, "host", "unknown")
 }
 
-fn best_sum_window(events: &[Json], group: &[usize], window_seconds: i64, field_key: &str) -> Result<(Vec<usize>, i128), String> {
+fn best_sum_window(events: &[&Json], group: &[usize], window_seconds: i64, field_key: &str) -> Result<(Vec<usize>, i128), String> {
     if group.is_empty() {
         return Ok((Vec::new(), 0));
     }
@@ -1017,31 +1046,65 @@ impl Detector {
         self.rules.iter().any(|rule| event_matches_rule(ev, rule))
     }
 
-    pub fn evaluate_events(&self, raw_events: &[Json]) -> Result<Vec<Alert>, String> {
-        let sanitized: Vec<Json>;
-        let events: &[Json] = if self.trust_approved {
-            raw_events
+    /// P1-2: 준비된 이벤트가 특정 룰에 매칭되는지(캐시 마스크 우선).
+    pub fn prepared_matches_rule(&self, p: &PreparedEvent, rule_idx: usize) -> bool {
+        if self.rules.len() <= 128 {
+            p.mask & (1u128 << rule_idx) != 0
         } else {
-            sanitized = raw_events.iter().map(|ev| match ev {
+            event_matches_rule(&p.ev, &self.rules[rule_idx])
+        }
+    }
+
+    pub fn rules_slice(&self) -> &[Rule] {
+        &self.rules
+    }
+
+    pub fn threshold_of(&self, key: &str) -> Option<i64> {
+        self.thresholds.get(key).copied()
+    }
+
+    /// P1-2: 스트림 윈도우 이벤트 1건을 평가 입력(승인 플래그 무력화 + 승격)으로 변환하고 룰별 매칭 비트마스크를 계산한다.
+    /// `evaluate_events` 와 동일한 전처리를 이벤트 단위로 수행하므로 결과는 동일하다.
+    pub fn prepare_stream_event(&self, ev: &Json) -> PreparedEvent {
+        let sanitized: Json;
+        let base: &Json = if self.trust_approved {
+            ev
+        } else {
+            match ev {
                 Json::Object(entries) if entries.iter().any(|(k, _)| k == "approved") => {
                     let next = entries.iter().map(|(k, v)| {
                         if k == "approved" { (k.clone(), Json::Str("false".into())) } else { (k.clone(), v.clone()) }
                     }).collect();
-                    Json::Object(next)
+                    sanitized = Json::Object(next);
+                    &sanitized
                 }
-                other => other.clone(),
-            }).collect();
-            &sanitized
+                other => other,
+            }
         };
-        let promoted: Vec<Json> = events
-            .iter()
-            .map(|ev| {
-                promote_web_config_secret_read(ev)
-                    .or_else(|| promote_denied_persistence_event(ev))
-                    .unwrap_or_else(|| ev.clone())
-            })
-            .collect();
-        let events: &[Json] = &promoted;
+        let promoted = promote_web_config_secret_read(base)
+            .or_else(|| promote_denied_persistence_event(base))
+            .unwrap_or_else(|| base.clone());
+        let mut mask: u128 = 0;
+        if self.rules.len() <= 128 {
+            for (i, rule) in self.rules.iter().enumerate() {
+                if event_matches_rule(&promoted, rule) {
+                    mask |= 1u128 << i;
+                }
+            }
+        }
+        PreparedEvent { ev: promoted, mask }
+    }
+
+    pub fn evaluate_events(&self, raw_events: &[Json]) -> Result<Vec<Alert>, String> {
+        let prepared: Vec<PreparedEvent> = raw_events.iter().map(|ev| self.prepare_stream_event(ev)).collect();
+        let refs: Vec<&PreparedEvent> = prepared.iter().collect();
+        self.evaluate_prepared(&refs)
+    }
+
+    /// 사전 준비된(승격·룰 매칭 캐시) 이벤트 목록에 대해 룰 임계치·상관 평가를 수행한다.
+    pub fn evaluate_prepared(&self, prepared: &[&PreparedEvent]) -> Result<Vec<Alert>, String> {
+        let events: Vec<&Json> = prepared.iter().map(|p| &p.ev).collect();
+        let use_mask = self.rules.len() <= 128;
         let mut alerts: Vec<Alert> = Vec::new();
         let mut fired = FiredBySrc::new();
         let mut host_hits: Vec<(String, String, String, Option<i64>, usize)> = Vec::new();
@@ -1078,7 +1141,12 @@ impl Detector {
         for rule in &self.rules {
             let rule_id = rule.id.as_str();
             let win_secs = self.window_seconds(rule);
-            let matched: Vec<usize> = (0..events.len()).filter(|&i| event_matches_rule(&events[i], rule)).collect();
+            let rule_idx = self.rules.iter().position(|r| std::ptr::eq(r, rule)).unwrap_or(usize::MAX);
+            let matched: Vec<usize> = if use_mask && rule_idx < 128 {
+                (0..prepared.len()).filter(|&i| prepared[i].mask & (1u128 << rule_idx) != 0).collect()
+            } else {
+                (0..events.len()).filter(|&i| event_matches_rule(events[i], rule)).collect()
+            };
             if matched.is_empty() {
                 continue;
             }
@@ -1125,7 +1193,7 @@ impl Detector {
                     if grp.len() < 2 {
                         continue;
                     }
-                    let (win, total) = best_sum_window(events, grp, win_secs, "bytes_out")?;
+                    let (win, total) = best_sum_window(events.as_slice(), grp, win_secs, "bytes_out")?;
                     if win.len() >= 2 && total >= min_bytes {
                         let last_ev = &events[*win.last().unwrap()];
                         let src = field_str(last_ev, "src_ip", "unknown");
@@ -1165,9 +1233,9 @@ impl Detector {
                         }
                     }
                     let (w_secs, w_dbs) = if !secret_reads.is_empty() && !bulk_dbs.is_empty() {
-                        filter_r18_window(events, &secret_reads, &bulk_dbs, win_secs)
+                        filter_r18_window(events.as_slice(), &secret_reads, &bulk_dbs, win_secs)
                     } else if !secret_reads.is_empty() && all_dbs.len() >= 2 {
-                        let (ws, wd) = filter_r18_window(events, &secret_reads, &all_dbs, win_secs);
+                        let (ws, wd) = filter_r18_window(events.as_slice(), &secret_reads, &all_dbs, win_secs);
                         let mut cum_rows: i128 = 0;
                         for &i in &wd {
                             cum_rows += field_int(&events[i], "rows_returned")?;
@@ -1213,7 +1281,7 @@ impl Detector {
                     by_src.add(field_str(&events[i], "src_ip", "unknown"), i);
                 }
                 for (src, src_events) in by_src.keys.iter().zip(by_src.groups.iter()) {
-                    let win = best_r21_window(events, src_events, win_secs, min_subnets, min_ports);
+                    let win = best_r21_window(events.as_slice(), src_events, win_secs, min_subnets, min_ports);
                     let mut subnets: Vec<String> = Vec::new();
                     let mut ports: Vec<String> = Vec::new();
                     for &i in &win {
@@ -1260,7 +1328,7 @@ impl Detector {
                     by_src.add(field_str(&events[i], "src_ip", "unknown"), i);
                 }
                 for (src, src_events) in by_src.keys.iter().zip(by_src.groups.iter()) {
-                    let win = best_r08_window(events, src_events, win_secs);
+                    let win = best_r08_window(events.as_slice(), src_events, win_secs);
                     let mut targets: Vec<String> = Vec::new();
                     for &i in &win {
                         let ev = &events[i];
@@ -1292,13 +1360,44 @@ impl Detector {
 
             if let Some(tk) = rule.threshold_key.as_ref().filter(|k| self.thresholds.contains_key(*k)) {
                 let min_count = self.th(tk);
+                // P1-2: 그룹 크기 < 임계치면 어떤 창에서도 임계치에 도달할 수 없으므로, 먼저 할당 없는 차용 키로
+                // 그룹 크기만 세고 임계치 이상인 그룹만 기존과 동일한 삽입 순서로 구성한다(결과 동일).
                 let mut grouped: OrderedGroups<(String, String)> = OrderedGroups::new();
-                for &i in &matched {
-                    grouped.add((field_str(&events[i], "src_ip", "unknown"), field_str(&events[i], "host", "unknown")), i);
+                if min_count > 1 {
+                    let mut counts: std::collections::HashMap<(&str, &str), usize> = std::collections::HashMap::with_capacity(matched.len());
+                    let mut all_borrowed = true;
+                    for &i in &matched {
+                        match (borrow_str_field(events[i], "src_ip", "unknown"), borrow_str_field(events[i], "host", "unknown")) {
+                            (Some(s), Some(h)) => {
+                                *counts.entry((s, h)).or_insert(0) += 1;
+                            }
+                            _ => {
+                                all_borrowed = false;
+                                break;
+                            }
+                        }
+                    }
+                    if all_borrowed {
+                        for &i in &matched {
+                            let s = borrow_str_field(events[i], "src_ip", "unknown").unwrap_or("unknown");
+                            let h = borrow_str_field(events[i], "host", "unknown").unwrap_or("unknown");
+                            if counts.get(&(s, h)).copied().unwrap_or(0) as i128 >= min_count {
+                                grouped.add((s.to_string(), h.to_string()), i);
+                            }
+                        }
+                    } else {
+                        for &i in &matched {
+                            grouped.add((field_str(events[i], "src_ip", "unknown"), field_str(events[i], "host", "unknown")), i);
+                        }
+                    }
+                } else {
+                    for &i in &matched {
+                        grouped.add((field_str(events[i], "src_ip", "unknown"), field_str(events[i], "host", "unknown")), i);
+                    }
                 }
                 let mut single_src_fired: Vec<(String, String)> = Vec::new();
                 for ((src, host), grp) in grouped.keys.iter().zip(grouped.groups.iter()) {
-                    for win in count_window_clusters(events, grp, win_secs, min_count) {
+                    for win in count_window_clusters(events.as_slice(), grp, win_secs, min_count) {
                         fired.add(src, rule_id);
                         let last_i = *win.last().unwrap();
                         let thost = target_host_of(&events[last_i]);
@@ -1326,7 +1425,7 @@ impl Detector {
                         by_thost.add(target_host_of(&events[i]), i);
                     }
                     for (thost, grp) in by_thost.keys.iter().zip(by_thost.groups.iter()) {
-                        let win = best_count_window(events, grp, win_secs);
+                        let win = best_count_window(events.as_slice(), grp, win_secs);
                         if win.len() as i128 >= min_count {
                             let mut distinct_srcs: Vec<String> = Vec::new();
                             for &idx in &win {

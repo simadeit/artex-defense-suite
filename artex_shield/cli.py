@@ -268,7 +268,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 return proc.returncode
             # RT-P3-04: Rust 엔진의 솔트 분리 저장·자동 순환 안내/경고([anon-salt])는 --quiet 여부와 무관하게 전달한다.
             for ln in (proc.stderr or "").splitlines():
-                if "[anon-salt]" in ln or "[경고][schema]" in ln:
+                if "[anon-salt]" in ln or "[경고][schema]" in ln or "[state-store]" in ln:
                     print(ln, file=sys.stderr)
             # RT-P3-08: Python 정규화 단계의 미정규화/손상 스키마 입력도 [경고][schema] 로 알린다.
             for w in normalizer.schema_warnings():
@@ -394,6 +394,7 @@ def cmd_serve(args: argparse.Namespace) -> int:
             mtls_ca=getattr(args, "mtls_ca", None),
             mtls_allowed_cn=_split_allowlist(getattr(args, "mtls_allowed_cn", None)),
             mtls_allowed_san=_split_allowlist(getattr(args, "mtls_allowed_san", None)),
+            mtls_allow_any_client_cert=bool(getattr(args, "mtls_allow_any_client_cert", False)),
         )
     except OSError as exc:
         import errno
@@ -529,7 +530,15 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument("--snapshot-dir", default=None, help="DFIR SHA-256 해시체인 스냅샷 저장 디렉터리")
     w.add_argument("--leakledger-dir", default=None, help="LeakLedger 초안(artex.stream_to_leakledger.v1) 저장 디렉터리")
     w.add_argument("--engine", default="auto", choices=["auto", "rust", "python"], help="스트림 탐지 엔진 선택")
-    w.add_argument("--state-file", default=None, help="[Opt-in] Phase 3 장기 영속 상태 파일 경로(원본 IP 평문 미저장)")
+    w.add_argument(
+        "--state-file",
+        default=None,
+        help=(
+            "[Opt-in] Phase 3 장기 영속 상태 파일 경로(원본 IP 평문 미저장). "
+            "--state-file 단독 사용 시 재시작마다 임시 솔트가 바뀌어 동일 출발지 누적 복원이 이어지지 않음([경고][state-store] 출력). "
+            "재시작 연속성이 필요하면 --anon-salt-env(권장) 또는 --persist-anon-salt(분리 .salt 0600·3일 순환)를 함께 지정"
+        ),
+    )
     w.add_argument("--long-window-sec", "--long-window-secs", dest="long_window_sec", type=int, default=None, help="장기 슬라이딩 윈도우(초, Rust 기본 72000=20시간)")
     w.add_argument("--max-state-bytes", type=int, default=None, help="상태 파일 크기 상한(바이트, 기본 64MiB)")
     w.add_argument(
@@ -563,18 +572,31 @@ def build_parser() -> argparse.ArgumentParser:
     sv.add_argument("--hmac-secret-env", default=None, help="HMAC-SHA256 비밀키를 읽을 환경변수명(CLI 평문 전달 금지, ±300초·Nonce 리플레이 방지)")
     sv.add_argument("--tls-cert", default=None, help="[Opt-in] 서버 TLS 인증서 PEM 경로")
     sv.add_argument("--tls-key", default=None, help="[Opt-in] 서버 TLS 개인키 PEM 경로")
-    sv.add_argument("--mtls-ca", default=None, help="[Opt-in] mTLS 클라이언트 검증용 CA PEM 경로(지정 시 CERT_REQUIRED 강제)")
+    sv.add_argument(
+        "--mtls-ca",
+        default=None,
+        help=(
+            "[Opt-in] mTLS 클라이언트 검증용 CA PEM 경로(지정 시 CERT_REQUIRED 강제). "
+            "지정 시 --mtls-allowed-cn 또는 --mtls-allowed-san 중 하나 이상이 필수(없으면 기동 거부 rc=2, fail-closed). "
+            "예외적으로 신뢰 CA 발급 인증서 전체를 허용하려면 --mtls-allow-any-client-cert 를 명시"
+        ),
+    )
     sv.add_argument(
         "--mtls-allowed-cn",
         action="append",
         default=None,
-        help="[Opt-in] mTLS 클라이언트 인증서 subject commonName 허용목록(--mtls-ca 필요, 반복/쉼표 구분). 불일치 시 403",
+        help="mTLS 클라이언트 인증서 subject commonName 허용목록(--mtls-ca 지정 시 --mtls-allowed-san 과 함께 둘 중 하나 이상 필수, 반복/쉼표 구분). --mtls-allowed-san 과 동시 지정 시 OR 매칭(둘 중 하나라도 일치하면 허용). 불일치 시 403",
     )
     sv.add_argument(
         "--mtls-allowed-san",
         action="append",
         default=None,
-        help="[Opt-in] mTLS 클라이언트 인증서 subjectAltName(DNS/IP) 허용목록(--mtls-ca 필요, 반복/쉼표 구분). 불일치 시 403",
+        help="mTLS 클라이언트 인증서 subjectAltName(DNS/IP) 허용목록(--mtls-ca 지정 시 --mtls-allowed-cn 과 함께 둘 중 하나 이상 필수, 반복/쉼표 구분). --mtls-allowed-cn 과 동시 지정 시 OR 매칭(둘 중 하나라도 일치하면 허용). 불일치 시 403",
+    )
+    sv.add_argument(
+        "--mtls-allow-any-client-cert",
+        action="store_true",
+        help="[명시적 예외] --mtls-ca 지정 시 CN/SAN 허용목록 없이 신뢰 CA가 발급한 모든 클라이언트 인증서를 허용(기동 시 [경고][mtls] 출력)",
     )
     sv.add_argument("--rate-limit-rps", type=float, default=100.0, help="Per-IP 토큰 버킷 초당 허용 요청 수(기본 100)")
     sv.add_argument("--rate-limit-burst", type=int, default=200, help="Per-IP 토큰 버킷 버스트 상한(기본 200)")

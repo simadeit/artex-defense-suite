@@ -55,6 +55,8 @@ fn generate_ephemeral_salt() -> String {
 }
 
 /// --persist-anon-salt 실행 시 stderr 안내(RT-P3-04 법무 가드레일).
+/// P1-1: --state-file 단독 지정(솔트 영속화 없음) 시 기동 stderr 경고.
+pub const STATE_FILE_ALONE_WARNING: &str = "[경고][state-store] --state-file 단독 사용 시 재시작마다 임시 솔트가 바뀌어 동일 출발지 누적 복원이 이어지지 않습니다. 재시작 연속성이 필요하면 --anon-salt-env(권장) 또는 --persist-anon-salt(분리 .salt 0600·3일 순환)를 함께 지정하세요.";
 pub const PERSIST_ANON_SALT_NOTICE: &str = "[안내][anon-salt] --persist-anon-salt 활성화: 익명화 솔트는 상태 파일과 분리된 파일(<state-file>.salt, 0600)에 저장되며 3일(259,200초)마다 자동 순환됩니다. 솔트 보관 기간 동안 해시 ID의 개인정보 재식별 리스크 검토가 필요합니다. 솔트 파일 접근통제·만료 후 파기 및 외부 알림 전송 시 기본 마스킹을 준수하세요. [외부 변호사 최종 확인 필요]";
 
 pub const HITL_NOTICE: &str = "[NOTICE] Detection, alerting & local SHA-256 snapshot only (HITL). No auto-blocking or hack-back. Alerts are masked by default; operator is responsible for authorization, PII/cross-border compliance, and statutory reporting.";
@@ -513,7 +515,7 @@ struct EmittedAlert {
 pub struct StreamEngine {
     cfg: StreamConfig,
     detector: Detector,
-    window: VecDeque<(i64, Json)>,
+    window: VecDeque<(i64, Json, crate::matcher::PreparedEvent)>,
     ring: Ring,
     keys: BoundedState<()>,
     cooldowns: BoundedState<(i64, String, u64)>,
@@ -533,6 +535,13 @@ pub struct StreamEngine {
     dirty_buckets: BTreeSet<String>,
     anon_salt: String,
     anon_to_src: HashMap<String, String>,
+    /// P1-2: 윈도우 내 룰별 (src_ip, host) 그룹 크기 — 임계치 미달이면 detector 전체 재평가를 건너뛴다.
+    win_group_counts: Vec<HashMap<(String, String), u32>>,
+    /// P1-2: 윈도우 내 R03 대상 호스트별 매칭 수(교차 IP 분산 보조 집계용).
+    win_r03_host_counts: HashMap<String, u32>,
+    /// P1-2: 윈도우 내 단건·특수 룰 매칭 수 및 디셉션/클라우드 이벤트 수.
+    win_rule_hits: Vec<u32>,
+    win_special_events: u32,
     state_corrupted_recovered: bool,
 }
 
@@ -623,6 +632,12 @@ impl StreamEngine {
             generate_ephemeral_salt()
         };
 
+        // P1-1: --state-file 단독 사용 시 임시 솔트가 재시작마다 바뀌어 누적 복원이 끊긴다(사일런트 실패 방지 경고).
+        // 기본은 비영속 솔트를 유지한다(법무 RT-P3-04: 솔트 영속화는 명시적 opt-in).
+        if cfg.state_file.is_some() && !cfg.persist_anon_salt && cfg.anon_salt_env.is_none() {
+            salt_notices.push(STATE_FILE_ALONE_WARNING.to_string());
+        }
+
         let watermark = persistent.watermark;
         let alert_seq = persistent.alert_seq;
         let prev_bundle_hash = persistent.prev_bundle_hash.clone();
@@ -651,6 +666,10 @@ impl StreamEngine {
             anon_salt,
             anon_to_src: HashMap::new(),
             state_corrupted_recovered,
+            win_group_counts: Vec::new(),
+            win_r03_host_counts: HashMap::new(),
+            win_rule_hits: Vec::new(),
+            win_special_events: 0,
         };
         for n in &salt_notices {
             eprintln!("{}", n);
@@ -805,7 +824,7 @@ impl StreamEngine {
         if !skewed {
             // 워터마크가 크게 전진해 기존 dirty 윈도우 이벤트가 잘려나가기 전에 먼저 평가
             if self.window_dirty {
-                if let Some((front_t, _)) = self.window.front() {
+                if let Some((front_t, _, _)) = self.window.front() {
                     if et - *front_t > self.cfg.short_window_secs {
                         self.evaluate(now, sink);
                     }
@@ -861,7 +880,9 @@ impl StreamEngine {
         }
 
         if self.detector.is_relevant_event(&ev) {
-            self.window.push_back((et, ev));
+            let prepared = self.detector.prepare_stream_event(&ev);
+            self.win_account(&prepared, true);
+            self.window.push_back((et, ev, prepared));
             self.window_dirty = true;
             self.prune_window_fast();
             self.since_eval += 1;
@@ -871,12 +892,108 @@ impl StreamEngine {
         }
     }
 
+
+    /// P1-2: 룰 분류. 0=일반 임계치 그룹(src,host), 1=R03(그룹 + 대상 호스트 분산), 2=단건/특수(매칭 1건이라도 있으면 평가 필요)
+    fn rule_kind(rule: &crate::matcher::Rule, detector: &Detector) -> u8 {
+        if matches!(rule.id.as_str(), "R11" | "R18" | "R21" | "R08") {
+            return 2;
+        }
+        if let Some(tk) = rule.threshold_key.as_ref() {
+            if detector.threshold_of(tk).is_some() {
+                return if rule.id == "R03" { 1 } else { 0 };
+            }
+        }
+        2
+    }
+
+    fn win_account(&mut self, p: &crate::matcher::PreparedEvent, add: bool) {
+        let n = self.detector.rules_slice().len();
+        if self.win_group_counts.len() != n {
+            self.win_group_counts = (0..n).map(|_| HashMap::new()).collect();
+            self.win_rule_hits = vec![0; n];
+        }
+        let et = crate::matcher::field_str_pub(&p.ev, "event_type", "").trim().to_ascii_lowercase();
+        if matches!(et.as_str(), "deception_hit" | "cloud_api" | "cloudtrail") {
+            if add { self.win_special_events += 1; } else { self.win_special_events = self.win_special_events.saturating_sub(1); }
+        }
+        for idx in 0..n {
+            if !self.detector.prepared_matches_rule(p, idx) {
+                continue;
+            }
+            let rule = &self.detector.rules_slice()[idx];
+            let kind = Self::rule_kind(rule, &self.detector);
+            if kind == 2 {
+                if add { self.win_rule_hits[idx] += 1; } else { self.win_rule_hits[idx] = self.win_rule_hits[idx].saturating_sub(1); }
+                continue;
+            }
+            if kind == 1 {
+                let th = crate::matcher::target_host_of_pub(&p.ev);
+                if add {
+                    *self.win_r03_host_counts.entry(th).or_insert(0) += 1;
+                } else if let Some(c) = self.win_r03_host_counts.get_mut(&th) {
+                    *c = c.saturating_sub(1);
+                    if *c == 0 { self.win_r03_host_counts.remove(&th); }
+                }
+            }
+            let key = (crate::matcher::field_str_pub(&p.ev, "src_ip", "unknown"), crate::matcher::field_str_pub(&p.ev, "host", "unknown"));
+            let m = &mut self.win_group_counts[idx];
+            if add {
+                *m.entry(key).or_insert(0) += 1;
+            } else if let Some(c) = m.get_mut(&key) {
+                *c = c.saturating_sub(1);
+                if *c == 0 { m.remove(&key); }
+            }
+        }
+    }
+
+    /// P1-2: 현재 윈도우에서 detector 가 경보를 낼 가능성이 전혀 없으면 false.
+    fn window_may_alert(&self) -> bool {
+        if self.win_special_events > 0 {
+            return true;
+        }
+        let n = self.detector.rules_slice().len();
+        if self.win_group_counts.len() != n {
+            return true;
+        }
+        for idx in 0..n {
+            let rule = &self.detector.rules_slice()[idx];
+            let kind = Self::rule_kind(rule, &self.detector);
+            if kind == 2 {
+                if self.win_rule_hits[idx] > 0 {
+                    return true;
+                }
+                continue;
+            }
+            let min_count = rule.threshold_key.as_ref().and_then(|tk| self.detector.threshold_of(tk)).unwrap_or(0);
+            if min_count <= 1 {
+                if !self.win_group_counts[idx].is_empty() {
+                    return true;
+                }
+            } else if self.win_group_counts[idx].values().any(|&c| c as i64 >= min_count) {
+                return true;
+            }
+            if kind == 1 {
+                let mc = min_count.max(1);
+                if self.win_r03_host_counts.values().any(|&c| c as i64 >= mc) {
+                    return true;
+                }
+            }
+        }
+        false
+    }
+
+    fn win_pop_front(&mut self) {
+        if let Some((_, _, p)) = self.window.pop_front() {
+            self.win_account(&p, false);
+        }
+    }
+
     fn prune_window_fast(&mut self) {
         if let Some(w) = self.watermark {
             let cutoff = w - self.cfg.long_window_secs;
-            while let Some((t, _)) = self.window.front() {
+            while let Some((t, _, _)) = self.window.front() {
                 if *t < cutoff {
-                    self.window.pop_front();
+                    self.win_pop_front();
                 } else {
                     break;
                 }
@@ -884,7 +1001,7 @@ impl StreamEngine {
         }
         let cap = self.cfg.max_keys.min(RING_MAX_EVENTS);
         while self.window.len() > cap {
-            self.window.pop_front();
+            self.win_pop_front();
             self.stats.dropped += 1;
         }
     }
@@ -892,11 +1009,19 @@ impl StreamEngine {
     fn prune_window_full(&mut self) {
         if let Some(w) = self.watermark {
             let cutoff = w - self.cfg.long_window_secs;
-            self.window.retain(|(t, _)| *t >= cutoff);
+            let mut kept = VecDeque::with_capacity(self.window.len());
+            while let Some(item) = self.window.pop_front() {
+                if item.0 >= cutoff {
+                    kept.push_back(item);
+                } else {
+                    self.win_account(&item.2, false);
+                }
+            }
+            self.window = kept;
         }
         let cap = self.cfg.max_keys.min(RING_MAX_EVENTS);
         while self.window.len() > cap {
-            self.window.pop_front();
+            self.win_pop_front();
             self.stats.dropped += 1;
         }
     }
@@ -957,11 +1082,14 @@ impl StreamEngine {
         }
         self.window_dirty = false;
         self.prune_window_full();
-        let events: Vec<Json> = self.window.iter().map(|(_, e)| e.clone()).collect();
-        let mut alerts = if events.is_empty() {
+        let prepared: Vec<&crate::matcher::PreparedEvent> = self.window.iter().map(|(_, _, p)| p).collect();
+        let mut alerts = if prepared.is_empty() {
+            Vec::new()
+        } else if !self.window_may_alert() {
+            // P1-2: 어떤 룰도 임계치에 도달할 수 없으면 detector 결과는 빈 목록 — 전체 재평가 생략(결과 동일).
             Vec::new()
         } else {
-            match self.detector.evaluate_events(&events) {
+            match self.detector.evaluate_prepared(&prepared) {
                 Ok(a) => a,
                 Err(_) => return,
             }
@@ -1223,7 +1351,7 @@ impl StreamEngine {
     fn find_context_ids(&self, host: &str, src_ip: &str) -> (Option<String>, Option<String>) {
         let mut session_id: Option<String> = None;
         let mut event_id: Option<String> = None;
-        for (_, ev) in self.window.iter().rev() {
+        for (_, ev, _) in self.window.iter().rev() {
             let ev_host = field(ev, "host", "");
             let ev_src = field(ev, "src_ip", "");
             if (!host.is_empty() && ev_host == host) || (!src_ip.is_empty() && ev_src == src_ip) {
@@ -1344,7 +1472,7 @@ fn snapshot_bundle_id(host: &str, captured_at: i64, alert_id: &str) -> String {
         if has_gap {
             warnings.push("사건 구간에 log_gap 이 있어 evidence_level 을 '추정' 이하로 강등했습니다. 원본 로그 재수집·해시 검증 전 승격 불가.".into());
         }
-        let earliest = self.window.front().map(|(t, _)| *t).unwrap_or(e.event_time);
+        let earliest = self.window.front().map(|(t, _, _)| *t).unwrap_or(e.event_time);
         let bundle_root = if self.cfg.snapshot_dir.is_some() { self.prev_bundle_hash.clone() } else { String::new() };
         let doc = json::obj(vec![
             ("schema_version", Json::Str("artex.stream_to_leakledger.v1".into())),
@@ -1359,7 +1487,7 @@ fn snapshot_bundle_id(host: &str, captured_at: i64, alert_id: &str) -> String {
                 json::obj(vec![
                     ("earliest_compromise_at_utc", Json::Str(format_utc(earliest))),
                     ("alert_triggered_at_utc", Json::Str(format_utc(e.captured_at))),
-                    ("snapshot_window_start_utc", Json::Str(format_utc(self.window.iter().map(|(t, _)| *t).min().unwrap_or(earliest)))),
+                    ("snapshot_window_start_utc", Json::Str(format_utc(self.window.iter().map(|(t, _, _)| *t).min().unwrap_or(earliest)))),
                     ("snapshot_window_end_utc", Json::Str(format_utc(e.captured_at))),
                 ]),
             ),
@@ -2331,7 +2459,7 @@ pub fn run_listen(addr: &str, engine: StreamEngine, auth: HttpAuth, out: Box<dyn
 
 // ───────────────────────────── CLI ─────────────────────────────
 
-pub const STREAM_USAGE: &str = "  artex-log-matcher stream --rules <dir> (--stdin | --listen 127.0.0.1:PORT)\n      note: --listen 은 평문 HTTP·루프백(127.0.0.1/localhost/::1) 전용(비루프백은 fail-closed 종료). TLS/mTLS 종단은 Python 'artex_shield serve' 또는 앞단 리버스 프록시에서 수행. HMAC 헤더: X-Timestamp/X-Signature-256(하위 호환 X-Artex-*), 선택 X-Nonce, 리플레이 409, Per-IP 레이트 리밋 429, 동시 연결 상한 64. [--thresholds <yaml>] [--out <jsonl>]\n      [--token <bearer>] [--hmac-secret <secret>] [--trusted-input] [--max-keys <N>] [--max-line-bytes <N>]\n      [--max-future-skew-secs <N>] [--short-window-secs <N>] [--long-window-secs <N>]\n      [--critical-cooldown-secs <N>] [--high-cooldown-secs <N>] [--eval-every <N>]\n      [--snapshot-dir <dir>] [--leakledger-dir <dir>] [--state-file <path>] [--max-state-bytes <N>]\n      [--persist-anon-salt] [--anon-salt-env <VAR>] [--summary]\n";
+pub const STREAM_USAGE: &str = "  artex-log-matcher stream --rules <dir> (--stdin | --listen 127.0.0.1:PORT)\n      note: --listen 은 평문 HTTP·루프백(127.0.0.1/localhost/::1) 전용(비루프백은 fail-closed 종료). TLS/mTLS 종단은 Python 'artex_shield serve' 또는 앞단 리버스 프록시에서 수행. HMAC 헤더: X-Timestamp/X-Signature-256(하위 호환 X-Artex-*), 선택 X-Nonce, 리플레이 409, Per-IP 레이트 리밋 429, 동시 연결 상한 64. [--thresholds <yaml>] [--out <jsonl>]\n      [--token <bearer>] [--hmac-secret <secret>] [--trusted-input] [--max-keys <N>] [--max-line-bytes <N>]\n      [--max-future-skew-secs <N>] [--short-window-secs <N>] [--long-window-secs <N>]\n      [--critical-cooldown-secs <N>] [--high-cooldown-secs <N>] [--eval-every <N>]\n      [--snapshot-dir <dir>] [--leakledger-dir <dir>] [--state-file <path>] [--max-state-bytes <N>]\n      [--persist-anon-salt] [--anon-salt-env <VAR>] [--summary]\n      note: --state-file 단독 사용 시 재시작마다 임시 솔트가 바뀌어 동일 출발지 누적 복원이 이어지지 않습니다. 재시작 연속성이 필요하면 --anon-salt-env(권장) 또는 --persist-anon-salt(분리 .salt 0600·3일 순환)를 함께 지정하세요.\n";
 
 pub fn run_stream_cli(rest: &[String]) -> Result<(), String> {
     let mut cfg = StreamConfig::default();

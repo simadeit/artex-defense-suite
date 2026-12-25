@@ -957,12 +957,29 @@ def create_ingest_server(
     mtls_ca: Path | str | None = None,
     mtls_allowed_cn: list[str] | tuple[str, ...] | None = None,
     mtls_allowed_san: list[str] | tuple[str, ...] | None = None,
+    mtls_allow_any_client_cert: bool = False,
 ) -> ThreadingHTTPServer:
     """127.0.0.1 루프백 전용 HTTP/HTTPS(mTLS opt-in) 수신 및 실시간 SSE 대시보드 서버를 생성한다."""
     allowed_cn = tuple(mtls_allowed_cn or ()) or tuple(state.mtls_allowed_cn)
     allowed_san = tuple(mtls_allowed_san or ()) or tuple(state.mtls_allowed_san)
+    allowed_cn = tuple(v for v in (str(x).strip() for x in allowed_cn) if v)
+    allowed_san = tuple(v for v in (str(x).strip() for x in allowed_san) if v)
     if (allowed_cn or allowed_san) and not mtls_ca:
         raise ValueError("--mtls-allowed-cn/--mtls-allowed-san 은 --mtls-ca 와 함께 지정해야 합니다(fail-closed).")
+    if mtls_allow_any_client_cert and not mtls_ca:
+        raise ValueError("--mtls-allow-any-client-cert 는 --mtls-ca 와 함께 지정해야 합니다(fail-closed).")
+    # mTLS fail-closed: --mtls-ca 지정 시 CN/SAN 허용목록(공백·빈 값 제외) 중 하나 이상이 기본 필수.
+    if mtls_ca and not (allowed_cn or allowed_san):
+        if not mtls_allow_any_client_cert:
+            raise ValueError(
+                "--mtls-ca 지정 시 --mtls-allowed-cn 또는 --mtls-allowed-san 중 하나 이상이 필요합니다(fail-closed). "
+                "신뢰 CA가 발급한 모든 클라이언트 인증서를 허용하려면 --mtls-allow-any-client-cert 를 명시하세요."
+            )
+        print(
+            "[경고][mtls] --mtls-allow-any-client-cert 활성화: 신뢰 CA가 발급한 모든 클라이언트 인증서를 CN/SAN 제한 없이 허용합니다.",
+            file=sys.stderr,
+            flush=True,
+        )
     if host not in LOOPBACK_HOSTS:
         raise ValueError(f"보안 정책 위반: 루프백 주소(127.0.0.1/localhost/::1)만 바인딩할 수 있습니다 (요청: {host!r})")
 

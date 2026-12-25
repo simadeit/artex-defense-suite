@@ -126,6 +126,8 @@ def test_rt_p3_05_mtls_enforces_client_cert(tmp_path: Path) -> None:
         tls_cert=certs["srv_crt"],
         tls_key=certs["srv_key"],
         mtls_ca=certs["ca_crt"],
+        # mTLS fail-closed 기본 정책: --mtls-ca 사용 시 CN 허용목록 필수.
+        mtls_allowed_cn=["collector.lab.internal"],
     )
     port = srv.server_address[1]
     th = threading.Thread(target=srv.serve_forever, daemon=True)
