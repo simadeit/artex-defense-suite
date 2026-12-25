@@ -2,6 +2,10 @@
 
 <img src="docs/assets/hero-banner.svg" alt="ARTEX Defense Suite — 유출장부(LeakLedger) · ARTEX Shield" width="100%"/>
 
+<img src="docs/assets/demo-15s.gif" alt="ARTEX Shield 15초 데모 — 60초 --network=none 단발 진단, 0건 상태 라이브 하트비트, 샘플 공격 체인 체험 DEMO, R19 행 클릭 시 우측 DFIR Inspector 공격 체인 그래프, A4 1장 건강검진 리포트와 익명화 Diff 미리보기" width="100%"/>
+
+<sub>15초 데모(합성 DEMO 데이터 · 로컬 127.0.0.1 실행 화면): 단발 진단 실행 → 경보 0건 상태 라이브 하트비트(<code>외부 전송 0B</code>) → <code>[샘플 공격 체인 체험]</code> → <code>R19</code> 행 클릭 → DFIR Inspector 공격 체인 그래프 → A4 1장 건강검진 리포트</sub>
+
 [![CI](https://img.shields.io/github/actions/workflow/status/simadeit/artex-defense-suite/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/simadeit/artex-defense-suite/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/simadeit/artex-defense-suite?style=flat-square&label=Release&color=0ea5e9)](https://github.com/simadeit/artex-defense-suite/releases/latest) ![Rust](https://img.shields.io/badge/Rust-Zero--Dep-f97316?style=flat-square&logo=rust&logoColor=white) ![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab?style=flat-square&logo=python&logoColor=white) [![License](https://img.shields.io/badge/License-Apache--2.0-22c55e?style=flat-square)](LICENSE) ![Local](https://img.shields.io/badge/100%25%20Local-127.0.0.1-6366f1?style=flat-square) ![HITL](https://img.shields.io/badge/HITL-Enforced-ef4444?style=flat-square)
 
 **공격이 AI로 자동화되는 만큼, 방어도 기업이든 개인이든 누구나 자동화할 수 있도록.**
@@ -30,6 +34,18 @@ docker run --rm --network=none --read-only --cap-drop=ALL -v "$(pwd)/logs:/data/
 ```
 - **14일 Shadow Mode 대시보드:** `docker compose up -d` → `http://127.0.0.1:8787` (경보 0건이어도 `[샘플 공격 체인 체험]` 1-클릭 지원 · [Docker Quickstart](./docs/QUICKSTART_DOCKER.md))
 - **완전 철수 (흔적 0 삭제):** `docker compose down -v`
+
+### 신뢰 배지 · 첫 5분 온보딩 화면
+
+<img src="docs/assets/dashboard-trust-badge.png" alt="ARTEX Shield 대시보드 — 상단 127.0.0.1 ONLY · READ-ONLY · ZERO OUTBOUND · HITL ENFORCED 배지, 라이브 하트비트(외부 전송 0B), DEMO MODE에서 R19·CORR-G04·log_gap 경보와 CTO 평문 1줄 번역" width="100%"/>
+
+<sub>DEMO 모드 화면(내장 합성 데이터): 상단 고정 신뢰 배지는 README 문구와 1:1로 같고, 경보 0건이어도 라이브 하트비트가 <code>정상 감시 중 · 외부 전송 0B</code>를 표시합니다. <code>[샘플 공격 체인 체험]</code>을 누르면 <code>R19</code>·<code>CORR-G04</code>·<code>log_gap</code>이 로드되고, 보안 코드마다 CTO 평문 1줄 번역과 확인 권장 사항이 함께 표시됩니다. 이 이미지는 상단(배지·DEMO 배너·탐지 경보 표)과 하단(평문 번역·권장 점검·완전 철수 안내)의 실제 캡처 2장을 이어 붙인 것입니다.</sub>
+
+### 14일 뒤 받는 A4 1장 건강검진 리포트 (샘플)
+
+<img src="docs/assets/sample-health-report.png" alt="ARTEX Shield A4 1장 보안 건강검진 리포트 샘플 — 외부 전송 0B · 프로덕션 영향 0건, KPI 3칸(log_gap 비율 포함), CTO 평문 3줄 체크리스트, 익명화 Diff 미리보기, 면책 1줄" width="100%"/>
+
+<sub>자사 익명 마스킹 샘플 로그 2,000줄로 <code>audit-once</code>를 실행해 생성한 리포트입니다. 상단 <code>외부 전송 0B · 프로덕션 영향 0건</code> 스탬프, KPI 3칸(탐지 이상 징후 · 로그 사각지대 <code>log_gap</code> 비율 · 확인 필요/오탐 후보), CTO 평문 3줄 체크리스트, 공유 전 <code>익명화 Diff 미리보기</code>(<code>평문 IP 0건 검증 PASS</code>), 하단 면책 1줄이 한 장에 담깁니다.</sub>
 
 ---
 

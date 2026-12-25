@@ -219,7 +219,7 @@ _SHADOW_LIVE_WIDGET = """
       if(rRes.ok){
         var r = await rRes.json();
         var rcpt = r.evidence_receipt || {};
-        var items = r.items || [];
+        var items = r.items || r.triage_items || [];
         var box = document.getElementById('shadow-receipts-box');
         if(items.length === 0){
           box.innerHTML = 'HIGH/CRITICAL/CORR-* 대상 경보가 없습니다. (Receipt <code>' + esc(rcpt.receipt_id || '-') + '</code> · 평문 IP 위반 ' + esc(rcpt.plaintext_ip_count || 0) + '건)';
@@ -237,10 +237,33 @@ _SHADOW_LIVE_WIDGET = """
       document.getElementById('shadow-live-updated').textContent = '최근 갱신: ' + new Date().toLocaleTimeString();
     }catch(_e){}
   }
+  async function refreshMainTable(){
+    // DEMO 토글 시 상단 '탐지 경보' 표(행 클릭 → 우측 DFIR Inspector)도 같은 모드로 다시 불러온다.
+    try{
+      var res = await fetch('/api/report' + (demoMode ? '?demo=1' : ''));
+      if(!res.ok) return;
+      var d = await res.json();
+      var emptyEl = document.getElementById('empty');
+      var alerts = (d && d.alerts) ? d.alerts.slice() : [];
+      if(!d || (!d.available && alerts.length === 0)){
+        if(emptyEl) emptyEl.hidden = false;
+        ALERTS = [];
+        document.getElementById('c-alerts').textContent = '-';
+        setCritKpi(0);
+        renderFilters(); renderAlerts();
+        return;
+      }
+      if(emptyEl) emptyEl.hidden = true;
+      ALERTS = alerts.map(function(a,i){return {a:a,i:i};}).sort(function(x,y){return rank(x.a)-rank(y.a)||x.i-y.i;}).map(function(x){return x.a;}).slice(0,MAX_ROWS);
+      document.getElementById('c-alerts').textContent = String(alerts.length);
+      setCritKpi(alerts.filter(function(a){return lvl(a)==='critical';}).length);
+      renderFilters(); renderAlerts();
+    }catch(_e){}
+  }
   var tBtn = document.getElementById('demo-toggle-btn');
-  if(tBtn){ tBtn.addEventListener('click', function(){ demoMode = !demoMode; updateDemoChrome(); refreshShadow(); }); }
+  if(tBtn){ tBtn.addEventListener('click', function(){ demoMode = !demoMode; updateDemoChrome(); refreshShadow(); refreshMainTable(); }); }
   var eBtn = document.getElementById('demo-exit-btn');
-  if(eBtn){ eBtn.addEventListener('click', function(){ demoMode = false; updateDemoChrome(); refreshShadow(); }); }
+  if(eBtn){ eBtn.addEventListener('click', function(){ demoMode = false; updateDemoChrome(); refreshShadow(); refreshMainTable(); }); }
   updateDemoChrome();
   refreshShadow();
   setInterval(refreshShadow, 5000);
@@ -542,6 +565,10 @@ def make_shadow_dashboard_server(
                 if demo or (alerts_path is not None and alerts_path.exists()):
                     live_alerts = list(DEMO_SYNTHETIC_ALERTS) if demo else _read_alerts_live(alerts_path, None)
                     rep = dict(rep)
+                    if demo:
+                        # DEMO 합성 체인은 리포트 파일이 없어도 탐지 경보 표·DFIR Inspector에 표시한다.
+                        rep["available"] = True
+                        rep["demo_mode"] = True
                     rep["alerts"] = [
                         {
                             "alert_id": mask_sensitive_text(str(a.get("alert_id") or f"al-{idx+1}")),
