@@ -442,7 +442,7 @@ class AuditdStreamParser:
         if line.startswith("{"):
             try:
                 rec = json.loads(line)
-            except json.JSONDecodeError:
+            except (json.JSONDecodeError, RecursionError, ValueError, TypeError):
                 return [], False
             if not isinstance(rec, dict):
                 return [], False
@@ -686,20 +686,60 @@ class StreamNormalizer:
         self.ignored_count = 0
         self.parse_errors = 0
         self.stderr_reclassified = 0
+        self.oversized_lines = 0
+        self.unrecognized_falco = 0
+        self.unrecognized_auditd = 0
+        self.unrecognized_railway = 0
+        self.unrecognized_other = 0
+        self.max_line_bytes = 65_536
+
+    def schema_warnings(self) -> list[str]:
+        out: list[str] = []
+        if self.unrecognized_falco > 0:
+            out.append(
+                f"미정규화 Falco 원본 이벤트 {self.unrecognized_falco}건 감지: --preset falco 사용을 권장합니다."
+            )
+        if self.unrecognized_auditd > 0:
+            out.append(
+                f"미정규화 Linux auditd 원본 라인 {self.unrecognized_auditd}건 감지: --preset auditd 사용을 권장합니다."
+            )
+        if self.unrecognized_railway > 0:
+            out.append(
+                f"미정규화 Railway 원본 이벤트 {self.unrecognized_railway}건 감지: --preset railway 사용을 권장합니다."
+            )
+        non_auditd_err = max(0, self.parse_errors - self.unrecognized_auditd)
+        if self.unrecognized_other > 0 or non_auditd_err > 0 or self.oversized_lines > 0:
+            out.append(
+                f"비정규/손상 스키마 입력 감지(미분류 event_type 누락 {self.unrecognized_other}건, "
+                f"파싱 오류 {non_auditd_err}건, 크기 초과 {self.oversized_lines}건): 안전 건너뜀."
+            )
+        return out
 
     def feed_line(self, raw_line: str) -> list[dict[str, Any]]:
+        if not isinstance(raw_line, str):
+            self.parse_errors += 1
+            return []
         line = raw_line.strip()
         if not line:
             return []
+        if len(line.encode("utf-8", errors="replace")) > self.max_line_bytes:
+            self.oversized_lines += 1
+            return []
         if self.preset == "auditd":
-            out, ok = self._auditd.feed_line(line)
+            try:
+                out, ok = self._auditd.feed_line(line)
+            except (RecursionError, ValueError, TypeError):
+                self.parse_errors += 1
+                return []
             if not ok:
                 self.parse_errors += 1
             return self._filter(out)
 
         try:
             parsed = json.loads(line)
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, RecursionError, ValueError, TypeError):
+            if "type=" in line and "msg=audit(" in line:
+                self.unrecognized_auditd += 1
             self.parse_errors += 1
             return []
 
@@ -709,16 +749,32 @@ class StreamNormalizer:
             if not isinstance(rec, dict):
                 self.parse_errors += 1
                 continue
-            if self.preset == "falco":
-                ev = normalize_falco_record(rec, host_override=self.host_override)
-            elif self.preset == "railway":
-                ev = normalize_railway_record(rec, host_override=self.host_override)
-                if ev and ev.get("stream_level") == "error" and ev.get("level") in ("info", "debug"):
-                    self.stderr_reclassified += 1
-            else:
-                ev = normalize_event_for_ingest(rec)
-                if self.host_override and not ev.get("host"):
-                    ev["host"] = self.host_override
+            try:
+                if self.preset == "falco":
+                    ev = normalize_falco_record(rec, host_override=self.host_override)
+                elif self.preset == "railway":
+                    ev = normalize_railway_record(rec, host_override=self.host_override)
+                    if ev and ev.get("stream_level") == "error" and ev.get("level") in ("info", "debug"):
+                        self.stderr_reclassified += 1
+                else:
+                    if "event_type" not in rec:
+                        if "output_fields" in rec and ("rule" in rec or "priority" in rec):
+                            self.unrecognized_falco += 1
+                        elif (
+                            "httpStatus" in rec
+                            or "http_status" in rec
+                            or (("requestId" in rec or "request_id" in rec) and "path" in rec)
+                            or (("deploymentId" in rec or "deployment_id" in rec) and "message" in rec)
+                        ):
+                            self.unrecognized_railway += 1
+                        else:
+                            self.unrecognized_other += 1
+                    ev = normalize_event_for_ingest(rec)
+                    if self.host_override and not ev.get("host"):
+                        ev["host"] = self.host_override
+            except (RecursionError, ValueError, TypeError, AttributeError):
+                self.parse_errors += 1
+                continue
             if ev is None:
                 self.parse_errors += 1
                 continue

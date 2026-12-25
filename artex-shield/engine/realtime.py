@@ -13,11 +13,13 @@ import hmac
 import json
 import os
 import queue
+import socket
+import ssl
 import subprocess
 import sys
 import threading
 import time
-from collections import deque
+from collections import OrderedDict, deque
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -27,7 +29,7 @@ from urllib.parse import urlparse
 
 from .detector import SigmaDetector
 from .parsers import FALCO_TRADEMARK_NOTICE, StreamNormalizer
-from .webhook import HITL_NOTICE, format_masked_webhook_payload, redact_sensitive, send_masked_webhook
+from .webhook import HITL_NOTICE, format_masked_webhook_payload, mask_ip_24, redact_sensitive, send_masked_webhook
 
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1"})
 MAX_LINE_BYTES = 65_536
@@ -426,6 +428,148 @@ def build_startup_banner(
     return "\n".join(lines)
 
 
+def enrich_alert_contract(
+    alert: dict[str, Any],
+    *,
+    mask_pii: bool = True,
+    bundle_id: str | None = None,
+    chain_head_hash: str | None = None,
+) -> dict[str, Any]:
+    """블루↔DFIR 공통 경보 키 계약 v1 필드를 하위 호환을 유지하며 보강한다."""
+    doc = dict(alert)
+    sev = str(doc.get("severity") or doc.get("level") or "medium").lower()
+    doc["severity"] = sev
+    doc["level"] = sev
+    raw_ip = str(doc.get("src_ip_anon") or doc.get("masked_ip") or doc.get("src_ip") or "unknown")
+    src_ip_anon = mask_ip_24(raw_ip, mask_pii=True)
+    doc["src_ip_anon"] = src_ip_anon
+    ts_utc = str(doc.get("timestamp_utc") or doc.get("timestamp") or doc.get("emitted_at_utc") or "")
+    doc["timestamp_utc"] = ts_utc
+    if not doc.get("dedup_key"):
+        rule_id = str(doc.get("rule_id") or "UNKNOWN")
+        host = str(doc.get("host") or doc.get("target_host") or "unknown")
+        tkey = _target_key_for_alert(str(doc.get("evidence_summary") or ""))
+        doc["dedup_key"] = f"{rule_id}|{host}|{src_ip_anon}|{tkey}"
+    hitl = bool(doc.get("requires_hitl", doc.get("hitl_required", True)))
+    doc["requires_hitl"] = hitl
+    doc["hitl_required"] = True if sev in ("high", "critical") else hitl
+    if "bundle_id" not in doc or (doc["bundle_id"] is None and bundle_id is not None):
+        doc["bundle_id"] = bundle_id
+    if "chain_head_hash" not in doc or (doc["chain_head_hash"] is None and chain_head_hash is not None):
+        doc["chain_head_hash"] = chain_head_hash
+    doc.setdefault("session_id", None)
+    doc.setdefault("event_id", None)
+    return doc
+
+
+class ReplayNonceCache:
+    """유한 크기 TTL Nonce/서명 캐시 (HMAC 리플레이 방지, 메모리 상한 보장)."""
+
+    def __init__(self, max_entries: int = 10_000, ttl_secs: int = HMAC_REPLAY_WINDOW_SECS * 2) -> None:
+        self.max_entries = max(16, int(max_entries))
+        self.ttl_secs = max(60, int(ttl_secs))
+        self._entries: OrderedDict[str, float] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def check_and_record(self, key: str, now_epoch: float | None = None) -> bool:
+        """최초 수신이면 기록 후 True, 이미 본 키(리플레이)면 False 를 반환한다."""
+        now = time.time() if now_epoch is None else float(now_epoch)
+        cutoff = now - self.ttl_secs
+        with self._lock:
+            while self._entries:
+                first_k, first_ts = next(iter(self._entries.items()))
+                if first_ts < cutoff:
+                    self._entries.pop(first_k, None)
+                else:
+                    break
+            if key in self._entries:
+                return False
+            while len(self._entries) >= self.max_entries:
+                self._entries.popitem(last=False)
+            self._entries[key] = now
+            return True
+
+
+class PerIpRateLimiter:
+    """유한 IP 테이블 기반 Per-IP 토큰 버킷 레이트 리미터."""
+
+    def __init__(
+        self,
+        rate_per_sec: float = 100.0,
+        burst: int = 200,
+        max_ips: int = 4096,
+    ) -> None:
+        self.rate_per_sec = max(0.1, float(rate_per_sec))
+        self.burst = max(1, int(burst))
+        self.max_ips = max(16, int(max_ips))
+        self._buckets: OrderedDict[str, tuple[float, float]] = OrderedDict()
+        self._lock = threading.Lock()
+
+    def allow(self, client_ip: str, now_mono: float | None = None) -> bool:
+        now = time.monotonic() if now_mono is None else float(now_mono)
+        ip_key = str(client_ip or "unknown")[:64]
+        with self._lock:
+            prev = self._buckets.get(ip_key)
+            if prev is None:
+                while len(self._buckets) >= self.max_ips:
+                    self._buckets.popitem(last=False)
+                tokens = float(self.burst)
+            else:
+                prev_tokens, prev_ts = prev
+                elapsed = max(0.0, now - prev_ts)
+                tokens = min(float(self.burst), prev_tokens + elapsed * self.rate_per_sec)
+                self._buckets.move_to_end(ip_key)
+            if tokens < 1.0:
+                self._buckets[ip_key] = (tokens, now)
+                return False
+            self._buckets[ip_key] = (tokens - 1.0, now)
+            return True
+
+
+def _verify_auth_detailed(
+    headers: Any,
+    body: bytes,
+    *,
+    bearer_token: str | None,
+    hmac_secret: str | None,
+    now_epoch: int | None = None,
+    nonce_cache: ReplayNonceCache | None = None,
+) -> tuple[bool, str, int]:
+    if bearer_token:
+        auth = headers.get("Authorization", "")
+        expected = f"Bearer {bearer_token}"
+        if not hmac.compare_digest(auth, expected):
+            return False, "invalid or missing Bearer token", 401
+    if hmac_secret:
+        sig = headers.get("X-Artex-Signature", "")
+        ts_raw = headers.get("X-Artex-Timestamp", "")
+        nonce = headers.get("X-Artex-Nonce", "")
+        if not sig or not ts_raw:
+            return False, "missing HMAC headers", 401
+        try:
+            ts_val = int(ts_raw)
+        except ValueError:
+            return False, "invalid X-Artex-Timestamp", 401
+        now = int(time.time()) if now_epoch is None else now_epoch
+        if abs(now - ts_val) > HMAC_REPLAY_WINDOW_SECS:
+            return False, "HMAC timestamp outside replay window", 401
+        provided = sig[7:] if sig.startswith("sha256=") else sig
+        if nonce:
+            if len(nonce) > 128 or not all(0x21 <= ord(c) <= 0x7E for c in nonce):
+                return False, "invalid X-Artex-Nonce", 401
+            msg = ts_raw.encode("utf-8") + b"." + nonce.encode("utf-8") + b"." + body
+            replay_key = f"nonce:{nonce}"
+        else:
+            msg = ts_raw.encode("utf-8") + b"." + body
+            replay_key = f"sig:{ts_raw}:{provided.lower()}"
+        expected_hex = hmac.new(hmac_secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
+        if not hmac.compare_digest(provided.lower(), expected_hex.lower()):
+            return False, "invalid HMAC signature", 401
+        if nonce_cache is not None and not nonce_cache.check_and_record(replay_key, now_epoch=now):
+            return False, "HMAC replay detected", 409
+    return True, "ok", 200
+
+
 def _verify_auth(
     headers: Any,
     body: bytes,
@@ -433,30 +577,17 @@ def _verify_auth(
     bearer_token: str | None,
     hmac_secret: str | None,
     now_epoch: int | None = None,
+    nonce_cache: ReplayNonceCache | None = None,
 ) -> tuple[bool, str]:
-    if bearer_token:
-        auth = headers.get("Authorization", "")
-        expected = f"Bearer {bearer_token}"
-        if not hmac.compare_digest(auth, expected):
-            return False, "invalid or missing Bearer token"
-    if hmac_secret:
-        sig = headers.get("X-Artex-Signature", "")
-        ts_raw = headers.get("X-Artex-Timestamp", "")
-        if not sig or not ts_raw:
-            return False, "missing HMAC headers"
-        try:
-            ts_val = int(ts_raw)
-        except ValueError:
-            return False, "invalid X-Artex-Timestamp"
-        now = int(time.time()) if now_epoch is None else now_epoch
-        if abs(now - ts_val) > HMAC_REPLAY_WINDOW_SECS:
-            return False, "HMAC timestamp outside replay window"
-        provided = sig[7:] if sig.startswith("sha256=") else sig
-        msg = ts_raw.encode("utf-8") + b"." + body
-        expected_hex = hmac.new(hmac_secret.encode("utf-8"), msg, hashlib.sha256).hexdigest()
-        if not hmac.compare_digest(provided.lower(), expected_hex.lower()):
-            return False, "invalid HMAC signature"
-    return True, "ok"
+    ok, reason, _ = _verify_auth_detailed(
+        headers,
+        body,
+        bearer_token=bearer_token,
+        hmac_secret=hmac_secret,
+        now_epoch=now_epoch,
+        nonce_cache=nonce_cache,
+    )
+    return ok, reason
 
 
 def _split_ingest_body(body: bytes) -> tuple[list[str], int]:
@@ -477,7 +608,7 @@ def _split_ingest_body(body: bytes) -> tuple[list[str], int]:
                     else:
                         lines.append(s)
                 return lines, dropped
-        except json.JSONDecodeError:
+        except (json.JSONDecodeError, RecursionError, ValueError, TypeError):
             pass
     lines = []
     dropped = 0
@@ -519,22 +650,34 @@ class IngestServerState:
     mask_pii: bool = True
     webhook_url: str | None = None
     out_path: Path | None = None
+    max_body_bytes: int = MAX_BODY_BYTES
+    request_timeout_sec: float = 10.0
+    rate_limit_rps: float = 100.0
+    rate_limit_burst: int = 200
     lock: threading.Lock = field(default_factory=threading.Lock)
     ingested: int = 0
     dropped: int = 0
     alerts_total: int = 0
     webhooks_sent: int = 0
+    rate_limited: int = 0
+    replay_rejected: int = 0
     last_event_at: str | None = None
     recent_alerts: list[dict[str, Any]] = field(default_factory=list)
     event_timestamps: deque[float] = field(default_factory=lambda: deque(maxlen=10_000))
     _sse_subscribers: list[queue.Queue[tuple[str, dict[str, Any]]]] = field(default_factory=list)
     shutdown_event: threading.Event = field(default_factory=threading.Event)
+    nonce_cache: ReplayNonceCache = field(default_factory=ReplayNonceCache)
+    rate_limiter: PerIpRateLimiter = field(init=False)
     normalizer: StreamNormalizer = field(init=False)
     evaluator: LocalStreamEvaluator = field(init=False)
 
     def __post_init__(self) -> None:
         self.normalizer = StreamNormalizer(preset=self.preset, ignore_paths=self.ignore_paths)
         self.evaluator = LocalStreamEvaluator(self.rules_dir, self.thresholds_path)
+        self.rate_limiter = PerIpRateLimiter(
+            rate_per_sec=self.rate_limit_rps,
+            burst=self.rate_limit_burst,
+        )
 
     def _compute_eps_locked(self, now_mono: float) -> float:
         cutoff = now_mono - 10.0
@@ -558,6 +701,9 @@ class IngestServerState:
             "last_event_at": self.last_event_at,
             "webhook_enabled": bool(self.webhook_url and not self.dry_run),
             "mask_pii": self.mask_pii,
+            "rate_limited": self.rate_limited,
+            "replay_rejected": self.replay_rejected,
+            "schema_warnings": self.normalizer.schema_warnings(),
         }
 
     def snapshot_doc(self) -> dict[str, Any]:
@@ -616,7 +762,11 @@ class IngestServerState:
             max_len=160,
         )
         doc["requires_hitl"] = bool(alert.get("requires_hitl", True))
-        return doc
+        if alert.get("session_id") is not None:
+            doc["session_id"] = alert.get("session_id")
+        if alert.get("event_id") is not None:
+            doc["event_id"] = alert.get("event_id")
+        return enrich_alert_contract(doc, mask_pii=self.mask_pii)
 
     def process_lines(self, lines: list[str], dropped_oversized: int) -> tuple[int, int, int]:
         with self.lock:
@@ -664,20 +814,44 @@ class IngestServerState:
             return len(norm_events), dropped_oversized, len(new_alerts)
 
 
+def _build_tls_context(
+    tls_cert: Path | str | None,
+    tls_key: Path | str | None,
+    mtls_ca: Path | str | None,
+) -> ssl.SSLContext | None:
+    if not tls_cert and not tls_key and not mtls_ca:
+        return None
+    if not tls_cert or not tls_key:
+        raise ValueError("TLS/mTLS 사용 시 --tls-cert 와 --tls-key 를 모두 지정해야 합니다.")
+    ctx = ssl.SSLContext(ssl.PROTOCOL_TLS_SERVER)
+    ctx.minimum_version = ssl.TLSVersion.TLSv1_2
+    ctx.load_cert_chain(certfile=str(tls_cert), keyfile=str(tls_key))
+    if mtls_ca:
+        ctx.verify_mode = ssl.CERT_REQUIRED
+        ctx.load_verify_locations(cafile=str(mtls_ca))
+    return ctx
+
+
 def create_ingest_server(
     host: str,
     port: int,
     state: IngestServerState,
+    *,
+    tls_cert: Path | str | None = None,
+    tls_key: Path | str | None = None,
+    mtls_ca: Path | str | None = None,
 ) -> ThreadingHTTPServer:
-    """127.0.0.1 루프백 전용 HTTP 수신 및 실시간 SSE 대시보드 서버를 생성한다."""
+    """127.0.0.1 루프백 전용 HTTP/HTTPS(mTLS opt-in) 수신 및 실시간 SSE 대시보드 서버를 생성한다."""
     if host not in LOOPBACK_HOSTS:
         raise ValueError(f"보안 정책 위반: 루프백 주소(127.0.0.1/localhost/::1)만 바인딩할 수 있습니다 (요청: {host!r})")
 
+    ssl_context = _build_tls_context(tls_cert, tls_key, mtls_ca)
     dashboard_html, sec_headers = _load_dashboard_assets()
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "ARTEXShield"
         sys_version = ""
+        timeout = max(0.5, float(state.request_timeout_sec))
 
         def log_message(self, format: str, *args: Any) -> None:
             return
@@ -746,31 +920,81 @@ def create_ingest_server(
                 return
             self._send_json(404, {"error": "not found"})
 
+        def _send_json_with_headers(self, code: int, doc: dict[str, Any], extra_headers: dict[str, str] | None = None) -> None:
+            raw = json.dumps(doc, ensure_ascii=False).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json; charset=utf-8")
+            self.send_header("Content-Length", str(len(raw)))
+            for k, v in sec_headers.items():
+                self.send_header(k, v)
+            if extra_headers:
+                for k, v in extra_headers.items():
+                    self.send_header(k, v)
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _read_exact_bounded(self, length: int) -> bytes:
+            chunks: list[bytes] = []
+            remaining = length
+            while remaining > 0:
+                chunk = self.rfile.read(min(remaining, 65_536))
+                if not chunk:
+                    raise TimeoutError("incomplete request body")
+                chunks.append(chunk)
+                remaining -= len(chunk)
+            return b"".join(chunks)
+
         def do_POST(self) -> None:  # noqa: N802
             path = urlparse(self.path).path
             if path != "/ingest":
                 self._send_json(404, {"error": "not found"})
+                return
+            client_ip = self.client_address[0] if self.client_address else "unknown"
+            if not state.rate_limiter.allow(client_ip):
+                with state.lock:
+                    state.rate_limited += 1
+                self._send_json_with_headers(
+                    429,
+                    {"error": "rate limit exceeded"},
+                    extra_headers={"Retry-After": "1"},
+                )
                 return
             try:
                 length = int(self.headers.get("Content-Length", "0"))
             except ValueError:
                 self._send_json(400, {"error": "invalid Content-Length"})
                 return
-            if length < 0 or length > MAX_BODY_BYTES:
+            if length < 0 or length > state.max_body_bytes:
                 self._send_json(413, {"error": "payload too large"})
                 return
-            body = self.rfile.read(length) if length > 0 else b""
-            ok, reason = _verify_auth(
+            try:
+                body = self._read_exact_bounded(length) if length > 0 else b""
+            except (TimeoutError, socket.timeout):
+                self.close_connection = True
+                try:
+                    self._send_json(408, {"error": "request timeout"})
+                except OSError:
+                    pass
+                return
+            ok, reason, status_code = _verify_auth_detailed(
                 self.headers,
                 body,
                 bearer_token=state.bearer_token,
                 hmac_secret=state.hmac_secret,
+                nonce_cache=state.nonce_cache,
             )
             if not ok:
-                self._send_json(401, {"error": reason})
+                if status_code == 409:
+                    with state.lock:
+                        state.replay_rejected += 1
+                self._send_json(status_code, {"error": reason})
                 return
             lines, dropped_oversized = _split_ingest_body(body)
             ingested, dropped, alert_cnt = state.process_lines(lines, dropped_oversized)
+            warns = state.normalizer.schema_warnings()
+            if warns:
+                for w in warns:
+                    print(f"[경고][schema] {w}", file=sys.stderr)
             self._send_json(
                 202,
                 {
@@ -778,11 +1002,38 @@ def create_ingest_server(
                     "ingested": ingested,
                     "dropped": dropped,
                     "alerts": alert_cnt,
+                    "schema_warnings": warns,
                 },
             )
 
     class LoopbackIngestHTTPServer(ThreadingHTTPServer):
         daemon_threads = True
+
+        def process_request_thread(self, request: Any, client_address: Any) -> None:
+            conn = request
+            if ssl_context is not None:
+                try:
+                    conn.settimeout(max(0.5, float(state.request_timeout_sec)))
+                    conn = ssl_context.wrap_socket(conn, server_side=True)
+                except (ssl.SSLError, TimeoutError, socket.timeout, OSError):
+                    try:
+                        conn.close()
+                    except OSError:
+                        pass
+                    return
+            try:
+                super().process_request_thread(conn, client_address)
+            except (ssl.SSLError, TimeoutError, socket.timeout, OSError):
+                try:
+                    conn.close()
+                except OSError:
+                    pass
+
+        def handle_error(self, request: Any, client_address: Any) -> None:
+            exc_type, _, _ = sys.exc_info()
+            if exc_type is not None and issubclass(exc_type, (ssl.SSLError, TimeoutError, socket.timeout, BrokenPipeError, ConnectionResetError)):
+                return
+            super().handle_error(request, client_address)
 
         def shutdown(self) -> None:
             state.shutdown_event.set()

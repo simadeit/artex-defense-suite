@@ -398,6 +398,7 @@ pub struct Stats {
     pub unrecognized_falco: u64,
     pub unrecognized_auditd: u64,
     pub unrecognized_railway: u64,
+    pub unrecognized_other: u64,
 }
 
 // ───────────────────────────── 출력 싱크 ─────────────────────────────
@@ -641,6 +642,8 @@ impl StreamEngine {
                 || ((ev.get("deploymentId").is_some() || ev.get("deployment_id").is_some()) && ev.get("message").is_some())
             {
                 self.stats.unrecognized_railway += 1;
+            } else {
+                self.stats.unrecognized_other += 1;
             }
         }
 
@@ -763,8 +766,7 @@ impl StreamEngine {
         // 우선순위: HIGH/CRITICAL 먼저 처리·출력, 이후 LOW/MEDIUM
         let mut ordered: Vec<&Alert> = alerts.iter().collect();
         ordered.sort_by_key(|a| if is_priority(&a.level) { 0 } else { 1 });
-        let mut emitted: Vec<EmittedAlert> = Vec::new();
-        for a in ordered {
+                for a in ordered {
             let level = a.level.to_lowercase();
             let target_key = target_key_for(a);
             let key = format!("{}|{}|{}|{}", a.rule_id, a.host, a.src_ip, target_key);
@@ -793,14 +795,34 @@ impl StreamEngine {
             let id = format!("al-{:06}-{}", self.alert_seq, &sha256_hex(format!("{}|{}|{}", key, clock, self.alert_seq).as_bytes())[..8]);
             let priority = is_priority(&level);
             let hitl = a.requires_hitl || priority;
+            let src_ip_anon = mask_ip_24(&a.src_ip);
+            let dedup_key = format!("{}|{}|{}|{}", a.rule_id, a.host, src_ip_anon, target_key_for(&a));
+            let emitted_utc = format_utc(now);
+            let timestamp_utc = if a.timestamp.is_empty() { emitted_utc.clone() } else { a.timestamp.clone() };
+            let (session_id_val, event_id_val) = self.find_context_ids(&a.host, &a.src_ip);
+            let (bundle_id_json, chain_head_json) = if priority && self.cfg.snapshot_dir.is_some() {
+                let bid = Self::snapshot_bundle_id(&a.host, now, &id);
+                let head = self.preview_chain_head_hash(now);
+                (Json::Str(bid), Json::Str(head))
+            } else {
+                (Json::Null, Json::Null)
+            };
             let doc = json::obj(vec![
                 ("alert_id", Json::Str(id.clone())),
                 ("rule_id", Json::Str(a.rule_id.clone())),
                 ("title", Json::Str(a.title.clone())),
                 ("level", Json::Str(level.clone())),
+                ("severity", Json::Str(level.clone())),
                 ("src_ip", Json::Str(a.src_ip.clone())),
+                ("src_ip_anon", Json::Str(src_ip_anon)),
                 ("host", Json::Str(a.host.clone())),
                 ("timestamp", Json::Str(a.timestamp.clone())),
+                ("timestamp_utc", Json::Str(timestamp_utc)),
+                ("dedup_key", Json::Str(dedup_key)),
+                ("bundle_id", bundle_id_json),
+                ("chain_head_hash", chain_head_json),
+                ("session_id", session_id_val.map(Json::Str).unwrap_or(Json::Null)),
+                ("event_id", event_id_val.map(Json::Str).unwrap_or(Json::Null)),
                 ("matched_count", Json::Int(a.matched_count)),
                 ("evidence_summary", Json::Str(a.evidence_summary.clone())),
                 ("recommended_action", Json::Str(a.recommended_action.clone())),
@@ -808,7 +830,7 @@ impl StreamEngine {
                 ("hitl_required", Json::Bool(true)),
                 ("correlated_rules", json::arr_str(&a.correlated_rules)),
                 ("suppressed_since_last", Json::Int(suppressed_prev as i128)),
-                ("emitted_at_utc", Json::Str(format_utc(now))),
+                ("emitted_at_utc", Json::Str(emitted_utc)),
                 ("engine", Json::Str("artex-log-matcher/stream".into())),
             ]);
             let line = sanitize_line_json(&doc);
@@ -816,7 +838,7 @@ impl StreamEngine {
             self.push_recent(line.clone());
             *self.stats.alerts_by_level.entry(level.clone()).or_insert(0) += 1;
             if priority {
-                emitted.push(EmittedAlert {
+                let e = EmittedAlert {
                     id,
                     json_line: line,
                     level,
@@ -828,22 +850,60 @@ impl StreamEngine {
                     correlated_rules: a.correlated_rules.clone(),
                     event_time: parse_iso_epoch(&a.timestamp).unwrap_or(clock),
                     captured_at: now,
-                });
-            }
-        }
-        for e in emitted {
-            if let Some(dir) = self.cfg.snapshot_dir.clone() {
-                if let Err(err) = self.write_snapshot(&dir, &e) {
-                    eprintln!("경고: 스냅샷 기록 실패: {}", err);
+                };
+                if let Some(dir) = self.cfg.snapshot_dir.clone() {
+                    if let Err(err) = self.write_snapshot(&dir, &e) {
+                        eprintln!("경고: 스냅샷 기록 실패: {}", err);
+                    }
                 }
-            }
-            if let Some(dir) = self.cfg.leakledger_dir.clone() {
-                if let Err(err) = self.write_leakledger(&dir, &e) {
-                    eprintln!("경고: LeakLedger 초안 기록 실패: {}", err);
+                if let Some(dir) = self.cfg.leakledger_dir.clone() {
+                    if let Err(err) = self.write_leakledger(&dir, &e) {
+                        eprintln!("경고: LeakLedger 초안 기록 실패: {}", err);
+                    }
                 }
             }
         }
         sink.flush_low();
+    }
+
+    fn preview_chain_head_hash(&self, captured_at: i64) -> String {
+        let mut prev = self.prev_bundle_hash.clone();
+        let captured = format_utc(captured_at);
+        for (i, r) in self.ring.entries.iter().enumerate() {
+            let seq = i + 1;
+            let payload_sha = sha256_hex(r.raw.as_bytes());
+            prev = sha256_hex(format!("{}|{}|{}|{}", seq, captured, prev, payload_sha).as_bytes());
+        }
+        prev
+    }
+
+    fn find_context_ids(&self, host: &str, src_ip: &str) -> (Option<String>, Option<String>) {
+        let mut session_id: Option<String> = None;
+        let mut event_id: Option<String> = None;
+        for (_, ev) in self.window.iter().rev() {
+            let ev_host = field(ev, "host", "");
+            let ev_src = field(ev, "src_ip", "");
+            if (!host.is_empty() && ev_host == host) || (!src_ip.is_empty() && ev_src == src_ip) {
+                if session_id.is_none() {
+                    if let Some(Json::Str(s)) = ev.get("session_id") {
+                        if !s.trim().is_empty() {
+                            session_id = Some(s.clone());
+                        }
+                    }
+                }
+                if event_id.is_none() {
+                    if let Some(Json::Str(s)) = ev.get("event_id") {
+                        if !s.trim().is_empty() {
+                            event_id = Some(s.clone());
+                        }
+                    }
+                }
+                if session_id.is_some() && event_id.is_some() {
+                    break;
+                }
+            }
+        }
+        (session_id, event_id)
     }
 
 /// DFIR 번들 ID 단일 표기: 번들 디렉터리명 = chain_of_custody.bundle_id = LeakLedger 초안 evidence_ref.bundle_id.
@@ -1054,6 +1114,15 @@ fn snapshot_bundle_id(host: &str, captured_at: i64, alert_id: &str) -> String {
             out.push(format!(
                 "미정규화 Railway 원본 이벤트 {}건 감지: 단독 stream 대신 'python3 -m artex_shield watch --preset railway --stdin'을 사용하세요.",
                 self.stats.unrecognized_railway
+            ));
+        }
+        let non_auditd_parse_errors = self.stats.parse_errors.saturating_sub(self.stats.unrecognized_auditd);
+        if self.stats.unrecognized_other > 0 || non_auditd_parse_errors > 0 || self.stats.oversized > 0 {
+            out.push(format!(
+                "비정규/손상 스키마 입력 감지(미분류 event_type 누락 {}건, 파싱 오류 {}건, 크기 초과 {}건): log_gap 기록 후 안전 건너뜀.",
+                self.stats.unrecognized_other,
+                non_auditd_parse_errors,
+                self.stats.oversized
             ));
         }
         out

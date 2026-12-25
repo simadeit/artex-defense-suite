@@ -901,8 +901,11 @@ impl Detector {
 
     /// 스트리밍 고속 사전 필터: 이 이벤트가 R16(deception_hit) 또는 최소 1개 이상의 Sigma 룰에 매칭되는지 판별한다.
     pub fn is_relevant_event(&self, raw_ev: &Json) -> bool {
-        if field_or(raw_ev, "event_type") == Some(&Json::Str("deception_hit".to_string())) {
-            return true;
+        if let Some(Json::Str(et)) = field_or(raw_ev, "event_type") {
+            let et_low = et.trim().to_ascii_lowercase();
+            if et_low == "deception_hit" || et_low == "cloud_api" || et_low == "cloudtrail" {
+                return true;
+            }
         }
         let owned;
         let ev: &Json = if self.trust_approved {
@@ -1381,6 +1384,148 @@ impl Detector {
                     recommended_action: "교차 IP 분산 침투 의심 — 대상 호스트 초동 포렌식 및 격리 검토(HITL 필수)".into(),
                     requires_hitl: true,
                     correlated_rules: corr,
+                });
+            }
+        }
+
+        // 4) AntiFox CloudTrail 상관 (G-04): AccessDenied 열거 버스트 후 GetSecretValue / S3 민감 API 성공
+        let g04_window_secs: i64 = *self.thresholds.get("g04_window_secs").unwrap_or(&1800);
+        let g04_denied_threshold: usize = (*self.thresholds.get("g04_denied_threshold").unwrap_or(&3)).max(1) as usize;
+        let is_g04_critical = |act: &str| -> bool {
+            matches!(act, "getsecretvalue" | "batchgetsecretvalue" | "copyobject" | "deleteobject" | "deleteobjects")
+        };
+        let is_g04_sensitive = |act: &str| -> bool {
+            is_g04_critical(act) || act == "getobject"
+        };
+        let is_g04_denied_status = |s: &str| -> bool {
+            matches!(s, "denied" | "access_denied" | "accessdenied" | "failed" | "failure" | "error" | "unauthorized")
+        };
+        let mut cloud_groups: BTreeMap<String, Vec<usize>> = BTreeMap::new();
+        for (idx, ev) in events.iter().enumerate() {
+            let et = field_str(ev, "event_type", "").trim().to_ascii_lowercase();
+            if et != "cloud_api" && et != "cloudtrail" {
+                continue;
+            }
+            let src = field_str(ev, "src_ip", "").trim().to_string();
+            let acct = {
+                let a = field_str(ev, "account", "").trim().to_string();
+                if !a.is_empty() { a } else {
+                    let p = field_str(ev, "principal", "").trim().to_string();
+                    if !p.is_empty() { p } else { field_str(ev, "access_key_id", "").trim().to_string() }
+                }
+            };
+            let gkey = if !src.is_empty() && src != "unknown" {
+                format!("ip:{}", src)
+            } else if !acct.is_empty() && acct != "unknown" {
+                format!("acct:{}", acct)
+            } else {
+                continue;
+            };
+            cloud_groups.entry(gkey).or_default().push(idx);
+        }
+        for (_gkey, idxs) in cloud_groups {
+            let mut denied_list: Vec<(Option<i64>, usize)> = Vec::new();
+            let mut success_list: Vec<(Option<i64>, String, usize)> = Vec::new();
+            for &idx in &idxs {
+                let ev = &events[idx];
+                let action_raw = {
+                    let a = field_str(ev, "action", "").trim().to_string();
+                    if !a.is_empty() { a } else { field_str(ev, "event_name", "").trim().to_string() }
+                };
+                let action_low = action_raw.to_ascii_lowercase();
+                let err_low = {
+                    let e1 = field_str(ev, "error_code", "").trim().to_ascii_lowercase();
+                    if !e1.is_empty() { e1 } else { field_str(ev, "error", "").trim().to_ascii_lowercase() }
+                };
+                let res_low = {
+                    let r1 = field_str(ev, "result", "").trim().to_ascii_lowercase();
+                    if !r1.is_empty() { r1 } else {
+                        let r2 = field_str(ev, "status", "").trim().to_ascii_lowercase();
+                        if !r2.is_empty() { r2 } else { field_str(ev, "outcome", "").trim().to_ascii_lowercase() }
+                    }
+                };
+                let is_denied = err_low.contains("accessdenied")
+                    || err_low.contains("unauthorized")
+                    || err_low.contains("forbidden")
+                    || is_g04_denied_status(&res_low);
+                let ep = parse_iso_epoch_seconds(&field_str(ev, "timestamp", ""));
+                if is_denied {
+                    denied_list.push((ep, idx));
+                } else if is_g04_sensitive(&action_low) {
+                    success_list.push((ep, action_raw, idx));
+                }
+            }
+            if denied_list.len() < g04_denied_threshold || success_list.is_empty() {
+                continue;
+            }
+            let mut best_hit: Option<(u8, String, usize, Vec<usize>)> = None;
+            for (s_ep, s_action, s_idx) in success_list {
+                let mut prior: Vec<usize> = Vec::new();
+                for &(d_ep, d_idx) in &denied_list {
+                    let within = match (s_ep, d_ep) {
+                        (Some(t_s), Some(t_d)) => {
+                            let delta = t_s - t_d;
+                            delta >= 0 && delta <= g04_window_secs
+                        }
+                        _ => true,
+                    };
+                    if within {
+                        prior.push(d_idx);
+                    }
+                }
+                if prior.len() < g04_denied_threshold {
+                    continue;
+                }
+                let rank: u8 = if is_g04_critical(&s_action.to_ascii_lowercase()) { 2 } else { 1 };
+                if best_hit.as_ref().map_or(true, |b| rank > b.0) {
+                    best_hit = Some((rank, s_action, s_idx, prior));
+                }
+            }
+            if let Some((rank, s_action, s_idx, prior)) = best_hit {
+                let mut principals: std::collections::BTreeSet<String> = std::collections::BTreeSet::new();
+                for &p_idx in prior.iter().chain(std::iter::once(&s_idx)) {
+                    let pev = &events[p_idx];
+                    let p = {
+                        let k = field_str(pev, "access_key_id", "").trim().to_string();
+                        if !k.is_empty() { k } else {
+                            let a = field_str(pev, "account", "").trim().to_string();
+                            if !a.is_empty() { a } else { field_str(pev, "principal", "").trim().to_string() }
+                        }
+                    };
+                    if !p.is_empty() && p != "unknown" {
+                        principals.insert(p);
+                    }
+                }
+                let s_ev = &events[s_idx];
+                let lvl = if rank == 2 { "critical" } else { "high" };
+                let rot_note = if principals.len() > 1 {
+                    format!(" · 다중 자격증명 {}종 교체", principals.len())
+                } else {
+                    String::new()
+                };
+                alerts.push(Alert {
+                    rule_id: "CORR-G04".into(),
+                    title: "ARTEX-CORR CloudTrail AccessDenied Enumeration Followed by Sensitive Access".into(),
+                    level: lvl.into(),
+                    src_ip: {
+                        let s = field_str(s_ev, "src_ip", "");
+                        if s.is_empty() { "unknown".into() } else { s }
+                    },
+                    host: {
+                        let h = field_str(s_ev, "host", "");
+                        if h.is_empty() { "cloudtrail".into() } else { h }
+                    },
+                    timestamp: field_str(s_ev, "timestamp", ""),
+                    matched_count: (prior.len() + 1) as i128,
+                    evidence_summary: format!(
+                        "CloudTrail AccessDenied {}건 열거 후 민감 API({}) 성공{}",
+                        prior.len(),
+                        s_action,
+                        rot_note
+                    ),
+                    recommended_action: "클라우드 자격증명 즉시 비활성화·세션 철회 및 Secrets Manager/S3 접근 감사 승인 요청(HITL 필수)".into(),
+                    requires_hitl: true,
+                    correlated_rules: vec!["R09".into(), "G-04".into()],
                 });
             }
         }

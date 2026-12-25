@@ -14,6 +14,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sys
 from pathlib import Path
 from typing import Any
@@ -250,20 +251,38 @@ def cmd_serve(args: argparse.Namespace) -> int:
     rules_dir = Path(args.rules) if args.rules else root / "rules" / "sigma"
     thresholds_path = Path(args.thresholds) if args.thresholds else root / "config" / "thresholds.example.yaml"
 
+    hmac_secret_val = args.hmac_secret
+    if getattr(args, "hmac_secret_env", None):
+        env_name = str(args.hmac_secret_env).strip()
+        hmac_secret_val = os.environ.get(env_name, "")
+        if not hmac_secret_val:
+            raise ValueError(f"환경변수 {env_name!r}가 비어 있거나 설정되지 않았습니다(--hmac-secret-env fail-closed).")
+
     state = IngestServerState(
         rules_dir=rules_dir,
         thresholds_path=thresholds_path,
         preset=args.preset,
         ignore_paths=args.ignore_path or [],
         bearer_token=args.token,
-        hmac_secret=args.hmac_secret,
+        hmac_secret=hmac_secret_val,
         dry_run=bool(args.dry_run),
         mask_pii=bool(args.mask_pii),
         webhook_url=args.webhook_url,
         out_path=Path(args.out) if args.out else None,
+        max_body_bytes=int(getattr(args, "max_body_bytes", 4 * 1024 * 1024)),
+        request_timeout_sec=float(getattr(args, "request_timeout_sec", 10.0)),
+        rate_limit_rps=float(getattr(args, "rate_limit_rps", 100.0)),
+        rate_limit_burst=int(getattr(args, "rate_limit_burst", 200)),
     )
     try:
-        server = create_ingest_server(args.host, int(args.port), state)
+        server = create_ingest_server(
+            args.host,
+            int(args.port),
+            state,
+            tls_cert=getattr(args, "tls_cert", None),
+            tls_key=getattr(args, "tls_key", None),
+            mtls_ca=getattr(args, "mtls_ca", None),
+        )
     except OSError as exc:
         import errno
         if exc.errno == errno.EADDRINUSE:
@@ -414,7 +433,15 @@ def build_parser() -> argparse.ArgumentParser:
     )
     sv.add_argument("--ignore-path", action="append", default=[], help="제외할 경로 프리픽스(복수 지정 가능)")
     sv.add_argument("--token", default=None, help="Authorization: Bearer 인증 토큰")
-    sv.add_argument("--hmac-secret", default=None, help="선택 HMAC-SHA256 서명 비밀키(X-Artex-Signature + X-Artex-Timestamp)")
+    sv.add_argument("--hmac-secret", default=None, help="선택 HMAC-SHA256 서명 비밀키(하위 호환용, 운영 환경은 --hmac-secret-env 권장)")
+    sv.add_argument("--hmac-secret-env", default=None, help="HMAC-SHA256 비밀키를 읽을 환경변수명(CLI 평문 전달 금지, ±300초·Nonce 리플레이 방지)")
+    sv.add_argument("--tls-cert", default=None, help="[Opt-in] 서버 TLS 인증서 PEM 경로")
+    sv.add_argument("--tls-key", default=None, help="[Opt-in] 서버 TLS 개인키 PEM 경로")
+    sv.add_argument("--mtls-ca", default=None, help="[Opt-in] mTLS 클라이언트 검증용 CA PEM 경로(지정 시 CERT_REQUIRED 강제)")
+    sv.add_argument("--rate-limit-rps", type=float, default=100.0, help="Per-IP 토큰 버킷 초당 허용 요청 수(기본 100)")
+    sv.add_argument("--rate-limit-burst", type=int, default=200, help="Per-IP 토큰 버킷 버스트 상한(기본 200)")
+    sv.add_argument("--request-timeout-sec", type=float, default=10.0, help="요청 소켓 읽기 타임아웃 초(Slowloris 방어, 기본 10)")
+    sv.add_argument("--max-body-bytes", type=int, default=4 * 1024 * 1024, help="요청 본문 최대 바이트(초과 시 413, 기본 4MB)")
     sv.add_argument("--dry-run", action="store_true", help="외부 웹훅을 전송하지 않고 로컬 수신·탐지만 수행")
     sv.add_argument(
         "--mask-pii",

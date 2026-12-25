@@ -311,6 +311,27 @@ def verify_bundle(bundle: Path, leakledger_docs: list[tuple[str, Any]] | None = 
         rep.fail("CUSTODY_COUNT_MISMATCH", f"custody.chain_entries({custody['chain_entries']}) != chain 레코드 수({count})")
     if root_expected and root_expected != prev:
         rep.fail("BUNDLE_ROOT_MISMATCH", "bundle_root_hash 가 마지막 entry_hash 와 불일치")
+    # 블루↔DFIR 공통 경보 키 계약 v1 정합성 검증 (alert.json 내 존재 시 엄격 대조, v0.3.0 하위 호환 유지)
+    alert_doc = next((d for name, d in docs if name == "alert.json" and isinstance(d, dict)), None)
+    if isinstance(alert_doc, dict):
+        a_bid = alert_doc.get("bundle_id")
+        if a_bid is not None and str(a_bid) != str(custody.get("bundle_id", "")):
+            rep.fail(
+                "ALERT_BUNDLE_ID_MISMATCH",
+                f"alert.json bundle_id({a_bid}) != custody.bundle_id({custody.get('bundle_id')})",
+            )
+        a_head = alert_doc.get("chain_head_hash")
+        if a_head is not None and root_expected and str(a_head) != str(root_expected):
+            rep.fail(
+                "ALERT_CHAIN_HEAD_MISMATCH",
+                f"alert.json chain_head_hash({a_head}) != custody.bundle_root_hash({root_expected})",
+            )
+        a_ip_anon = alert_doc.get("src_ip_anon")
+        if isinstance(a_ip_anon, str) and a_ip_anon and not a_ip_anon.endswith("/24") and not a_ip_anon.startswith(("anon:", "distributed:", "cross-ip:")):
+            m_ip = IPV4.search(a_ip_anon)
+            if m_ip and m_ip.group(4) != "0" and not a_ip_anon.startswith("127."):
+                rep.fail("ALERT_UNMASKED_IP", f"alert.json src_ip_anon 에 비마스킹 IP 포함: {a_ip_anon}")
+
     meta["bundle_root_hash"] = custody.get("bundle_root_hash") or root_expected or prev
 
     codes = {e["code"] for e in rep.errors}

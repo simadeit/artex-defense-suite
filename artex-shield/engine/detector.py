@@ -837,6 +837,119 @@ class SigmaDetector:
                     )
                 )
 
+        # 4) AntiFox CloudTrail 상관 (G-04): 다중/동일 주체 AccessDenied 열거 버스트 후
+        #    GetSecretValue 또는 S3 GetObject/CopyObject/DeleteObject 성공 시 고위험 상관 경보
+        g04_window_secs = int(self.thresholds.get("g04_window_secs", 1800))
+        g04_denied_threshold = max(1, int(self.thresholds.get("g04_denied_threshold", 3)))
+        g04_critical_actions = frozenset({
+            "getsecretvalue",
+            "batchgetsecretvalue",
+            "copyobject",
+            "deleteobject",
+            "deleteobjects",
+        })
+        g04_sensitive_actions = g04_critical_actions | frozenset({"getobject"})
+        g04_denied_statuses = frozenset({
+            "denied",
+            "access_denied",
+            "accessdenied",
+            "failed",
+            "failure",
+            "error",
+            "unauthorized",
+        })
+
+        cloud_groups: dict[str, list[dict[str, Any]]] = defaultdict(list)
+        for ev in events:
+            et = str(ev.get("event_type", "")).strip().lower()
+            if et not in ("cloud_api", "cloudtrail"):
+                continue
+            src = str(ev.get("src_ip") or "").strip()
+            acct = str(ev.get("account") or ev.get("principal") or ev.get("access_key_id") or "").strip()
+            if src and src != "unknown":
+                gkey = f"ip:{src}"
+            elif acct and acct != "unknown":
+                gkey = f"acct:{acct}"
+            else:
+                continue
+            cloud_groups[gkey].append(ev)
+
+        for gkey, grp in cloud_groups.items():
+            denied_list: list[tuple[int | None, dict[str, Any]]] = []
+            success_list: list[tuple[int | None, str, dict[str, Any]]] = []
+            for ev in grp:
+                action_raw = str(ev.get("action") or ev.get("event_name") or "").strip()
+                action_low = action_raw.lower()
+                err_low = str(ev.get("error_code") or ev.get("error") or "").strip().lower()
+                res_low = str(ev.get("result") or ev.get("status") or ev.get("outcome") or "").strip().lower()
+                is_denied = (
+                    ("accessdenied" in err_low)
+                    or ("unauthorized" in err_low)
+                    or ("forbidden" in err_low)
+                    or (res_low in g04_denied_statuses)
+                )
+                ep = _parse_iso_epoch_seconds(ev.get("timestamp"))
+                if is_denied:
+                    denied_list.append((ep, ev))
+                elif action_low in g04_sensitive_actions:
+                    success_list.append((ep, action_raw, ev))
+
+            if len(denied_list) < g04_denied_threshold or not success_list:
+                continue
+
+            best_hit: tuple[int, str, dict[str, Any], list[dict[str, Any]]] | None = None
+            for s_ep, s_action, s_ev in success_list:
+                prior_denied: list[dict[str, Any]] = []
+                for d_ep, d_ev in denied_list:
+                    if s_ep is not None and d_ep is not None:
+                        delta = s_ep - d_ep
+                        if 0 <= delta <= g04_window_secs:
+                            prior_denied.append(d_ev)
+                    else:
+                        prior_denied.append(d_ev)
+                if len(prior_denied) < g04_denied_threshold:
+                    continue
+                is_crit = s_action.lower() in g04_critical_actions
+                rank = 2 if is_crit else 1
+                if best_hit is None or rank > best_hit[0]:
+                    best_hit = (rank, s_action, s_ev, prior_denied)
+
+            if best_hit is not None:
+                rank, s_action, s_ev, prior_denied = best_hit
+                principals: set[str] = set()
+                for ev_item in (*prior_denied, s_ev):
+                    p = str(
+                        ev_item.get("access_key_id")
+                        or ev_item.get("account")
+                        or ev_item.get("principal")
+                        or ""
+                    ).strip()
+                    if p and p != "unknown":
+                        principals.add(p)
+                lvl = "critical" if rank == 2 else "high"
+                rot_note = f" · 다중 자격증명 {len(principals)}종 교체" if len(principals) > 1 else ""
+                alerts.append(
+                    Alert(
+                        rule_id="CORR-G04",
+                        title="ARTEX-CORR CloudTrail AccessDenied Enumeration Followed by Sensitive Access",
+                        level=lvl,
+                        src_ip=str(s_ev.get("src_ip") or "unknown"),
+                        host=str(s_ev.get("host") or "cloudtrail"),
+                        timestamp=str(s_ev.get("timestamp") or ""),
+                        matched_count=len(prior_denied) + 1,
+                        evidence_summary=(
+                            f"CloudTrail AccessDenied {len(prior_denied)}건 열거 후 "
+                            f"민감 API({s_action}) 성공{rot_note}"
+                        ),
+                        recommended_action=(
+                            "클라우드 자격증명 즉시 비활성화·세션 철회 및 "
+                            "Secrets Manager/S3 접근 감사 승인 요청(HITL 필수)"
+                        ),
+                        requires_hitl=True,
+                        correlated_rules=["R09", "G-04"],
+                    )
+                )
+
         return alerts
 
     def evaluate_jsonl_file(self, jsonl_path: str | Path, *, strict: bool = False) -> list[Alert]:
