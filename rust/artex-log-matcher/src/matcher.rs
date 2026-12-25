@@ -788,6 +788,9 @@ fn path_field_str(event: &Json, key: &str) -> String {
         } else {
             None
         };
+        // Windows 경로 구분자(\)를 POSIX(/)로 통일해 IIS 등 Windows 경로도 동일 룰로 매칭한다.
+        let raw = raw.replace('\\', "/");
+        let cwd = cwd.map(|c| c.replace('\\', "/"));
         normalize_posix_path_with_cwd(&raw, cwd.as_deref())
     } else {
         raw
@@ -819,9 +822,10 @@ fn match_field(event: &Json, key: &str, expected: &Yaml) -> bool {
     }
     let actual = path_field_str(event, key);
     if let Yaml::List(items) = expected {
+        let actual_low = actual.to_lowercase();
         return items.iter().any(|item| {
-            let it = item.py_str();
-            actual == it || actual.ends_with(&format!("/{}", it))
+            let it = item.py_str().to_lowercase();
+            actual_low == it || actual_low.ends_with(&format!("/{}", it))
         });
     }
     let exp = expected.py_str();
@@ -841,12 +845,49 @@ pub struct Detector {
     pub trust_approved: bool,
 }
 
+
+const SECRET_READ_SOURCE_TYPES: &[&str] = &["file_read", "file_event", "file_access"];
+
+/// R18 확장(AntiFox): IIS `web.config` 자격증명 파일 열람을 secret_file_read 로 승격한다.
+/// 쓰기(file_write)는 승격하지 않는다(R19 웹셸 쓰기 경로와 분리).
+fn promote_web_config_secret_read(ev: &Json) -> Option<Json> {
+    let et = match field_or(ev, "event_type") {
+        Some(Json::Str(s)) => s.clone(),
+        _ => return None,
+    };
+    if !SECRET_READ_SOURCE_TYPES.contains(&et.as_str()) {
+        return None;
+    }
+    for key in ["target_path", "path"] {
+        if ev.get(key).is_some() {
+            let p = path_field_str(ev, key).to_lowercase();
+            if p.rsplit('/').next() == Some("web.config") {
+                if let Json::Object(entries) = ev {
+                    let next = entries
+                        .iter()
+                        .map(|(k, v)| {
+                            if k == "event_type" {
+                                (k.clone(), Json::Str("secret_file_read".into()))
+                            } else {
+                                (k.clone(), v.clone())
+                            }
+                        })
+                        .collect();
+                    return Some(Json::Object(next));
+                }
+            }
+        }
+    }
+    None
+}
+
 impl Detector {
     pub fn new(rules_dir: &Path, thresholds_path: Option<&Path>) -> Result<Self, String> {
         Ok(Detector {
             rules: load_sigma_rules(rules_dir)?,
             thresholds: load_thresholds(thresholds_path)?,
-            trust_approved: true,
+            // H7 fail-closed: 입력 로그의 approved 값은 기본 신뢰하지 않는다.
+            trust_approved: false,
         })
     }
 
@@ -885,6 +926,9 @@ impl Detector {
                 _ => raw_ev,
             }
         };
+        if let Some(p) = promote_web_config_secret_read(ev) {
+            return self.rules.iter().any(|rule| event_matches_rule(&p, rule));
+        }
         self.rules.iter().any(|rule| event_matches_rule(ev, rule))
     }
 
@@ -904,6 +948,11 @@ impl Detector {
             }).collect();
             &sanitized
         };
+        let promoted: Vec<Json> = events
+            .iter()
+            .map(|ev| promote_web_config_secret_read(ev).unwrap_or_else(|| ev.clone()))
+            .collect();
+        let events: &[Json] = &promoted;
         let mut alerts: Vec<Alert> = Vec::new();
         let mut fired = FiredBySrc::new();
         let mut host_hits: Vec<(String, String, String, Option<i64>, usize)> = Vec::new();

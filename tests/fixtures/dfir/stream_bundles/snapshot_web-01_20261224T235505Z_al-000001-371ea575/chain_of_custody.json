@@ -1,0 +1,18 @@
+{
+  "bundle_id": "snapshot_web-01_20261224T235505Z_al-000001-371ea575",
+  "host": "web-01",
+  "daemon_version": "0.3.0",
+  "window_pre_sec": 900,
+  "window_post_sec": 0,
+  "captured_at_utc": "2026-12-24T23:55:05Z",
+  "prev_bundle_hash": "0000000000000000000000000000000000000000000000000000000000000000",
+  "bundle_root_hash": "869b3b2efbaac7e03288294c424661d454b9a026d35c606eeffeac7b38bd0187",
+  "chain_entries": 5,
+  "dropped_events_count": 0,
+  "parse_error_count": 0,
+  "log_gap_records_in_window": 0,
+  "trigger_rule_id": "R16",
+  "trigger_level": "high",
+  "mode": "read_only_non_destructive",
+  "legal_notice": "[외부 변호사 최종 확인 필요] 법률·손해사정 자문 아님 / 공식 포렌식 증거 아님. 로컬 SHA-256 스냅샷은 자체 무결성 참고용이며 공식 포렌식 증거능력을 보장하지 않습니다."
+}

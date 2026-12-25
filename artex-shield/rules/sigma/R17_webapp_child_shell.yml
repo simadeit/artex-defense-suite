@@ -1,14 +1,14 @@
 title: ARTEX-R17 Web Application Child Shell or Downloader Execution
 id: R17
 status: experimental
-description: 웹서버·웹앱 런타임(PHP·Node·Java 등)이 자식 셸이나 다운로더를 단 1회라도 생성하는 고위험 단건 행위 탐지.
+description: 웹서버·웹앱 런타임(PHP·Node·Java·IIS w3wp.exe 등)이 자식 셸이나 다운로더를 단 1회라도 생성하는 고위험 단건 행위 탐지.
 author: ARTEX-Shield Open Source Defense Project
 date: 2026-12-24
 level: high
 requires_hitl: true
 logsource:
   category: process_creation
-  product: linux
+  product: linux_windows
 detection:
   selection:
     event_type: "process_creation"
@@ -19,12 +19,17 @@ detection:
       - "nginx"
       - "node"
       - "java"
+      - "w3wp.exe"
     image:
       - "/bin/sh"
       - "/bin/bash"
       - "curl"
       - "wget"
       - "python3"
+      - "cmd.exe"
+      - "powershell.exe"
+      - "pwsh.exe"
+      - "where.exe"
   condition: selection
 tags:
   - attack.persistence

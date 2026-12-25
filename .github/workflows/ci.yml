@@ -45,6 +45,18 @@ jobs:
       - name: Build wheel (오프라인 검증용)
         run: python -m pip wheel . --no-deps -w "$RUNNER_TEMP/dist"
 
+      - name: DFIR forensic evidence chain verification (2회 법칙 회귀 게이트)
+        run: |
+          python -m pytest tests/test_verify_forensic_chain.py
+          python tools/verify_forensic_chain.py --bundles-dir tests/fixtures/dfir/stream_bundles
+          python tools/verify_forensic_chain.py --bundles-dir tests/fixtures/dfir/stream_bundles_log_gap
+          cp -r tests/fixtures/dfir/stream_bundles "$RUNNER_TEMP/tampered"
+          target="$(find "$RUNNER_TEMP/tampered" -name alert.json | sort | head -n 1)"
+          printf ' ' >> "$target"
+          if python tools/verify_forensic_chain.py --bundles-dir "$RUNNER_TEMP/tampered"; then
+            echo "변조 번들이 탐지되지 않음"; exit 1
+          fi
+
       - name: Static security check (외부 호출·하드코딩 시크릿)
         run: python tools/security_static_check.py
 

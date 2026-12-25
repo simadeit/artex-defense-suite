@@ -1,0 +1,9 @@
+{"timestamp":"2026-12-25T00:00:00Z","event_type":"web_access","host":"web-01","src_ip":"203.0.113.9","path":"/.env","status_code":"200"}
+{"timestamp":"2026-12-25T00:00:05Z","event_type":"deception_hit","host":"web-01","src_ip":"203.0.113.9","path":"/.env"}
+{"event_type": "log_gap", "log_gap": true, "gap_reason": "parse_error", "gap_start_utc": "2026-12-24T23:55:05Z", "gap_end_utc": "2026-12-24T23:55:05Z", "synthetic": true, "detail": "invalid literal at position 0"}
+{"timestamp":"2026-12-25T00:00:10Z","event_type":"secret_file_read","host":"app-02","src_ip":"198.51.100.8","target_path":"/app/.env"}
+{"event_type": "log_gap", "log_gap": true, "gap_reason": "clock_skew", "gap_start_utc": "2026-12-24T23:55:05Z", "gap_end_utc": "2026-12-24T23:55:05Z", "synthetic": true, "event_time_utc": "2026-12-25T00:00:10Z", "ingest_time_utc": "2026-12-24T23:55:05Z", "max_future_skew_secs": 300}
+{"timestamp":"2026-12-25T00:00:20Z","event_type":"db_audit","host":"db-01","src_ip":"198.51.100.8","table":"customers","rows_returned":5000}
+{"event_type": "log_gap", "log_gap": true, "gap_reason": "clock_skew", "gap_start_utc": "2026-12-24T23:55:05Z", "gap_end_utc": "2026-12-24T23:55:05Z", "synthetic": true, "event_time_utc": "2026-12-25T00:00:20Z", "ingest_time_utc": "2026-12-24T23:55:05Z", "max_future_skew_secs": 300}
+{"timestamp":"2026-12-25T00:00:30Z","event_type":"network_transfer","direction":"outbound","host":"db-01","src_ip":"10.0.0.9","dst_ip":"198.51.100.77","bytes_out":15000000}
+{"event_type": "log_gap", "log_gap": true, "gap_reason": "clock_skew", "gap_start_utc": "2026-12-24T23:55:05Z", "gap_end_utc": "2026-12-24T23:55:05Z", "synthetic": true, "event_time_utc": "2026-12-25T00:00:30Z", "ingest_time_utc": "2026-12-24T23:55:05Z", "max_future_skew_secs": 300}

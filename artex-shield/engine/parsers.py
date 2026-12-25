@@ -55,6 +55,8 @@ _PERSIST_WEBROOT_MARKERS = (
     "/etc/systemd/system",
     "/var/www/",
     "/srv/www/",
+    "inetpub/wwwroot",
+    ".aspx",
 )
 _SECRET_FILE_MARKERS = (
     "/.env",
@@ -67,6 +69,7 @@ _SECRET_FILE_MARKERS = (
     "secrets.json",
     "secrets.yaml",
     "secrets.yml",
+    "web.config",
 )
 _PROXY_TOOLS = ("socat", "chisel", "frpc", "gost", "ngrok")
 _PRIV_PATTERNS = (
@@ -159,7 +162,7 @@ def _classify_host_event(
     clean_cmd = _clean_str(cmdline, 512)
     cmd_low = clean_cmd.lower()
     rule_low = rule_hint.lower()
-    norm_path = normalize_posix_path(target_path, cwd=cwd or None) if target_path else ""
+    norm_path = normalize_posix_path(target_path.replace("\\", "/"), cwd=cwd.replace("\\", "/") or None) if target_path else ""
     path_low = norm_path.lower()
     p_parent = _canonical_parent(parent_name) if parent_name else ""
     p_image = _canonical_image(exe_path or proc_name) if (exe_path or proc_name) else ""

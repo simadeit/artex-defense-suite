@@ -1,0 +1,716 @@
+{
+  "schema_version": "dfir-inspector-graph.v1",
+  "incident_summary": {
+    "schema_version": "dfir-inspector-graph.v1",
+    "draft_id": "draft-dfir-synth-0002",
+    "target_track": "ops_incident_draft",
+    "status": "draft_unverified",
+    "earliest_compromise_at_utc": "2026-12-24T01:00:00Z",
+    "alert_triggered_at_utc": "2026-12-24T01:07:00Z",
+    "scenario_note": "합성 시나리오: 동일 연쇄 중 수신 큐 드롭(queue_drop)으로 로그 구간 유실. evidence_level 은 '추정' 으로 자동 강등."
+  },
+  "trigger_alerts": [
+    {
+      "alert_id": "al-000001-5a17c0de",
+      "rule_id": "R18",
+      "title": "ARTEX-R18 Runtime Secret File Access Followed by Bulk DB Query",
+      "level": "high",
+      "src_ip_masked": "203.0.113.0/24",
+      "host": "app-01",
+      "timestamp": "2026-12-24T01:07:00Z",
+      "matched_count": 5,
+      "correlated_rules": [
+        "R07"
+      ],
+      "requires_hitl": true,
+      "evidence_summary": "런타임 비밀 파일 접근 후 대량 DB 조회",
+      "session_id": null,
+      "event_id": null,
+      "bundle_id": "snapshot_app-01_20261224T010700Z_al-000001-5a17c0de",
+      "chain_head_hash": "35f6e88511a3b5bb3daec95de86da9a20f09af39172b6165d7ebea22ba5b0cb6"
+    },
+    {
+      "alert_id": "al-000002-9b21d4ef",
+      "rule_id": "R19",
+      "title": "ARTEX-R19 Linux Persistence Modification or Webroot Script Write",
+      "level": "high",
+      "src_ip_masked": "198.51.100.0/24",
+      "host": "web-02",
+      "timestamp": "2026-12-24T01:13:00Z",
+      "matched_count": 3,
+      "correlated_rules": [
+        "R17",
+        "R20"
+      ],
+      "requires_hitl": true,
+      "evidence_summary": "웹루트 스크립트 기록 및 인접 호스트 릴레이",
+      "session_id": null,
+      "event_id": null,
+      "bundle_id": "snapshot_web-02_20261224T011300Z_al-000002-9b21d4ef",
+      "chain_head_hash": "ed6422b3b8989acc5acfd4fa1b8df0c876041a0a24729cb2d3d05d947b569906"
+    }
+  ],
+  "timeline": [
+    {
+      "seq": 1,
+      "kind": "event",
+      "timestamp_utc": "2026-12-24T01:00:00Z",
+      "event_type": "web_access",
+      "host": "app-01",
+      "summary": "외부 IP 의 비정상 경로 접근",
+      "rule_ids": [
+        "R03"
+      ],
+      "evidence_refs": [
+        "raw:1"
+      ]
+    },
+    {
+      "seq": 2,
+      "kind": "event",
+      "timestamp_utc": "2026-12-24T01:02:10Z",
+      "event_type": "secret_file_read",
+      "host": "app-01",
+      "summary": "DB 자격증명 포함 런타임 설정 파일 읽기",
+      "rule_ids": [
+        "R18"
+      ],
+      "evidence_refs": [
+        "raw:2"
+      ]
+    },
+    {
+      "seq": 3,
+      "kind": "event",
+      "timestamp_utc": "2026-12-24T01:04:30Z",
+      "event_type": "db_audit",
+      "host": "db-01",
+      "summary": "가입자 테이블 대량 조회",
+      "rule_ids": [
+        "R18"
+      ],
+      "evidence_refs": [
+        "raw:3"
+      ]
+    },
+    {
+      "seq": 4,
+      "kind": "alert",
+      "timestamp_utc": "2026-12-24T01:07:00Z",
+      "event_type": "alert",
+      "host": "app-01",
+      "summary": "R18 HIGH 경보 및 스냅샷 번들 1 생성",
+      "rule_ids": [
+        "R18"
+      ],
+      "evidence_refs": [
+        "bundle:1"
+      ]
+    },
+    {
+      "seq": 5,
+      "kind": "event",
+      "timestamp_utc": "2026-12-24T01:09:20Z",
+      "event_type": "file_write",
+      "host": "web-02",
+      "summary": "웹루트에 스크립트 파일 기록(웹셸 의심)",
+      "rule_ids": [
+        "R19"
+      ],
+      "evidence_refs": [
+        "raw:5"
+      ]
+    },
+    {
+      "seq": 6,
+      "kind": "event",
+      "timestamp_utc": "2026-12-24T01:10:40Z",
+      "event_type": "file_write",
+      "host": "web-03",
+      "summary": "인접 서버 웹루트 스크립트 기록",
+      "rule_ids": [
+        "R19"
+      ],
+      "evidence_refs": [
+        "raw:6"
+      ]
+    },
+    {
+      "seq": 7,
+      "kind": "log_gap",
+      "log_gap": true,
+      "gap_reason": "queue_drop",
+      "dropped_count": 37,
+      "gap_start_utc": "2026-12-24T01:09:40Z",
+      "gap_end_utc": "2026-12-24T01:10:30Z",
+      "synthetic": true,
+      "summary": "수신 큐 드롭으로 해당 구간 원본 로그 유실(합성 log_gap 레코드)"
+    },
+    {
+      "seq": 8,
+      "kind": "event",
+      "timestamp_utc": "2026-12-24T01:11:50Z",
+      "event_type": "file_write",
+      "host": "web-04",
+      "summary": "인접 서버 웹루트 스크립트 기록",
+      "rule_ids": [
+        "R19"
+      ],
+      "evidence_refs": [
+        "raw:7"
+      ]
+    },
+    {
+      "seq": 9,
+      "kind": "event",
+      "timestamp_utc": "2026-12-24T01:12:30Z",
+      "event_type": "peer_egress_relay",
+      "host": "web-03",
+      "summary": "내부 프록시 릴레이를 통한 외부 송신 의심",
+      "rule_ids": [
+        "R20"
+      ],
+      "evidence_refs": [
+        "raw:8"
+      ]
+    },
+    {
+      "seq": 10,
+      "kind": "alert",
+      "timestamp_utc": "2026-12-24T01:13:00Z",
+      "event_type": "alert",
+      "host": "web-02",
+      "summary": "R19 HIGH 경보 및 스냅샷 번들 2 생성",
+      "rule_ids": [
+        "R19",
+        "R20"
+      ],
+      "evidence_refs": [
+        "bundle:2"
+      ]
+    }
+  ],
+  "evidence_status": {
+    "evidence_level": "추정",
+    "has_log_gap": true,
+    "dropped_events_count": 37,
+    "parse_error_count": 0,
+    "log_continuity_warnings": [
+      "사건 구간에 log_gap(queue_drop, 37건) 이 있어 evidence_level 을 '추정' 이하로 강등했습니다. 원본 로그 재수집·해시 검증 전 승격 불가."
+    ],
+    "chain_integrity": "verified",
+    "bundle_id": "snapshot_web-02_20261224T011300Z_al-000002-9b21d4ef",
+    "bundle_root_hash": "ed6422b3b8989acc5acfd4fa1b8df0c876041a0a24729cb2d3d05d947b569906",
+    "prev_bundle_hash": "35f6e88511a3b5bb3daec95de86da9a20f09af39172b6165d7ebea22ba5b0cb6",
+    "worm_transferred": false
+  },
+  "affected_assets": {
+    "hosts": [
+      "app-01",
+      "db-01",
+      "web-02",
+      "web-03",
+      "web-04"
+    ],
+    "src_ips_masked": [
+      "203.0.113.0/24",
+      "198.51.100.0/24"
+    ],
+    "accounts_masked": [
+      "s***_app",
+      "d***_ro"
+    ],
+    "tables": {
+      "subscribers": 4200,
+      "subscriber_contacts": 1800
+    },
+    "webshell_or_artifacts": [
+      {
+        "host": "web-02",
+        "path": "/var/www/html/uploads/synth_a.php",
+        "sha256": "d24be5e61b51074762a4d50e286933c7e89390b4b6cb7099bfd6146aa16a59ef"
+      },
+      {
+        "host": "web-03",
+        "path": "/var/www/html/uploads/synth_b.php",
+        "sha256": "eb5f5b8b7690f9f9a551128e03832ddfab4668a6ce34d2792f0cb797ba76a315"
+      },
+      {
+        "host": "web-04",
+        "path": "/var/www/html/uploads/synth_c.php",
+        "sha256": "fd381044136adac4d4048d583a950d82a7c039bce332beb8dd79c9a739599e5c"
+      }
+    ]
+  },
+  "damage_scope": {
+    "confirmed_rows_exposed": 6000,
+    "estimated_rows_upper_bound": 9000,
+    "stage": "T+1h",
+    "three_point_estimates": {
+      "T+1h": {
+        "stage": "초동 잠정 구간 (1시간 이내)",
+        "evidence_level": "추정",
+        "rows_range": [
+          6000,
+          9000
+        ]
+      },
+      "T+24h": {
+        "stage": "1차 검증 구간 (24시간 이내)",
+        "evidence_level": "추정",
+        "rows_range": [
+          6000,
+          9000
+        ]
+      },
+      "T+72h": {
+        "stage": "정밀 정산 구간 (72시간 이내)",
+        "evidence_level": "추정",
+        "rows_range": [
+          6000,
+          9000
+        ]
+      }
+    },
+    "regulatory_fine_estimate": ""
+  },
+  "legal_review_items": [
+    {
+      "item": "개인정보 보호법 제34조 유출 통지 해당 여부",
+      "status": "검토 필요 [법무 확인 필요]"
+    },
+    {
+      "item": "정보통신망법 침해사고 신고·이용자 통지 해당 여부",
+      "status": "검토 필요 [법무 확인 필요]"
+    },
+    {
+      "item": "증거 보전 사본의 WORM 이관 및 증거능력 관련 절차",
+      "status": "검토 필요 [외부 변호사 최종 확인 필요]"
+    }
+  ],
+  "attack_chain_graph": {
+    "truncated": false,
+    "limits": {
+      "max_nodes": 200,
+      "max_edges": 500,
+      "assumption": "[가정] UI 보호용 상한"
+    },
+    "nodes": [
+      {
+        "id": "n-ip-ext-1",
+        "node_type": "external_ip",
+        "label_masked": "203.0.113.0/24",
+        "first_seen_utc": "2026-12-24T01:00:00Z",
+        "last_seen_utc": "2026-12-24T01:04:30Z",
+        "compromise_confidence": "observed",
+        "evidence_refs": [
+          "raw:1",
+          "raw:3"
+        ]
+      },
+      {
+        "id": "n-host-app01",
+        "node_type": "host",
+        "label_masked": "app-01",
+        "first_seen_utc": "2026-12-24T01:00:00Z",
+        "last_seen_utc": "2026-12-24T01:07:00Z",
+        "compromise_confidence": "observed",
+        "evidence_refs": [
+          "raw:1",
+          "raw:2"
+        ]
+      },
+      {
+        "id": "n-secret-env",
+        "node_type": "secret_artifact",
+        "label_masked": "/app/.env (DB 자격증명)",
+        "first_seen_utc": "2026-12-24T01:02:10Z",
+        "last_seen_utc": "2026-12-24T01:02:10Z",
+        "compromise_confidence": "observed",
+        "evidence_refs": [
+          "raw:2"
+        ]
+      },
+      {
+        "id": "n-acct-db",
+        "node_type": "account",
+        "label_masked": "d***_ro",
+        "first_seen_utc": "2026-12-24T01:04:30Z",
+        "last_seen_utc": "2026-12-24T01:04:30Z",
+        "compromise_confidence": "inferred",
+        "evidence_refs": [
+          "raw:3"
+        ]
+      },
+      {
+        "id": "n-db-01",
+        "node_type": "host",
+        "label_masked": "db-01",
+        "first_seen_utc": "2026-12-24T01:04:30Z",
+        "last_seen_utc": "2026-12-24T01:04:30Z",
+        "compromise_confidence": "observed",
+        "evidence_refs": [
+          "raw:3"
+        ]
+      },
+      {
+        "id": "n-tbl-subs",
+        "node_type": "db_table",
+        "label_masked": "subscribers",
+        "first_seen_utc": "2026-12-24T01:04:30Z",
+        "last_seen_utc": "2026-12-24T01:04:30Z",
+        "compromise_confidence": "observed",
+        "evidence_refs": [
+          "raw:3"
+        ]
+      },
+      {
+        "id": "n-tbl-contacts",
+        "node_type": "db_table",
+        "label_masked": "subscriber_contacts",
+        "first_seen_utc": "2026-12-24T01:04:30Z",
+        "last_seen_utc": "2026-12-24T01:04:30Z",
+        "compromise_confidence": "inferred",
+        "evidence_refs": [
+          "raw:3"
+        ]
+      },
+      {
+        "id": "n-host-web02",
+        "node_type": "host",
+        "label_masked": "web-02",
+        "first_seen_utc": "2026-12-24T01:09:20Z",
+        "last_seen_utc": "2026-12-24T01:13:00Z",
+        "compromise_confidence": "observed",
+        "evidence_refs": [
+          "raw:5"
+        ]
+      },
+      {
+        "id": "n-host-web03",
+        "node_type": "host",
+        "label_masked": "web-03",
+        "first_seen_utc": "2026-12-24T01:10:40Z",
+        "last_seen_utc": "2026-12-24T01:12:30Z",
+        "compromise_confidence": "inferred",
+        "evidence_refs": [
+          "raw:6",
+          "raw:8"
+        ]
+      },
+      {
+        "id": "n-host-web04",
+        "node_type": "host",
+        "label_masked": "web-04",
+        "first_seen_utc": "2026-12-24T01:11:50Z",
+        "last_seen_utc": "2026-12-24T01:11:50Z",
+        "compromise_confidence": "observed",
+        "evidence_refs": [
+          "raw:7"
+        ]
+      },
+      {
+        "id": "n-ws-a",
+        "node_type": "webshell_file",
+        "label_masked": "synth_a.php",
+        "first_seen_utc": "2026-12-24T01:09:20Z",
+        "last_seen_utc": "2026-12-24T01:09:20Z",
+        "compromise_confidence": "observed",
+        "evidence_refs": [
+          "raw:5"
+        ]
+      },
+      {
+        "id": "n-ws-b",
+        "node_type": "webshell_file",
+        "label_masked": "synth_b.php",
+        "first_seen_utc": "2026-12-24T01:10:40Z",
+        "last_seen_utc": "2026-12-24T01:10:40Z",
+        "compromise_confidence": "inferred",
+        "evidence_refs": [
+          "raw:6"
+        ]
+      },
+      {
+        "id": "n-ws-c",
+        "node_type": "webshell_file",
+        "label_masked": "synth_c.php",
+        "first_seen_utc": "2026-12-24T01:11:50Z",
+        "last_seen_utc": "2026-12-24T01:11:50Z",
+        "compromise_confidence": "observed",
+        "evidence_refs": [
+          "raw:7"
+        ]
+      },
+      {
+        "id": "n-relay",
+        "node_type": "relay_proxy",
+        "label_masked": "web-03 내부 릴레이",
+        "first_seen_utc": "2026-12-24T01:12:30Z",
+        "last_seen_utc": "2026-12-24T01:12:30Z",
+        "compromise_confidence": "observed",
+        "evidence_refs": [
+          "raw:8"
+        ]
+      },
+      {
+        "id": "n-ip-ext-2",
+        "node_type": "external_ip",
+        "label_masked": "198.51.100.0/24",
+        "first_seen_utc": "2026-12-24T01:12:30Z",
+        "last_seen_utc": "2026-12-24T01:12:30Z",
+        "compromise_confidence": "observed",
+        "evidence_refs": [
+          "raw:8"
+        ]
+      }
+    ],
+    "edges": [
+      {
+        "id": "e-01",
+        "source": "n-ip-ext-1",
+        "target": "n-host-app01",
+        "relation": "recon",
+        "rule_ids": [
+          "R03"
+        ],
+        "timestamp_utc": "2026-12-24T01:00:00Z",
+        "event_count": 12,
+        "evidence_hash_refs": [
+          "fd336c1c558d821d129b97f096dda79c1aafc3d4224bb53be80ce5c1c5fac114"
+        ],
+        "requires_hitl": false,
+        "is_gap_inferred": false
+      },
+      {
+        "id": "e-02",
+        "source": "n-host-app01",
+        "target": "n-secret-env",
+        "relation": "credential_access",
+        "rule_ids": [
+          "R18"
+        ],
+        "timestamp_utc": "2026-12-24T01:02:10Z",
+        "event_count": 1,
+        "evidence_hash_refs": [
+          "fcf1df3c083985cb5119e20c4562a2ef4d60342cb43e3bb00cb90e310a09f115"
+        ],
+        "requires_hitl": true,
+        "is_gap_inferred": false
+      },
+      {
+        "id": "e-03",
+        "source": "n-secret-env",
+        "target": "n-acct-db",
+        "relation": "credential_access",
+        "rule_ids": [
+          "R18"
+        ],
+        "timestamp_utc": "2026-12-24T01:02:10Z",
+        "event_count": 1,
+        "evidence_hash_refs": [
+          "fcf1df3c083985cb5119e20c4562a2ef4d60342cb43e3bb00cb90e310a09f115"
+        ],
+        "requires_hitl": true,
+        "is_gap_inferred": false
+      },
+      {
+        "id": "e-04",
+        "source": "n-acct-db",
+        "target": "n-db-01",
+        "relation": "lateral_move",
+        "rule_ids": [
+          "R18"
+        ],
+        "timestamp_utc": "2026-12-24T01:04:30Z",
+        "event_count": 1,
+        "evidence_hash_refs": [
+          "d4168cc105ccf5b248e83d32e09f1963cc9942a8e635dadc80e192a5a4a25c1d"
+        ],
+        "requires_hitl": true,
+        "is_gap_inferred": false
+      },
+      {
+        "id": "e-05",
+        "source": "n-db-01",
+        "target": "n-tbl-subs",
+        "relation": "db_query",
+        "rule_ids": [
+          "R18"
+        ],
+        "timestamp_utc": "2026-12-24T01:04:30Z",
+        "event_count": 3,
+        "evidence_hash_refs": [
+          "d4168cc105ccf5b248e83d32e09f1963cc9942a8e635dadc80e192a5a4a25c1d"
+        ],
+        "requires_hitl": true,
+        "is_gap_inferred": false
+      },
+      {
+        "id": "e-06",
+        "source": "n-db-01",
+        "target": "n-tbl-contacts",
+        "relation": "db_query",
+        "rule_ids": [
+          "R18"
+        ],
+        "timestamp_utc": "2026-12-24T01:04:30Z",
+        "event_count": 2,
+        "evidence_hash_refs": [
+          "d4168cc105ccf5b248e83d32e09f1963cc9942a8e635dadc80e192a5a4a25c1d"
+        ],
+        "requires_hitl": true,
+        "is_gap_inferred": false
+      },
+      {
+        "id": "e-07",
+        "source": "n-host-app01",
+        "target": "n-host-web02",
+        "relation": "lateral_move",
+        "rule_ids": [
+          "R19"
+        ],
+        "timestamp_utc": "2026-12-24T01:09:20Z",
+        "event_count": 1,
+        "evidence_hash_refs": [
+          "303fd2b47240757357a1d150a411ce0fef38da3d2e146ca5a78dd4cb6236fd8f"
+        ],
+        "requires_hitl": true,
+        "is_gap_inferred": false
+      },
+      {
+        "id": "e-08",
+        "source": "n-host-web02",
+        "target": "n-ws-a",
+        "relation": "file_write",
+        "rule_ids": [
+          "R19"
+        ],
+        "timestamp_utc": "2026-12-24T01:09:20Z",
+        "event_count": 1,
+        "evidence_hash_refs": [
+          "d24be5e61b51074762a4d50e286933c7e89390b4b6cb7099bfd6146aa16a59ef"
+        ],
+        "requires_hitl": true,
+        "is_gap_inferred": false
+      },
+      {
+        "id": "e-09",
+        "source": "n-host-web02",
+        "target": "n-host-web03",
+        "relation": "lateral_move",
+        "rule_ids": [
+          "R19"
+        ],
+        "timestamp_utc": "2026-12-24T01:10:40Z",
+        "event_count": 1,
+        "evidence_hash_refs": [
+          "fc6a988893ba4766877577b890ec6ee400564091b4c5c7e382c3be443d42e08c"
+        ],
+        "requires_hitl": true,
+        "is_gap_inferred": true,
+        "gap_reason": "queue_drop"
+      },
+      {
+        "id": "e-10",
+        "source": "n-host-web03",
+        "target": "n-ws-b",
+        "relation": "file_write",
+        "rule_ids": [
+          "R19"
+        ],
+        "timestamp_utc": "2026-12-24T01:10:40Z",
+        "event_count": 1,
+        "evidence_hash_refs": [
+          "eb5f5b8b7690f9f9a551128e03832ddfab4668a6ce34d2792f0cb797ba76a315"
+        ],
+        "requires_hitl": true,
+        "is_gap_inferred": true,
+        "gap_reason": "queue_drop"
+      },
+      {
+        "id": "e-11",
+        "source": "n-host-web03",
+        "target": "n-host-web04",
+        "relation": "lateral_move",
+        "rule_ids": [
+          "R19"
+        ],
+        "timestamp_utc": "2026-12-24T01:11:50Z",
+        "event_count": 1,
+        "evidence_hash_refs": [
+          "0d2a5568dbd3879c0cc7123990c9c1469740d696d64ff76174c83ea50c88878a"
+        ],
+        "requires_hitl": true,
+        "is_gap_inferred": false
+      },
+      {
+        "id": "e-12",
+        "source": "n-host-web04",
+        "target": "n-ws-c",
+        "relation": "file_write",
+        "rule_ids": [
+          "R19"
+        ],
+        "timestamp_utc": "2026-12-24T01:11:50Z",
+        "event_count": 1,
+        "evidence_hash_refs": [
+          "fd381044136adac4d4048d583a950d82a7c039bce332beb8dd79c9a739599e5c"
+        ],
+        "requires_hitl": true,
+        "is_gap_inferred": false
+      },
+      {
+        "id": "e-13",
+        "source": "n-host-web03",
+        "target": "n-relay",
+        "relation": "proxy_relay",
+        "rule_ids": [
+          "R20"
+        ],
+        "timestamp_utc": "2026-12-24T01:12:30Z",
+        "event_count": 4,
+        "evidence_hash_refs": [
+          "aaf4faa0c599a2625deba0ad3ab380efb1d43fe0a835a906caa90f27c3294a7f"
+        ],
+        "requires_hitl": true,
+        "is_gap_inferred": false
+      },
+      {
+        "id": "e-14",
+        "source": "n-relay",
+        "target": "n-ip-ext-2",
+        "relation": "exfil_suspect",
+        "rule_ids": [
+          "R20",
+          "R11"
+        ],
+        "timestamp_utc": "2026-12-24T01:12:30Z",
+        "event_count": 4,
+        "evidence_hash_refs": [
+          "aaf4faa0c599a2625deba0ad3ab380efb1d43fe0a835a906caa90f27c3294a7f"
+        ],
+        "requires_hitl": true,
+        "is_gap_inferred": false
+      },
+      {
+        "id": "e-15",
+        "source": "n-secret-env",
+        "target": "n-tbl-subs",
+        "relation": "correlation",
+        "rule_ids": [
+          "R18"
+        ],
+        "timestamp_utc": "2026-12-24T01:04:30Z",
+        "event_count": 1,
+        "evidence_hash_refs": [
+          "fcf1df3c083985cb5119e20c4562a2ef4d60342cb43e3bb00cb90e310a09f115",
+          "d4168cc105ccf5b248e83d32e09f1963cc9942a8e635dadc80e192a5a4a25c1d"
+        ],
+        "requires_hitl": true,
+        "is_gap_inferred": false
+      }
+    ]
+  },
+  "disclaimer": "법률·손해사정 자문 아님 / 공식 포렌식 증거 아님 [법무 확인 필요] [외부 변호사 최종 확인 필요]"
+}

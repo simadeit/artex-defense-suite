@@ -1,7 +1,7 @@
 title: ARTEX-R19 Linux Persistence Modification or Webroot Script Write
 id: R19
 status: experimental
-description: SSH authorized_keys·cron·systemd 변조 또는 웹루트 내 실행 스크립트 신규 쓰기 단건 탐지.
+description: SSH authorized_keys·cron·systemd 변조 또는 웹루트(/var/www·/srv/www·IIS inetpub/wwwroot·.aspx) 내 실행 스크립트 신규 쓰기 단건 탐지.
 author: ARTEX-Shield Open Source Defense Project
 date: 2026-12-24
 level: high
@@ -17,6 +17,10 @@ detection:
       - "/etc/cron"
       - "/etc/systemd/system"
       - "/var/www/"
+      - "/var/spool/cron/"
+      - "/srv/www/"
+      - "inetpub/wwwroot"
+      - ".aspx"
   condition: selection
 tags:
   - attack.persistence

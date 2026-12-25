@@ -846,10 +846,18 @@ impl StreamEngine {
         sink.flush_low();
     }
 
+/// DFIR 번들 ID 단일 표기: 번들 디렉터리명 = chain_of_custody.bundle_id = LeakLedger 초안 evidence_ref.bundle_id.
+fn snapshot_bundle_id(host: &str, captured_at: i64, alert_id: &str) -> String {
+    let host_safe: String = host.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '_' }).collect();
+    let stamp = format_utc(captured_at).replace(['-', ':'], "");
+    format!("snapshot_{}_{}_{}", if host_safe.is_empty() { "unknown".to_string() } else { host_safe }, stamp, alert_id)
+}
+
     fn write_snapshot(&mut self, dir: &Path, e: &EmittedAlert) -> Result<PathBuf, String> {
         let host_safe: String = e.host.chars().map(|c| if c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.' { c } else { '_' }).collect();
         let stamp = format_utc(e.captured_at).replace(['-', ':'], "");
-        let bundle_id = format!("snapshot_{}_{}_{}", if host_safe.is_empty() { "unknown".into() } else { host_safe }, stamp, e.id);
+        let bundle_id = Self::snapshot_bundle_id(&e.host, e.captured_at, &e.id);
+        let _ = (&host_safe, &stamp);
         let bundle = dir.join(&bundle_id);
         fs::create_dir_all(&bundle).map_err(|x| x.to_string())?;
         set_mode(&bundle, 0o700);
@@ -907,7 +915,7 @@ impl StreamEngine {
             ("trigger_rule_id", Json::Str(e.rule_id.clone())),
             ("trigger_level", Json::Str(e.level.clone())),
             ("mode", Json::Str("read_only_non_destructive".into())),
-            ("legal_notice", Json::Str("[외부 변호사 최종 확인 필요] 로컬 SHA-256 스냅샷은 자체 무결성 참고용이며 공식 포렌식 증거능력을 보장하지 않습니다.".into())),
+            ("legal_notice", Json::Str("[외부 변호사 최종 확인 필요] 법률·손해사정 자문 아님 / 공식 포렌식 증거 아님. 로컬 SHA-256 스냅샷은 자체 무결성 참고용이며 공식 포렌식 증거능력을 보장하지 않습니다.".into())),
         ]);
         write_private(&bundle.join("chain_of_custody.json"), format!("{}\n", json::dumps_pretty(&custody)).as_bytes())?;
 
@@ -987,7 +995,7 @@ impl StreamEngine {
             (
                 "evidence_ref",
                 json::obj(vec![
-                    ("bundle_id", Json::Str(format!("snapshot-{}", e.id))),
+                    ("bundle_id", Json::Str(Self::snapshot_bundle_id(&e.host, e.captured_at, &e.id))),
                     ("bundle_root_hash", Json::Str(bundle_root)),
                     ("manifest_path", Json::Str("manifest.sha256".into())),
                     ("worm_transferred", Json::Bool(false)),
@@ -1000,7 +1008,7 @@ impl StreamEngine {
                     json::obj(vec![("item", Json::Str("정보통신망법 침해사고 신고·이용자 통지 해당 여부".into())), ("status", Json::Str("검토 필요 [법무 확인 필요]".into()))]),
                 ]),
             ),
-            ("disclaimer", Json::Str("[법무 확인 필요] 실시간 기술 로그 기반 잠정 추정치이며, 금전 피해·과징금·법적 신고 의무 판단을 대체하지 않습니다.".into())),
+            ("disclaimer", Json::Str("법률·손해사정 자문 아님 / 공식 포렌식 증거 아님. [외부 변호사 최종 확인 필요] [법무 확인 필요] 실시간 기술 로그 기반 잠정 추정치이며, 금전 피해·과징금·법적 신고 의무 판단을 대체하지 않습니다.".into())),
         ]);
         let path = dir.join(format!("leakledger_draft_{}.json", e.id));
         write_private(&path, format!("{}\n", json::dumps_pretty(&doc)).as_bytes())

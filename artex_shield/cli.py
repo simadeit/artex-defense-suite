@@ -51,7 +51,12 @@ def read_jsonl(path: Path) -> list[dict[str, Any]]:
 
 
 def _detector(args: argparse.Namespace) -> SigmaDetector:
-    return SigmaDetector(rules_dir=args.rules, thresholds_path=args.thresholds)
+    # H7 fail-closed: 입력 로그의 approved 값은 기본 신뢰하지 않는다(--trust-approved 명시 opt-in 시에만 신뢰).
+    return SigmaDetector(
+        rules_dir=args.rules,
+        thresholds_path=args.thresholds,
+        trust_approved=bool(getattr(args, "trust_approved", False)),
+    )
 
 
 def cmd_detect(args: argparse.Namespace) -> int:
@@ -302,6 +307,11 @@ def build_parser() -> argparse.ArgumentParser:
     d.add_argument("--out-dir", default=str(DEFAULT_OUT))
     d.add_argument("--ecs", action="store_true", help="ECS/Wazuh 호환 JSONL도 함께 저장")
     d.add_argument("--json", action="store_true", help="결과를 JSON으로 표준출력")
+    d.add_argument(
+        "--trust-approved",
+        action="store_true",
+        help="입력 로그의 approved=true 를 신뢰해 R22~R25 억제를 허용(기본: 신뢰하지 않음, fail-closed)",
+    )
     d.set_defaults(func=cmd_detect)
 
     e = sub.add_parser("estimate", help="JSONL 로그 → 6단계 피해규모 추정")

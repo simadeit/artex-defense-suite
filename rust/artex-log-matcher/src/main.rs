@@ -20,7 +20,7 @@ fn usage() -> String {
     USAGE.replacen("{}", stream::STREAM_USAGE.trim_end(), 1).replacen("{}", stream::HITL_NOTICE, 1)
 }
 
-const USAGE: &str = "artex-log-matcher — ARTEX-Shield 고속 로그·Sigma 룰 매칭 CLI (std 전용)\n\n사용법:\n  artex-log-matcher --version\n  artex-log-matcher match --rules <dir> --events <jsonl> [--thresholds <yaml>] [--out <json>] [--ecs-out <jsonl>] [--strict] [--untrusted-input]\n  artex-log-matcher bench --rules <dir> --events <jsonl> [--thresholds <yaml>] --repeat <N>\n{}\n{}\n";
+const USAGE: &str = "artex-log-matcher — ARTEX-Shield 고속 로그·Sigma 룰 매칭 CLI (std 전용)\n\n사용법:\n  artex-log-matcher --version\n  artex-log-matcher match --rules <dir> --events <jsonl> [--thresholds <yaml>] [--out <json>] [--ecs-out <jsonl>] [--strict] [--untrusted-input] [--trusted-input]\n  artex-log-matcher bench --rules <dir> --events <jsonl> [--thresholds <yaml>] --repeat <N>\n{}\n{}\n";
 
 struct Args {
     rules: Option<PathBuf>,
@@ -31,10 +31,11 @@ struct Args {
     repeat: usize,
     strict: bool,
     untrusted_input: bool,
+    trusted_input: bool,
 }
 
 fn parse_args(rest: &[String]) -> Result<Args, String> {
-    let mut a = Args { rules: None, events: None, thresholds: None, out: None, ecs_out: None, repeat: 1, strict: false, untrusted_input: false };
+    let mut a = Args { rules: None, events: None, thresholds: None, out: None, ecs_out: None, repeat: 1, strict: false, untrusted_input: false, trusted_input: false };
     let mut i = 0;
     while i < rest.len() {
         let key = rest[i].as_str();
@@ -44,6 +45,7 @@ fn parse_args(rest: &[String]) -> Result<Args, String> {
         match key {
             "--strict" => { a.strict = true; i += 1; continue; }
             "--untrusted-input" => { a.untrusted_input = true; i += 1; continue; }
+            "--trusted-input" => { a.trusted_input = true; i += 1; continue; }
             "--rules" => a.rules = Some(PathBuf::from(val()?)),
             "--events" => a.events = Some(PathBuf::from(val()?)),
             "--thresholds" => a.thresholds = Some(PathBuf::from(val()?)),
@@ -85,7 +87,8 @@ fn detected_ids(alerts: &[Alert]) -> Vec<String> {
 
 fn run_match(a: &Args) -> Result<(), String> {
     let mut det = Detector::new(a.rules.as_ref().unwrap(), a.thresholds.as_deref())?;
-    det.trust_approved = !a.untrusted_input;
+    // H7 fail-closed: 기본은 입력 approved 를 신뢰하지 않음. --trusted-input 명시 opt-in 시에만 신뢰(--untrusted-input 이 함께 오면 fail-closed 우선).
+    det.trust_approved = a.trusted_input && !a.untrusted_input;
     let (events, parse_warnings) = read_events(a.events.as_ref().unwrap(), a.strict)?;
     for w in &parse_warnings {
         eprintln!("경고: {}", w);

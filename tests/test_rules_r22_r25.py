@@ -47,7 +47,9 @@ def _load_fixture() -> list[dict]:
 
 
 def _detector() -> SigmaDetector:
-    return SigmaDetector(rules_dir=RULES, thresholds_path=THRESHOLDS)
+    # fixture 의 negative 라벨 중 approved=true 케이스는 "승인 작업 억제" 의미이므로 명시 opt-in(신뢰) 탐지기로 평가한다.
+    # 기본(fail-closed)에서는 approved=true 여도 탐지되어야 하며 test_v031_hardening.py 에서 검증한다.
+    return SigmaDetector(rules_dir=RULES, thresholds_path=THRESHOLDS, trust_approved=True)
 
 
 def _rust_bin() -> Path:
@@ -116,7 +118,7 @@ def test_parity_python_rust_on_r22_r25_fixture(tmp_path: Path) -> None:
     out = tmp_path / "rust.json"
     ecs = tmp_path / "rust.ecs.jsonl"
     subprocess.run(
-        [str(binary), "match", "--rules", str(RULES), "--events", str(FIXTURE), "--thresholds", str(THRESHOLDS),
+        [str(binary), "match", "--rules", str(RULES), "--events", str(FIXTURE), "--thresholds", str(THRESHOLDS), "--trusted-input",
          "--out", str(out), "--ecs-out", str(ecs)],
         check=True, capture_output=True,
     )
@@ -144,7 +146,7 @@ def test_parity_python_rust_mixed_existing_and_new(tmp_path: Path) -> None:
     py_alerts = [a.to_dict() for a in det.evaluate_events(events)]
     out = tmp_path / "rust.json"
     subprocess.run(
-        [str(binary), "match", "--rules", str(RULES), "--events", str(src), "--thresholds", str(THRESHOLDS), "--out", str(out)],
+        [str(binary), "match", "--rules", str(RULES), "--events", str(src), "--thresholds", str(THRESHOLDS), "--trusted-input", "--out", str(out)],
         check=True, capture_output=True,
     )
     rs = json.loads(out.read_text(encoding="utf-8"))

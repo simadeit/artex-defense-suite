@@ -416,7 +416,8 @@ def _path_field_str(event: dict[str, Any], key: str) -> str:
     raw = str(event.get(key, ""))
     if key in _PATH_FIELDS:
         cwd = str(event.get("cwd", "")) if key in ("target_path", "path") and event.get("cwd") else None
-        return normalize_posix_path(raw, cwd=cwd)
+        # Windows 경로 구분자(\)를 POSIX(/)로 통일해 IIS 등 Windows 경로도 동일 룰로 매칭한다.
+        return normalize_posix_path(raw.replace("\\", "/"), cwd=cwd.replace("\\", "/") if cwd else cwd)
     return raw
 
 
@@ -440,7 +441,11 @@ def _match_field(event: dict[str, Any], key: str, expected: Any) -> bool:
 
     actual_val = _path_field_str(event, key)
     if isinstance(expected, list):
-        return any(actual_val == str(item) or actual_val.endswith("/" + str(item)) for item in expected)
+        actual_low = actual_val.lower()
+        return any(
+            actual_low == str(item).lower() or actual_low.endswith("/" + str(item).lower())
+            for item in expected
+        )
     return actual_val == str(expected) or actual_val.lower() == str(expected).lower()
 
 
@@ -451,6 +456,23 @@ def event_matches_rule(event: dict[str, Any], rule: dict[str, Any]) -> bool:
     return all(_match_field(event, k, v) for k, v in selection.items())
 
 
+_SECRET_READ_SOURCE_TYPES = frozenset({"file_read", "file_event", "file_access", "secret_file_read"})
+
+
+def _promote_web_config_secret_read(ev: dict[str, Any]) -> dict[str, Any]:
+    """R18 확장(AntiFox G-03): IIS `web.config` 자격증명 파일 열람을 secret_file_read 로 승격한다.
+
+    쓰기(file_write)는 승격하지 않는다(R19 웹셸 쓰기 경로와 분리).
+    """
+    et = str(ev.get("event_type", ""))
+    if et not in _SECRET_READ_SOURCE_TYPES or et == "secret_file_read":
+        return ev
+    for key in ("target_path", "path"):
+        if key in ev and _path_field_str(ev, key).lower().rsplit("/", 1)[-1] == "web.config":
+            return {**ev, "event_type": "secret_file_read"}
+    return ev
+
+
 class SigmaDetector:
     """Sigma 룰 기반 JSONL 스트림 탐지기 + R16 상관 분석기."""
 
@@ -459,7 +481,7 @@ class SigmaDetector:
         rules_dir: str | Path,
         thresholds_path: str | Path | None = None,
         *,
-        trust_approved: bool = True,
+        trust_approved: bool = False,
     ) -> None:
         self.rules = load_sigma_rules(rules_dir)
         self.thresholds = load_thresholds(thresholds_path)
@@ -482,6 +504,7 @@ class SigmaDetector:
                 ({**ev, "approved": "false"} if "approved" in ev else ev)
                 for ev in events
             ]
+        event_list = [_promote_web_config_secret_read(ev) for ev in event_list]
         alerts: list[Alert] = []
         fired_by_src: dict[str, set[str]] = defaultdict(set)
         host_hits: list[tuple[str, str, str, int | None, dict[str, Any]]] = []

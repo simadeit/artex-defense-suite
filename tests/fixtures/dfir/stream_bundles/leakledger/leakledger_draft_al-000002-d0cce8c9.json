@@ -1,0 +1,61 @@
+{
+  "schema_version": "artex.stream_to_leakledger.v1",
+  "draft_id": "draft-al-000002-d0cce8c9",
+  "target_track": "ops_incident_draft",
+  "status": "draft_unverified",
+  "source_engine": "artex-log-matcher/stream",
+  "source_version": "0.3.0",
+  "created_at_utc": "2026-12-24T23:55:05Z",
+  "timeline": {
+    "earliest_compromise_at_utc": "2026-12-24T22:00:05Z",
+    "alert_triggered_at_utc": "2026-12-24T23:55:05Z",
+    "snapshot_window_start_utc": "2026-12-24T22:00:05Z",
+    "snapshot_window_end_utc": "2026-12-24T23:55:05Z"
+  },
+  "trigger_alerts": [
+    {
+      "rule_id": "R20",
+      "title": "ARTEX-R20 Unauthorized Internal Proxy Relay or Peer Egress Pivot",
+      "level": "high",
+      "matched_count": 1,
+      "correlated_rules": [],
+      "requires_hitl": true
+    }
+  ],
+  "affected_assets": {
+    "hosts": [
+      "app-03"
+    ],
+    "src_ips_masked": [
+      "10.0.0.0/24"
+    ],
+    "accounts_masked": [],
+    "tables": {}
+  },
+  "damage_estimate": {
+    "evidence_level": "미확인",
+    "confirmed_rows_exposed": null,
+    "estimated_rows_upper_bound": null,
+    "stage": "T+1h",
+    "has_log_gap": false,
+    "dropped_events_count": 0,
+    "log_continuity_warnings": []
+  },
+  "evidence_ref": {
+    "bundle_id": "snapshot_app-03_20261224T235505Z_al-000002-d0cce8c9",
+    "bundle_root_hash": "46251f0f2cd89392458418e126805435fee64bb13d2ec627e322c527d8c935a6",
+    "manifest_path": "manifest.sha256",
+    "worm_transferred": false
+  },
+  "legal_review_items": [
+    {
+      "item": "개인정보 보호법 제34조 유출 통지 해당 여부",
+      "status": "검토 필요 [법무 확인 필요]"
+    },
+    {
+      "item": "정보통신망법 침해사고 신고·이용자 통지 해당 여부",
+      "status": "검토 필요 [법무 확인 필요]"
+    }
+  ],
+  "disclaimer": "법률·손해사정 자문 아님 / 공식 포렌식 증거 아님. [외부 변호사 최종 확인 필요] [법무 확인 필요] 실시간 기술 로그 기반 잠정 추정치이며, 금전 피해·과징금·법적 신고 의무 판단을 대체하지 않습니다."
+}

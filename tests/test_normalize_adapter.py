@@ -197,16 +197,17 @@ def test_cli_normalize_end_to_end(tmp_path: Path):
 # ---------------------------------------------------------------------------
 
 
-def _parity(events_path: Path, tmp_path: Path) -> tuple[list[dict], set[str]]:
+def _parity(events_path: Path, tmp_path: Path, trust_approved: bool = False) -> tuple[list[dict], set[str]]:
+    # H7 fail-closed 기본. 정규화 Allowlist 가 부여한 approved=true 억제는 명시 opt-in(trust_approved)에서만 동작한다.
     binary = _rust_bin()
     events = [json.loads(l) for l in events_path.read_text(encoding="utf-8").splitlines() if l.strip()]
-    det = SigmaDetector(rules_dir=RULES, thresholds_path=THRESHOLDS)
+    det = SigmaDetector(rules_dir=RULES, thresholds_path=THRESHOLDS, trust_approved=trust_approved)
     py_alerts = [a.to_dict() for a in det.evaluate_events(events)]
     rs_out = tmp_path / (events_path.stem + ".rust.json")
     rs_ecs = tmp_path / (events_path.stem + ".rust.ecs.jsonl")
     subprocess.run(
         [str(binary), "match", "--rules", str(RULES), "--events", str(events_path), "--thresholds", str(THRESHOLDS),
-         "--out", str(rs_out), "--ecs-out", str(rs_ecs)],
+         "--out", str(rs_out), "--ecs-out", str(rs_ecs), *(["--trusted-input"] if trust_approved else [])],
         check=True, capture_output=True,
     )
     rs = json.loads(rs_out.read_text(encoding="utf-8"))
@@ -237,7 +238,7 @@ def test_e2e_cloudtrail_python_rust_parity(tmp_path: Path):
 
     alerts2, _ = _parity(
         _normalize_to(tmp_path, CLOUDTRAIL, "ct_allow", "--approved-actor",
-                      "arn:aws:iam::111122223333:user/patch-automation"), tmp_path)
+                      "arn:aws:iam::111122223333:user/patch-automation"), tmp_path, trust_approved=True)
     assert len([a for a in alerts2 if a["rule_id"] == "R22"]) == 8
 
 
@@ -245,7 +246,7 @@ def test_e2e_k8s_python_rust_parity(tmp_path: Path):
     alerts, ids = _parity(_normalize_to(tmp_path, K8S, "k8s"), tmp_path)
     assert "R23" in ids
     assert len([a for a in alerts if a["rule_id"] == "R23"]) == 6  # 무인증/거부 exec 3 + 대량 pull 1 + 태그 덮어쓰기 2
-    alerts2, _ = _parity(_normalize_to(tmp_path, K8S, "k8s_allow", "--approved-src-ip", "192.0.2.21"), tmp_path)
+    alerts2, _ = _parity(_normalize_to(tmp_path, K8S, "k8s_allow", "--approved-src-ip", "192.0.2.21"), tmp_path, trust_approved=True)
     assert len([a for a in alerts2 if a["rule_id"] == "R23"]) == 5
 
 
@@ -254,5 +255,5 @@ def test_e2e_web_python_rust_parity(tmp_path: Path):
     assert {"R25", "R03"} <= ids
     r25_src = sorted(a["src_ip"] for a in alerts if a["rule_id"] == "R25")
     assert r25_src == ["192.0.2.41", "203.0.113.70", "203.0.113.71"]
-    alerts2, _ = _parity(_normalize_to(tmp_path, WEB, "web_allow", "--approved-src-ip", "192.0.2.41"), tmp_path)
+    alerts2, _ = _parity(_normalize_to(tmp_path, WEB, "web_allow", "--approved-src-ip", "192.0.2.41"), tmp_path, trust_approved=True)
     assert sorted(a["src_ip"] for a in alerts2 if a["rule_id"] == "R25") == ["203.0.113.70", "203.0.113.71"]
