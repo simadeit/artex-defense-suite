@@ -1,6 +1,6 @@
 [package]
 name = "artex-log-matcher"
-version = "0.3.0"
+version = "0.5.0"
 edition = "2021"
 description = "ARTEX-Shield 고속 로그·Sigma YAML 룰 매칭 및 ECS/Wazuh JSONL 출력 CLI (std 전용, 외부 크레이트 0건)"
 license = "Apache-2.0"

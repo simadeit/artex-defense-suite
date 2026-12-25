@@ -177,7 +177,8 @@ def _assert_parity(events: list[dict], tmp_path: Path) -> tuple[list[dict], dict
 def test_rust_version_and_rules_loaded() -> None:
     binary = _rust_bin()
     v = subprocess.run([str(binary), "--version"], check=True, capture_output=True, text=True).stdout.strip()
-    assert v == "artex-log-matcher 0.3.0"
+    from artex_shield import __version__
+    assert v == f"artex-log-matcher {__version__}"
 
 
 def test_parity_e2e_demo_events(tmp_path: Path) -> None:

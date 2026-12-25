@@ -19,6 +19,20 @@
 
 ---
 
+> **`127.0.0.1 ONLY · READ-ONLY · ZERO OUTBOUND · HITL ENFORCED`**
+> 95만 건 공개 로그 실측 `362 → 47,505 lps` · ATT&CK 탐지 `30.0% → 86.7%` · 평문 IP `0건` ([재현 벤치마크](./docs/BENCHMARKS.md) · [파일럿 법무 고지](./docs/PILOT_NOTICE.md))
+
+### 60초 `--network=none` 단발 로컬 진단 (복사-붙여넣기 3줄)
+```bash
+docker build -t artex-shield:local .
+mkdir -p logs out && cp /path/to/your-yesterday.log ./logs/
+docker run --rm --network=none --read-only --cap-drop=ALL -v "$(pwd)/logs:/data/logs:ro" -v "$(pwd)/out:/data/out" artex-shield:local python3 -m artex_shield audit-once --input /data/logs --format auto --out-html /data/out/health-report.html --out-json /data/out/health-report.json
+```
+- **14일 Shadow Mode 대시보드:** `docker compose up -d` → `http://127.0.0.1:8787` (경보 0건이어도 `[샘플 공격 체인 체험]` 1-클릭 지원 · [Docker Quickstart](./docs/QUICKSTART_DOCKER.md))
+- **완전 철수 (흔적 0 삭제):** `docker compose down -v`
+
+---
+
 ## 한눈에 보기
 
 | | 유출장부 (LeakLedger) | ARTEX Shield |

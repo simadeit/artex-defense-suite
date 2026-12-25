@@ -2,9 +2,12 @@
 
 - 표준 라이브러리 http.server 기반 (외부 웹 프레임워크 0건, 외부 CDN/폰트/스크립트 0건).
 - 기본 127.0.0.1:8787 루프백 바인딩 (비루프백은 명시적 허용 또는 컨테이너 예외 시 경고와 함께만 허용).
-- 기존 CDO 96/100 PASS 정적 HTML DFIR Inspector UI를 기반으로,
-  실시간 경보(--alerts)·영속 상태(--state-file)·증거 영수증/Triage(--triage) 라이브 패널과
-  /api/health, /api/summary, /api/alerts, /api/receipts JSON API를 제공한다.
+- CDO UX 설계 반영:
+  1. 상단 고정 바: 127.0.0.1 ONLY · READ-ONLY · ZERO OUTBOUND · HITL ENFORCED (README와 1:1 일치)
+  2. 라이브 하트비트: 경보 0건이어도 '정상 감시 중 · 수신 이벤트 N건 · 외부 전송 0B' 펄스 표시
+  3. 1-클릭 [샘플 공격 체인 체험] DEMO 토글 (내장 합성 R19 + CORR-G04 + log_gap, 1-클릭 실데이터 복귀)
+  4. 보안 코드 -> CTO 평문 1줄 번역 + 하단 고정 '자동 차단 없음 · 확인 권장 사항'
+  5. 완전 철수 1줄: docker compose down -v (흔적 0 완전 철수)
 """
 
 from __future__ import annotations
@@ -26,6 +29,7 @@ from artex_shield.ai_triage import (
     mask_sensitive_text,
     run_triage,
 )
+from artex_shield.health_report import RULE_PLAIN_TRANSLATIONS, translate_rule
 
 ensure_import_path()
 
@@ -43,12 +47,78 @@ from dashboard.server import (  # noqa: E402
 
 DEFAULT_DASHBOARD_PORT = 8787
 MAX_ALERTS_LIMIT = 500
+TRUST_BAR_BADGE = "127.0.0.1 ONLY · READ-ONLY · ZERO OUTBOUND · HITL ENFORCED"
+
+# 내장 합성 DEMO 공격 체인 (실제 IP·회사명 0건, RFC-safe 익명 표기만 사용)
+DEMO_SYNTHETIC_ALERTS: list[dict[str, Any]] = [
+    {
+        "alert_id": "demo-r19-001",
+        "rule_id": "R19",
+        "title": "Linux Webroot Script / Persistence Creation (DEMO)",
+        "severity": "critical",
+        "level": "critical",
+        "src_ip_anon": "198.51.100.x",
+        "host": "HOST-01",
+        "timestamp_utc": "2026-12-25T14:05:12Z",
+        "matched_count": 3,
+        "evidence_summary": "웹루트(/var/www/html/.cache_sync.php) 신규 스크립트 생성 + cron 지속성 시도 (합성 DEMO)",
+        "correlated_rules": ["R17", "R19"],
+        "requires_hitl": True,
+    },
+    {
+        "alert_id": "demo-corr-g04-002",
+        "rule_id": "CORR-G04",
+        "title": "CloudTrail Privilege Escalation -> Secret Enum -> Remote Exec (DEMO)",
+        "severity": "critical",
+        "level": "critical",
+        "src_ip_anon": "198.51.100.x",
+        "host": "HOST-CLOUD-01",
+        "timestamp_utc": "2026-12-25T14:08:44Z",
+        "matched_count": 4,
+        "evidence_summary": "AttachRolePolicy -> BatchGetSecretValue -> SSM SendCommand 교차 상관 체인 (합성 DEMO)",
+        "correlated_rules": ["R13", "R09", "R22"],
+        "requires_hitl": True,
+    },
+    {
+        "alert_id": "demo-log-gap-003",
+        "rule_id": "log_gap",
+        "title": "log_gap(queue_drop, 12건) — 로그 누락으로 추정 등급 (DEMO)",
+        "severity": "medium",
+        "level": "medium",
+        "src_ip_anon": "unknown",
+        "host": "HOST-01",
+        "timestamp_utc": "2026-12-25T14:09:00Z",
+        "matched_count": 12,
+        "evidence_summary": "로그 수집 버퍼 12건 드롭 감지 — 해당 구간은 추정 등급으로 표기 (합성 DEMO)",
+        "correlated_rules": [],
+        "requires_hitl": True,
+    },
+]
+
+_TOP_TRUST_BAR_HTML = f"""
+<div id="artex-trust-bar" style="position:sticky;top:0;z-index:40;background:#0b1220;border-bottom:1px solid #1e293b;padding:8px 20px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:10px;font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:12px;color:#e2e8f0;">
+  <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;">
+    <span id="trust-badge-text" style="padding:3px 9px;border:1px solid #22c55e;border-radius:4px;background:#052e16;color:#86efac;font-weight:700;letter-spacing:0.03em;">{TRUST_BAR_BADGE}</span>
+    <span id="heartbeat-pill" style="display:inline-flex;align-items:center;gap:6px;padding:3px 9px;border:1px solid #334155;border-radius:4px;background:#111827;color:#cbd5e1;">
+      <span id="heartbeat-dot" style="width:8px;height:8px;border-radius:50%;background:#22c55e;display:inline-block;"></span>
+      <span id="heartbeat-text">정상 감시 중 · 수신 이벤트 0건 · 외부 전송 0B</span>
+    </span>
+  </div>
+  <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap;">
+    <button id="demo-toggle-btn" type="button" style="cursor:pointer;padding:4px 10px;border-radius:4px;border:1px solid #3b82f6;background:#1d4ed8;color:#ffffff;font-weight:700;font-size:12px;">[샘플 공격 체인 체험]</button>
+  </div>
+</div>
+<div id="demo-mode-banner" style="display:none;background:#451a03;border-bottom:1px solid #f59e0b;color:#fde68a;padding:8px 20px;font-size:12.5px;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;">
+  <span><strong>DEMO MODE</strong> — 내장 합성 공격 체인(<code>R19</code> 웹루트 스크립트 생성 + <code>CORR-G04</code> CloudTrail 교차 상관 + <code>log_gap</code>)을 체험 중입니다. 실제 운영 데이터가 아닙니다.</span>
+  <button id="demo-exit-btn" type="button" style="cursor:pointer;padding:3px 9px;border-radius:4px;border:1px solid #fcd34d;background:#78350f;color:#fef3c7;font-weight:700;font-size:12px;">실데이터로 복귀</button>
+</div>
+"""
 
 _SHADOW_LIVE_WIDGET = """
 <section id="shadow-live-panel" class="card" style="margin:16px 24px;padding:16px;border:1px solid #263042;background:#111827;border-radius:8px;">
   <div style="display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;margin-bottom:12px;">
     <div>
-      <strong style="font-size:15px;color:#f8fafc;">Shadow Mode Live · Evidence Receipts &amp; Opt-in AI Triage</strong>
+      <strong style="font-size:15px;color:#f8fafc;">Shadow Mode Live · Evidence Receipts &amp; CTO 평문 번역</strong>
       <span id="shadow-live-mode" style="margin-left:8px;font-size:12px;padding:2px 8px;border:1px solid #334155;border-radius:4px;color:#93c5fd;">LIVE</span>
     </div>
     <div style="font-size:12px;color:#94a3b8;">
@@ -73,31 +143,86 @@ _SHADOW_LIVE_WIDGET = """
       <div id="kpi-receipt-id" style="font-size:13px;font-weight:600;color:#86efac;">-</div>
     </div>
   </div>
+  <div id="shadow-plain-signals" style="padding:10px;border:1px solid #1f2937;background:#0b0f17;border-radius:6px;font-size:13px;color:#cbd5e1;margin-bottom:10px;">
+    시그널 평문 번역을 불러오는 중...
+  </div>
   <div id="shadow-receipts-box" style="padding:10px;border:1px solid #1f2937;background:#0b0f17;border-radius:6px;font-size:13px;color:#cbd5e1;">
     증거 영수증 및 Triage 요약을 불러오는 중...
   </div>
+  <div id="shadow-recommended-action" style="margin-top:10px;padding:8px 10px;border-left:3px solid #60a5fa;background:#0b0f17;font-size:12.5px;color:#e2e8f0;">
+    자동 차단 없음 · 확인 권장 사항: 경보 0건 시 정상 감시 중입니다. 우측 상단 <strong>[샘플 공격 체인 체험]</strong>으로 R19·CORR-G04 탐지 화면을 즉시 미리 볼 수 있습니다.
+  </div>
 </section>
+<footer id="artex-undo-footer" style="margin:12px 24px 24px 24px;padding:10px 14px;border:1px solid #1f2937;background:#0b0f17;border-radius:6px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;font-size:12px;color:#94a3b8;">
+  <span>완전 철수 (흔적 0 삭제): <code style="color:#f8fafc;background:#1e293b;padding:2px 6px;border-radius:4px;">docker compose down -v</code></span>
+  <span>127.0.0.1 ONLY · READ-ONLY · ZERO OUTBOUND · HITL ENFORCED</span>
+</footer>
 <script>
 (function(){
+  var demoMode = false;
   function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c];});}
+  function updateDemoChrome(){
+    var banner = document.getElementById('demo-mode-banner');
+    var btn = document.getElementById('demo-toggle-btn');
+    var modeTag = document.getElementById('shadow-live-mode');
+    if(banner) banner.style.display = demoMode ? 'flex' : 'none';
+    if(btn) btn.textContent = demoMode ? '[실데이터로 복귀]' : '[샘플 공격 체인 체험]';
+    if(modeTag) modeTag.textContent = demoMode ? 'DEMO' : 'LIVE';
+  }
   async function refreshShadow(){
     try{
-      var sRes = await fetch('/api/summary');
+      var q = demoMode ? '?demo=1' : '';
+      var sRes = await fetch('/api/summary' + q);
       if(!sRes.ok) return;
       var s = await sRes.json();
-      document.getElementById('kpi-total-alerts').textContent = String(s.alerts ? s.alerts.total : 0);
-      document.getElementById('kpi-high-alerts').textContent = String(s.alerts ? s.alerts.high_priority_count : 0);
+      var total = (s.alerts && s.alerts.total) || 0;
+      var high = (s.alerts && s.alerts.high_priority_count) || 0;
+      document.getElementById('kpi-total-alerts').textContent = String(total);
+      document.getElementById('kpi-high-alerts').textContent = String(high);
+      var hb = s.heartbeat || {};
+      var evObs = hb.events_observed != null ? hb.events_observed : total;
+      var hbEl = document.getElementById('heartbeat-text');
+      if(hbEl){
+        hbEl.textContent = (demoMode ? 'DEMO 체험 중' : '정상 감시 중') + ' · 수신 이벤트 ' + evObs + '건 · 외부 전송 0B';
+      }
       var st = s.state_file || {};
-      document.getElementById('kpi-state-status').textContent = st.exists ? (st.size_bytes + ' B / salt:' + (st.salt_mode_octal || 'none')) : '미연결';
-      var rRes = await fetch('/api/receipts');
+      document.getElementById('kpi-state-status').textContent = st.exists ? (st.size_bytes + ' B / salt ' + (st.salt_mode_octal || 'n/a')) : '미생성 (단발/대기)';
+      var rc = s.triage || {};
+      document.getElementById('kpi-receipt-id').textContent = rc.receipt_id || 'offline';
+
+      var aRes = await fetch('/api/alerts' + (demoMode ? '?demo=1&limit=10' : '?limit=10'));
+      if(aRes.ok){
+        var aDoc = await aRes.json();
+        var list = aDoc.alerts || [];
+        var sigBox = document.getElementById('shadow-plain-signals');
+        var recBox = document.getElementById('shadow-recommended-action');
+        if(list.length === 0){
+          sigBox.innerHTML = '<span style="color:#86efac;"><strong>현재 탐지된 이상 징후 0건</strong></span> — 정상 감시 중(외부 전송 0B). 우측 상단 <code>[샘플 공격 체인 체험]</code> 버튼으로 R19·CORR-G04 화면을 바로 체험할 수 있습니다.';
+          recBox.innerHTML = '자동 차단 없음 · 확인 권장 사항: 현재 추가 조치 불필요 (정상 감시 유지)';
+        } else {
+          var rows = '<div style="font-size:12px;color:#93c5fd;margin-bottom:6px;"><strong>보안 코드 → CTO 평문 1줄 번역</strong></div>';
+          list.slice(0, 6).forEach(function(it){
+            rows += '<div style="padding:6px 0;border-top:1px solid #1f2937;">';
+            rows += '<code><strong>' + esc(it.rule_id) + '</strong></code> ';
+            rows += '<span style="font-size:11px;padding:1px 6px;border-radius:3px;background:#1e293b;color:#fca5a5;">' + esc(String(it.severity||'medium').toUpperCase()) + '</span> ';
+            rows += '<span>' + esc(it.plain_ko || it.title || '') + '</span>';
+            if(it.plain_en){ rows += ' <span style="color:#94a3b8;font-size:11.5px;">(' + esc(it.plain_en) + ')</span>'; }
+            rows += '</div>';
+          });
+          sigBox.innerHTML = rows;
+          var firstCheck = list[0].recommended_check || '관련 호스트 로그 및 인증 이력 확인';
+          recBox.innerHTML = '자동 차단 없음 · 확인 권장 사항: <strong>' + esc(firstCheck) + '</strong>';
+        }
+      }
+
+      var rRes = await fetch('/api/receipts' + q);
       if(rRes.ok){
         var r = await rRes.json();
         var rcpt = r.evidence_receipt || {};
-        document.getElementById('kpi-receipt-id').textContent = rcpt.receipt_id || '없음';
+        var items = r.items || [];
         var box = document.getElementById('shadow-receipts-box');
-        var items = r.triage_items || [];
-        if(!items.length){
-          box.innerHTML = '<div>고위험(HIGH/CRITICAL/CORR-*) 경보가 없습니다. (평문 IP 잔류: 0건 · Provider: ' + esc(r.provider_effective || 'offline') + ')</div>';
+        if(items.length === 0){
+          box.innerHTML = 'HIGH/CRITICAL/CORR-* 대상 경보가 없습니다. (Receipt <code>' + esc(rcpt.receipt_id || '-') + '</code> · 평문 IP 위반 ' + esc(rcpt.plaintext_ip_count || 0) + '건)';
         } else {
           var html = '<div style="margin-bottom:6px;color:#93c5fd;">Receipt <code>' + esc(rcpt.receipt_id) + '</code> · SHA-256 <code>' + esc((rcpt.payload_sha256||'').slice(0,16)) + '...</code> · Provider: <strong>' + esc(r.provider_effective||'offline') + '</strong></div>';
           items.slice(0,5).forEach(function(it){
@@ -112,6 +237,11 @@ _SHADOW_LIVE_WIDGET = """
       document.getElementById('shadow-live-updated').textContent = '최근 갱신: ' + new Date().toLocaleTimeString();
     }catch(_e){}
   }
+  var tBtn = document.getElementById('demo-toggle-btn');
+  if(tBtn){ tBtn.addEventListener('click', function(){ demoMode = !demoMode; updateDemoChrome(); refreshShadow(); }); }
+  var eBtn = document.getElementById('demo-exit-btn');
+  if(eBtn){ eBtn.addEventListener('click', function(){ demoMode = false; updateDemoChrome(); refreshShadow(); }); }
+  updateDemoChrome();
   refreshShadow();
   setInterval(refreshShadow, 5000);
 })();
@@ -120,9 +250,16 @@ _SHADOW_LIVE_WIDGET = """
 
 
 def build_shadow_dashboard_html() -> str:
-    if "</body>" in BASE_INSPECTOR_HTML:
-        return BASE_INSPECTOR_HTML.replace("</body>", _SHADOW_LIVE_WIDGET + "\n</body>", 1)
-    return BASE_INSPECTOR_HTML + _SHADOW_LIVE_WIDGET
+    html_out = BASE_INSPECTOR_HTML
+    if "<body>" in html_out:
+        html_out = html_out.replace("<body>", "<body>\n" + _TOP_TRUST_BAR_HTML, 1)
+    else:
+        html_out = _TOP_TRUST_BAR_HTML + html_out
+    if "</body>" in html_out:
+        html_out = html_out.replace("</body>", _SHADOW_LIVE_WIDGET + "\n</body>", 1)
+    else:
+        html_out = html_out + _SHADOW_LIVE_WIDGET
+    return html_out
 
 
 SHADOW_DASHBOARD_HTML = build_shadow_dashboard_html()
@@ -138,6 +275,23 @@ def _has_traversal(raw_path: str) -> bool:
     if ".." in decoded or "\\" in decoded or "\x00" in decoded:
         return True
     return False
+
+
+def _is_demo_query(qs: dict[str, list[str]]) -> bool:
+    val = ((qs.get("demo") or ["0"])[0] or "").strip().lower()
+    return val in {"1", "true", "yes", "on"}
+
+
+def _enrich_plain_translations(alerts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+    enriched: list[dict[str, Any]] = []
+    for a in alerts:
+        item = dict(a)
+        tr = translate_rule(str(item.get("rule_id") or "UNKNOWN"))
+        item["plain_ko"] = tr["ko"]
+        item["plain_en"] = tr["en"]
+        item["recommended_check"] = tr["check"]
+        enriched.append(item)
+    return enriched
 
 
 def _read_alerts_live(alerts_path: Path | None, report_path: Path | None) -> list[dict[str, Any]]:
@@ -187,8 +341,8 @@ def _read_state_metadata(state_file: Path | None) -> dict[str, Any]:
     }
 
 
-def _read_triage_live(triage_path: Path | None, alerts: list[dict[str, Any]]) -> dict[str, Any]:
-    if triage_path is not None and triage_path.exists():
+def _read_triage_live(triage_path: Path | None, alerts: list[dict[str, Any]], *, demo: bool = False) -> dict[str, Any]:
+    if not demo and triage_path is not None and triage_path.exists():
         try:
             data = json.loads(triage_path.read_text(encoding="utf-8", errors="replace"))
             if isinstance(data, dict) and "evidence_receipt" in data:
@@ -276,6 +430,7 @@ def make_shadow_dashboard_server(
             path = parsed.path
             qs = parse_qs(parsed.query)
             scenario = (qs.get("scenario") or ["default"])[0]
+            demo = _is_demo_query(qs)
 
             if path in ("/", "/index.html"):
                 self._send(HTTPStatus.OK, html_bytes, "text/html; charset=utf-8")
@@ -289,21 +444,43 @@ def make_shadow_dashboard_server(
                         "service": "artex-shield-dashboard",
                         "mode": "shadow-live" if live_mode else "batch",
                         "binding": binding_label,
+                        "trust_badge": TRUST_BAR_BADGE,
+                        "outbound_bytes": 0,
+                        "auto_action_disabled": True,
+                    },
+                )
+                return
+
+            if path == "/api/demo/scenario":
+                self._send_json(
+                    HTTPStatus.OK,
+                    {
+                        "demo_mode": True,
+                        "alerts": _enrich_plain_translations(DEMO_SYNTHETIC_ALERTS),
+                        "trust_badge": TRUST_BAR_BADGE,
                         "auto_action_disabled": True,
                     },
                 )
                 return
 
             if path == "/api/summary":
-                alerts = _read_alerts_live(alerts_path, report_path)
+                alerts = list(DEMO_SYNTHETIC_ALERTS) if demo else _read_alerts_live(alerts_path, report_path)
                 state_meta = _read_state_metadata(state_file)
-                triage_doc = _read_triage_live(triage_path, alerts)
+                triage_doc = _read_triage_live(triage_path, alerts, demo=demo)
                 rcpt = triage_doc.get("evidence_receipt") or {}
+                events_observed = sum(int(a.get("matched_count") or 1) for a in alerts)
                 self._send_json(
                     HTTPStatus.OK,
                     {
                         "status": "ok",
-                        "mode": "shadow-live" if live_mode else "batch",
+                        "mode": "demo" if demo else ("shadow-live" if live_mode else "batch"),
+                        "demo_mode": demo,
+                        "trust_badge": TRUST_BAR_BADGE,
+                        "heartbeat": {
+                            "status": "healthy",
+                            "events_observed": events_observed,
+                            "outbound_bytes": 0,
+                        },
                         "alerts": _summarize_alerts(alerts),
                         "state_file": state_meta,
                         "triage": {
@@ -313,6 +490,8 @@ def make_shadow_dashboard_server(
                             "payload_sha256": rcpt.get("payload_sha256"),
                             "plaintext_ip_count": rcpt.get("plaintext_ip_count", 0),
                         },
+                        "plain_translations_count": len(RULE_PLAIN_TRANSLATIONS),
+                        "undo_command": "docker compose down -v",
                         "auto_action_disabled": True,
                         "legal_notice": LEGAL_NOTICE,
                     },
@@ -320,7 +499,7 @@ def make_shadow_dashboard_server(
                 return
 
             if path == "/api/alerts":
-                alerts = _read_alerts_live(alerts_path, report_path)
+                alerts = list(DEMO_SYNTHETIC_ALERTS) if demo else _read_alerts_live(alerts_path, report_path)
                 sev_filter = {
                     s.strip().lower()
                     for raw in qs.get("severity", [])
@@ -339,12 +518,13 @@ def make_shadow_dashboard_server(
                     limit = 200
                 limit = max(1, min(limit, MAX_ALERTS_LIMIT))
                 sliced = alerts[-limit:]
-                sanitized = anonymize_alerts_for_triage(sliced)
+                sanitized = _enrich_plain_translations(anonymize_alerts_for_triage(sliced))
                 self._send_json(
                     HTTPStatus.OK,
                     {
                         "total": len(alerts),
                         "returned": len(sanitized),
+                        "demo_mode": demo,
                         "alerts": sanitized,
                         "auto_action_disabled": True,
                     },
@@ -352,15 +532,15 @@ def make_shadow_dashboard_server(
                 return
 
             if path == "/api/receipts":
-                alerts = _read_alerts_live(alerts_path, report_path)
-                triage_doc = _read_triage_live(triage_path, alerts)
+                alerts = list(DEMO_SYNTHETIC_ALERTS) if demo else _read_alerts_live(alerts_path, report_path)
+                triage_doc = _read_triage_live(triage_path, alerts, demo=demo)
                 self._send_json(HTTPStatus.OK, triage_doc)
                 return
 
             if path == "/api/report":
                 rep = load_report(report_path)
-                if alerts_path is not None and alerts_path.exists():
-                    live_alerts = _read_alerts_live(alerts_path, None)
+                if demo or (alerts_path is not None and alerts_path.exists()):
+                    live_alerts = list(DEMO_SYNTHETIC_ALERTS) if demo else _read_alerts_live(alerts_path, None)
                     rep = dict(rep)
                     rep["alerts"] = [
                         {
@@ -430,10 +610,7 @@ def serve_shadow_dashboard(
         port=port,
         allow_non_loopback=allow_non_loopback,
     )
-    print(
-        f"ARTEX-Shield Shadow 대시보드 실행 중: http://{host}:{server.server_address[1]} "
-        "(읽기 전용 · 자동 차단 OFF · 종료: Ctrl+C)"
-    )
+    print(f"ARTEX-Shield Shadow Mode 대시보드: http://{host}:{port}  (종료: Ctrl+C)")
     try:
         server.serve_forever()
     except KeyboardInterrupt:

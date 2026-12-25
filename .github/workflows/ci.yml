@@ -57,6 +57,9 @@ jobs:
             echo "변조 번들이 탐지되지 않음"; exit 1
           fi
 
+      - name: Version sync check (2-Strike Rule)
+        run: python tools/check_version_sync.py
+
       - name: Static security check (외부 호출·하드코딩 시크릿)
         run: python tools/security_static_check.py
 
@@ -65,6 +68,9 @@ jobs:
         run: |
           cargo test --offline
           cargo build --release --offline
+
+      - name: Rust binary --version sync check
+        run: python tools/check_version_sync.py --binary rust/artex-log-matcher/target/release/artex-log-matcher
 
       - name: Python vs Rust parity tests
         run: python -m pytest tests/test_rust_matcher.py
@@ -110,14 +116,18 @@ jobs:
           cargo test --offline
           cargo build --release --offline
 
-      - name: Smoke --version (단일 바이너리 실행)
+      - name: Smoke --version & version sync check (단일 바이너리 실행)
         shell: bash
         run: |
           set -euo pipefail
           ext=""
-          if [ "$RUNNER_OS" = "Windows" ]; then ext=".exe"; fi
+          py="python3"
+          if [ "$RUNNER_OS" = "Windows" ]; then ext=".exe"; py="python"; fi
           rust/artex-log-matcher/target/release/artex-log-matcher${ext} --version
           rust/leakledger-rs/target/release/leakledger-rs${ext} --version
+          "$py" tools/check_version_sync.py \
+            --binary "rust/artex-log-matcher/target/release/artex-log-matcher${ext}" \
+            --binary "rust/leakledger-rs/target/release/leakledger-rs${ext}"
 
       - name: leakledger-rs CLI 왕복 (등록 → 목록 → 내보내기, 임시 원장)
         shell: bash

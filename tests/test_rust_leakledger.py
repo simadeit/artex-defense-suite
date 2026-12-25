@@ -95,7 +95,8 @@ def server(rust_bin: Path, tmp_path: Path):
 def test_version(rust_bin: Path) -> None:
     out = subprocess.run([str(rust_bin), "--version"], capture_output=True, text=True, timeout=10)
     assert out.returncode == 0
-    assert out.stdout.strip() == "leakledger-rs 0.3.0"
+    from artex_shield import __version__
+    assert out.stdout.strip() == f"leakledger-rs {__version__}"
 
 
 def test_cli_add_list_masks_and_persists_0600(rust_bin: Path, tmp_path: Path) -> None:

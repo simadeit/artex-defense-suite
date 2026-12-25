@@ -1,84 +1,59 @@
-# 5분 원클릭 Shadow Mode 시작 가이드 (Docker Compose)
+# ARTEX-Shield v0.5.0 원클릭 Shadow Mode · 60초 단발 진단 Quickstart
 
-ARTEX Defense Suite `v0.5.0`은 외부 크레이트 0건의 Rust 초고속 탐지 코어(`artex-log-matcher`)와 표준 라이브러리 기반 로컬 DFIR Inspector 대시보드(`artex-shield`)를 단일 컨테이너로 패키징해, **`docker compose up -d` 한 줄로 5분 안에 섀도 모드**를 체험할 수 있습니다.
-
-> **안전·프라이버시 기본값**
-> - **100% 오프라인 기본(AI OFF):** 기본 네트워크는 `internal: true`이며 외부 전송이 없습니다.
-> - **루프백 전용 게시:** 호스트 포트는 `127.0.0.1:8787`에만 열립니다.
-> - **자동 차단 비활성화:** 모든 격리·차단·키 회전은 사용자 승인(HITL) 후 수동으로만 진행합니다.
-> - **평문 IP 0건 보장:** 영속 상태(`.salt` `0600` + 3일 자동 순환)와 AI Triage 페이로드 모두 Fail-closed 검증을 거칩니다.
+> **`127.0.0.1 ONLY · READ-ONLY · ZERO OUTBOUND · HITL ENFORCED`**
 
 ---
 
-## 1. 1분 실행 (원클릭 섀도 대시보드)
+## 0단계 (가장 빠른 검증): 60초 `--network=none` 단발 로컬 진단 (복사-붙여넣기 3줄)
+
+어제자 Nginx / SSH / CloudTrail / Railway 로그 파일 1개만 넣고, 네트워크가 완전히 차단된 컨테이너에서 **A4 1장 HTML 보안 건강검진표**를 즉시 뽑아보세요.
+
+```bash
+docker build -t artex-shield:local .
+mkdir -p logs out && cp /path/to/your-yesterday.log ./logs/
+docker run --rm --network=none --read-only --cap-drop=ALL -v "$(pwd)/logs:/data/logs:ro" -v "$(pwd)/out:/data/out" artex-shield:local python3 -m artex_shield audit-once --input /data/logs --format auto --out-html /data/out/health-report.html --out-json /data/out/health-report.json
+```
+
+- 생성물: `./out/health-report.html` (외부 CDN 0건, 브라우저 인쇄 → A4 1장 PDF) + `./out/health-report.json` (평문 IP·호스트명 0건 검증 완료)
+- **완전 철수 (흔적 0 삭제):** `docker compose down -v && rm -rf ./out`
+
+---
+
+## 1단계: 원클릭 14일 Shadow Mode + 실시간 DFIR 대시보드
 
 ```bash
 mkdir -p logs state
 docker compose up -d
+# 브라우저에서 http://127.0.0.1:8787 열기 (경보 0건이어도 [샘플 공격 체인 체험] 1-클릭 DEMO 지원)
 ```
 
-브라우저에서 `http://127.0.0.1:8787` 을 열면 **DFIR Inspector + Shadow Mode Live 패널**이 바로 표시됩니다.
-
-상태 확인:
+### 완전 철수 (흔적 0 삭제)
 ```bash
-curl -s http://127.0.0.1:8787/api/health
-curl -s http://127.0.0.1:8787/api/summary
+docker compose down -v
 ```
 
 ---
 
-## 2. 로그 리플레이 → 경보·영속 상태 누적
+## 보안·프라이버시 불변식 (기본 강제)
 
-`./logs/` 폴더에 읽기 전용으로 로그 파일(예: `auth.log`, `cloudtrail.json`, `access.log`)을 복사한 뒤 컨테이너 내부의 Rust 코어로 리플레이합니다:
-
-```bash
-docker compose exec artex-shadow-dashboard sh -c \
-  'python3 -m artex_shield normalize --input /data/logs/sample.log --format auto \
-   | artex-log-matcher stream --rules /opt/artex/artex-shield/rules/sigma --state-file /data/state/state.json \
-   >> /data/state/alerts.jsonl'
-```
-
-대시보드(`http://127.0.0.1:8787`)는 5초마다 `/api/summary`·`/api/alerts`·`/api/receipts`를 자동 갱신합니다.
+| 항목 | 기본값 | 설명 |
+|---|---|---|
+| 바인딩 | `127.0.0.1:8787` | 호스트 외부 노출 차단 (루프백 전용) |
+| 컨테이너 권한 | non-root (`10001:10001`), `read_only: true`, `cap_drop: ALL` | 루트 권한·파일시스템 변조 불가 |
+| 네트워크 | `shadow-internal (internal: true)` / `--network=none` | 외부 아웃바운드 전송 **0B** |
+| 자동 차단 | **영구 OFF (HITL 필수)** | 프로덕션 트래픽·방화벽 영향 **0건** |
+| AI Triage | **OFF (`provider=offline`)** | 옵트인 전까지 외부 LLM 호출 0건, 매 실행 Evidence Receipt(SHA-256) 기록 |
 
 ---
 
-## 3. 결정론적 증거 영수증 & 옵트인 AI Triage
-
-### A. 오프라인 기본 모드 (네트워크 0건 · 권장)
-`HIGH`, `CRITICAL`, `CORR-*` 경보만 자동 선별해 **결정론적 SHA-256 증거 영수증(Evidence Receipt)**, 한국어 3줄 요약, 즉시 대응 체크리스트를 생성합니다.
+## Opt-in AI Triage (선택 실행, 기본 오프라인)
 
 ```bash
+# 100% 오프라인 규칙 기반 요약 + Evidence Receipt 생성
 docker compose --profile triage run --rm artex-shadow-triage
 ```
 
-또는 로컬 CLI로 직접 실행:
-```bash
-python3 -m artex_shield triage --alerts ./state/alerts.jsonl --provider offline --out ./state/triage.json --markdown ./state/triage.md
-```
+- 공개 데이터셋 95만 건 실측 벤치마크: [`docs/BENCHMARKS.md`](./BENCHMARKS.md)
+- 외부 파일럿 법무·개인정보 고지 및 집계 전용 피드백 폼: [`docs/PILOT_NOTICE.md`](./PILOT_NOTICE.md)
 
-### B. 로컬 LLM 모드 (Ollama · 루프백 전용)
-호스트에서 Ollama가 `127.0.0.1:11434`로 실행 중일 때, 평문 IP·이메일·키가 제거된 **익명 요약 JSON만** 전달합니다.
-
-```bash
-python3 -m artex_shield triage \
-  --alerts ./state/alerts.jsonl \
-  --provider ollama \
-  --model llama3.2:3b \
-  --out ./state/triage.json
-```
-*(Ollama 연결 실패 또는 응답 스키마 오류 시 자동으로 `offline` 결정론 결과로 안전 폴백합니다.)*
-
-### C. 외부 LLM 모드 (명시적 옵트인 필수)
-외부 OpenAI-compatible 엔드포인트는 `--allow-external-llm` 플래그 + `--endpoint` + 환경변수(`ARTEX_LLM_API_KEY`) 3가지가 모두 지정되지 않으면 즉시 거부(`rc=2`)됩니다.
-
-```bash
-export ARTEX_LLM_API_KEY='your-key-here'
-python3 -m artex_shield triage \
-  --alerts ./state/alerts.jsonl \
-  --provider openai-compatible \
-  --allow-external-llm \
-  --endpoint https://your-approved-gateway.example/v1/chat/completions \
-  --out ./state/triage.json
-```
-
-> **법무 안내:** 침해사고 신고 기한(정보통신망법 등) 및 개인정보 유출 통지 여부는 각 조직의 법무 검토를 거쳐야 합니다(`[법무 확인 필요]`).
+> 법적 고지: 침해사고 신고 기한·개인정보 유출 통지 여부는 `[법무 확인 필요]`이며 모든 법정 의무는 운영자 본인에게 있습니다.

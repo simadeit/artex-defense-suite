@@ -8,6 +8,7 @@
   dashboard  로컬 탐지 결과·피해추정 웹 대시보드(127.0.0.1 전용)
   export-ecs 경보 JSON → ECS/Wazuh 호환 JSONL
   normalize  원본 로그(CloudTrail·Kubernetes Audit/레지스트리·웹 Combined) → 정규화 JSONL
+  audit-once 60초 오프라인(--network=none) 단발 진단 → A4 1장 HTML 건강검진 리포트 + 익명 JSON
 """
 
 from __future__ import annotations
@@ -472,6 +473,42 @@ def cmd_serve(args: argparse.Namespace) -> int:
     return 0
 
 
+def cmd_audit_once(args: argparse.Namespace) -> int:
+    from .health_report import DEFAULT_TARGET_LABEL, run_audit_once
+
+    input_path = Path(args.input)
+    out_html = Path(args.out_html) if args.out_html else None
+    out_json = Path(args.out_json) if args.out_json else None
+    if out_html is None and out_json is None:
+        out_dir = Path(args.out_dir)
+        out_html = out_dir / "health-report.html"
+        out_json = out_dir / "health-report.json"
+
+    report = run_audit_once(
+        input_path,
+        fmt=args.format,
+        out_html=out_html,
+        out_json=out_json,
+        target_label=args.label or DEFAULT_TARGET_LABEL,
+        rules_dir=Path(args.rules) if args.rules else DEFAULT_RULES,
+        thresholds_path=Path(args.thresholds) if args.thresholds else DEFAULT_THRESHOLDS,
+        engine=args.engine,
+    )
+    m = report["metrics"]
+    sev = m["severity_counts"]
+    print(
+        f"[audit-once] 완료 | 감시 {m['total_lines']:,}줄 (정규화 {m['parsed_events']:,}건) | "
+        f"CRIT={sev['critical']} HIGH={sev['high']} MED={sev['medium']} | "
+        f"log_gap={m['log_gap_ratio_pct']:.2f}% ({m['log_gap_count']}건) | "
+        f"외부 전송 0B · 평문 IP 0건 PASS"
+    )
+    if out_html is not None:
+        print(f"  HTML: {out_html}")
+    if out_json is not None:
+        print(f"  JSON: {out_json}")
+    return 0
+
+
 def build_parser() -> argparse.ArgumentParser:
     p = argparse.ArgumentParser(prog="artex-shield", description="ARTEX-Shield — 기업·보안팀용 오픈소스 방어 코어 CLI")
     p.add_argument("--version", action="version", version=f"artex-shield {__version__}")
@@ -683,6 +720,25 @@ def build_parser() -> argparse.ArgumentParser:
     sv.add_argument("--thresholds", default=None, help="임계치 YAML 경로")
     sv.add_argument("--out", default=None, help="경보 JSONL 누적 저장 경로")
     sv.set_defaults(func=cmd_serve)
+
+    ao = sub.add_parser(
+        "audit-once",
+        help="60초 오프라인 단발 로컬 진단 + A4 1장 HTML 건강검진 리포트 및 익명 JSON 생성",
+    )
+    ao.add_argument("--input", "--logs", dest="input", required=True, help="분석할 로컬 로그 파일 또는 디렉터리")
+    ao.add_argument(
+        "--format",
+        default="auto",
+        help="입력 로그 형식 (auto|normalized|cloudtrail|k8s-audit|web-access|railway-http|railway-logs|falco|auditd|syslog-auth)",
+    )
+    ao.add_argument("--out-html", default=None, help="A4 1장 단일 HTML 건강검진 리포트 저장 경로")
+    ao.add_argument("--out-json", default=None, help="순수 익명 집계 JSON 저장 경로 (원본 로그·평문 IP 0건)")
+    ao.add_argument("--out-dir", default=str(DEFAULT_OUT), help="--out-html/--out-json 미지정 시 기본 출력 디렉터리")
+    ao.add_argument("--label", default="Self-Operated Sample (Masked)", help="리포트 익명 대상 라벨 (실제 회사명·도메인 입력 금지)")
+    ao.add_argument("--rules", default=None, help="Sigma 룰 디렉터리")
+    ao.add_argument("--thresholds", default=None, help="임계치 YAML 경로")
+    ao.add_argument("--engine", choices=["auto", "rust", "python"], default="auto", help="탐지 엔진 선택 (기본 auto)")
+    ao.set_defaults(func=cmd_audit_once)
     return p
 
 

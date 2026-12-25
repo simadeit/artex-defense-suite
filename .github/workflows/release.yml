@@ -57,6 +57,9 @@ jobs:
             cp "rust/${crate}/target/release/${bin}" "$stage/"
             cp LICENSE NOTICE "$stage/"
             "./$stage/$bin" --version
+            py="python3"
+            if [ "$RUNNER_OS" = "Windows" ]; then py="python"; fi
+            "$py" tools/check_version_sync.py --binary "./$stage/$bin"
             if [ "$RUNNER_OS" = "Windows" ]; then
               (cd dist/stage && 7z a -tzip "../${crate}-${{ matrix.label }}.zip" "${crate}-${{ matrix.label }}" >/dev/null)
             else
