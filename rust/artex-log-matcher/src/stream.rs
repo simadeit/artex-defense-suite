@@ -40,6 +40,9 @@ fn generate_ephemeral_salt() -> String {
     sha256_hex(format!("artex-ephemeral-salt|{}|{}|{}", nanos, pid, seq).as_bytes())
 }
 
+/// --persist-anon-salt 실행 시 stderr 안내(RT-P3-04 법무 가드레일).
+pub const PERSIST_ANON_SALT_NOTICE: &str = "[안내][anon-salt] --persist-anon-salt 활성화: 익명화 솔트는 상태 파일과 분리된 파일(<state-file>.salt, 0600)에 저장되며 3일(259,200초)마다 자동 순환됩니다. 솔트 보관 기간 동안 해시 ID의 개인정보 재식별 리스크 검토가 필요합니다. 솔트 파일 접근통제·만료 후 파기 및 외부 알림 전송 시 기본 마스킹을 준수하세요. [외부 변호사 최종 확인 필요]";
+
 pub const HITL_NOTICE: &str = "[NOTICE] Detection, alerting & local SHA-256 snapshot only (HITL). No auto-blocking or hack-back. Alerts are masked by default; operator is responsible for authorization, PII/cross-border compliance, and statutory reporting.";
 
 // ───────────────────────────── 설정 ─────────────────────────────
@@ -561,19 +564,48 @@ impl StreamEngine {
             }
         }
 
+        // RT-P3-04: 익명화 솔트는 상태 파일에 절대 저장하지 않는다.
+        // --anon-salt-env 우선(분리 솔트 파일 미생성) → --persist-anon-salt(+--state-file) 시 분리 파일
+        // `<state-file>.salt`(Unix 0o600)에서 로드·3일 자동 순환 → 그 외 프로세스별 임시 솔트.
+        let mut salt_notices: Vec<String> = Vec::new();
         let anon_salt = if let Some(s) = env_salt {
-            persistent.anon_salt = None;
             s
         } else if cfg.persist_anon_salt {
-            if let Some(ref saved) = persistent.anon_salt {
-                saved.clone()
-            } else {
-                let fresh = generate_ephemeral_salt();
-                persistent.anon_salt = Some(fresh.clone());
-                fresh
+            salt_notices.push(PERSIST_ANON_SALT_NOTICE.to_string());
+            match cfg.state_file.as_deref() {
+                Some(state_path) => {
+                    let salt_path = state_store::salt_file_path(state_path);
+                    let fresh = generate_ephemeral_salt();
+                    match state_store::load_or_rotate_salt(
+                        &salt_path,
+                        now_epoch(),
+                        state_store::DEFAULT_MAX_SALT_AGE_SECS,
+                        &fresh,
+                    ) {
+                        Ok(res) => {
+                            if let Some(w) = res.rotation_warning(&salt_path) {
+                                salt_notices.push(format!("[경고][anon-salt] {}", w));
+                            }
+                            res.salt
+                        }
+                        Err(e) => {
+                            salt_notices.push(format!(
+                                "[경고][anon-salt] 분리 솔트 파일({}) 처리 실패: {} — 이번 실행은 임시 솔트를 사용합니다(재시작 연속성 없음).",
+                                salt_path.display(),
+                                e
+                            ));
+                            fresh
+                        }
+                    }
+                }
+                None => {
+                    salt_notices.push(
+                        "[경고][anon-salt] --persist-anon-salt 는 --state-file 이 함께 지정되어야 분리 솔트 파일(<state-file>.salt)을 사용합니다. 이번 실행은 임시 솔트를 사용합니다(재시작 연속성 없음).".to_string(),
+                    );
+                    generate_ephemeral_salt()
+                }
             }
         } else {
-            persistent.anon_salt = None;
             generate_ephemeral_salt()
         };
 
@@ -606,6 +638,9 @@ impl StreamEngine {
             anon_to_src: HashMap::new(),
             state_corrupted_recovered,
         };
+        for n in &salt_notices {
+            eprintln!("{}", n);
+        }
         if let Some(w) = corrupt_warning {
             engine.record_gap("state_store_corrupted", now_epoch(), vec![("detail", Json::Str(w))]);
         }
@@ -646,9 +681,7 @@ impl StreamEngine {
         for (k, (v, _gen)) in &self.cooldowns.map {
             self.persistent.cooldowns.insert(k.clone(), v.clone());
         }
-        if !self.cfg.persist_anon_salt || self.cfg.anon_salt_env.is_some() {
-            self.persistent.anon_salt = None;
-        }
+        // 솔트는 상태 파일에 기록하지 않는다(분리 파일 `<state-file>.salt` 전용, RT-P3-04).
         let written = self.persistent.save_atomic(&path, self.cfg.max_state_bytes, &format_utc(now_epoch()))?;
         Ok(Some(written))
     }

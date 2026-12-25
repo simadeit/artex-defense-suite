@@ -190,7 +190,8 @@ def test_rt_p3_04_corr_r16_anon_continuity_env_persist_and_ephemeral(tmp_path: P
     assert any(a["rule_id"] == "CORR-R16" and a["level"] == "critical" for a in a2)
 
     env_doc = json.loads(env_state.read_text(encoding="utf-8"))
-    assert env_doc["payload"]["anon_salt"] is None
+    assert "anon_salt" not in env_doc["payload"]
+    assert not Path(str(env_state) + ".salt").exists(), "--anon-salt-env 사용 시 .salt 파일을 생성하면 안 됨"
     assert "203.0.113.77" not in env_state.read_text(encoding="utf-8")
 
     # 2) --anon-salt-env 미설정 시 fail-closed
@@ -205,7 +206,8 @@ def test_rt_p3_04_corr_r16_anon_continuity_env_persist_and_ephemeral(tmp_path: P
     assert p4.returncode == 0, p4.stderr
     assert not any(a["rule_id"] == "CORR-R16" for a in a4)
     ephem_doc = json.loads(ephem_state.read_text(encoding="utf-8"))
-    assert ephem_doc["payload"]["anon_salt"] is None
+    assert "anon_salt" not in ephem_doc["payload"]
+    assert not Path(str(ephem_state) + ".salt").exists(), "기본 모드에서 .salt 파일을 생성하면 안 됨"
 
     # 4) 대조군: 서로 다른 호스트·익명 ID 간에는 CORR-R16 미발생
     ctrl_state = tmp_path / "ctrl_state.json"
@@ -306,3 +308,176 @@ def test_zero_external_rust_crates_preserved() -> None:
         if in_deps:
             deps.append(line)
     assert deps == [], f"Unexpected Rust external crates: {deps}"
+
+# ───────────── RT-P3-04 법무 가드레일: 분리 솔트 파일 · 3일 자동 순환 · 안내 문구 ─────────────
+
+SALT_NOTICE_TOKENS = (".salt", "0600", "3일(259,200초)", "재식별", "[외부 변호사 최종 확인 필요]")
+
+
+def _salt_path(state_file: Path) -> Path:
+    return Path(str(state_file) + ".salt")
+
+
+def _r03_burst(src: str = "203.0.113.77", host: str = "deception-lab-01") -> list[dict]:
+    return [
+        {"timestamp": f"2026-12-01T00:0{m}:00Z", "event_type": "web_access", "host": host, "src_ip": src, "status_code": "404", "path": f"/probe-{m}.php"}
+        for m in range(6)
+    ]
+
+
+def _r16_hit(src: str = "203.0.113.77", host: str = "deception-lab-01") -> list[dict]:
+    return [
+        {"timestamp": "2026-12-01T00:08:00Z", "event_type": "deception_hit", "host": host, "src_ip": src, "path": "/.env.backup-example"},
+    ]
+
+
+def test_rt_p3_04_salt_stored_only_in_separate_0600_file(tmp_path: Path) -> None:
+    """--persist-anon-salt: 솔트는 <state-file>.salt(0600)에만 저장되고 상태 파일에는 기록되지 않으며 재시작 연속성은 유지된다."""
+    state_file = tmp_path / "sep_state.json"
+    salt_file = _salt_path(state_file)
+    args = ["--state-file", str(state_file), "--persist-anon-salt"]
+
+    p1, _ = _run_stream(_r03_burst(), extra_args=args)
+    assert p1.returncode == 0, p1.stderr
+    assert salt_file.is_file()
+    salt_doc = json.loads(salt_file.read_text(encoding="utf-8"))
+    assert isinstance(salt_doc["created_at_epoch_sec"], int)
+    assert salt_doc["salt"]
+    if os.name == "posix":
+        assert salt_file.stat().st_mode & 0o777 == 0o600
+
+    state_text = state_file.read_text(encoding="utf-8")
+    state_doc = json.loads(state_text)
+    assert "anon_salt" not in state_doc["payload"]
+    assert salt_doc["salt"] not in state_text
+    assert "203.0.113.77" not in state_text
+    assert "203.0.113.77" not in salt_file.read_text(encoding="utf-8")
+
+    p2, a2 = _run_stream(_r16_hit(), extra_args=args)
+    assert p2.returncode == 0, p2.stderr
+    assert any(a["rule_id"] == "CORR-R16" and a["level"] == "critical" for a in a2)
+    # 유효 기간 내 재시작은 동일 솔트·생성 시각을 유지한다.
+    assert json.loads(salt_file.read_text(encoding="utf-8")) == salt_doc
+    assert "[경고][anon-salt]" not in p2.stderr
+    # 임시 파일 잔존 없음
+    assert not [q for q in tmp_path.iterdir() if ".tmp." in q.name]
+
+
+def test_rt_p3_04_salt_rotates_after_three_days_and_on_corruption(tmp_path: Path) -> None:
+    """분리 솔트 파일이 3일(259,200초) 이상 경과했거나 손상되면 새 솔트로 자동 순환하고 [경고][anon-salt] 를 출력한다."""
+    import time
+
+    args_for = lambda st: ["--state-file", str(st), "--persist-anon-salt"]  # noqa: E731
+
+    # 1) 만료: created_at 을 259,200초 이전으로 되돌림
+    st = tmp_path / "expired_state.json"
+    salt = _salt_path(st)
+    p1, _ = _run_stream(_r03_burst(), extra_args=args_for(st))
+    assert p1.returncode == 0, p1.stderr
+    doc = json.loads(salt.read_text(encoding="utf-8"))
+    doc["created_at_epoch_sec"] = int(time.time()) - 259_200 - 5
+    salt.write_text(json.dumps(doc), encoding="utf-8")
+
+    p2, a2 = _run_stream(_r16_hit(), extra_args=args_for(st))
+    assert p2.returncode == 0, p2.stderr
+    assert "[경고][anon-salt]" in p2.stderr
+    rotated = json.loads(salt.read_text(encoding="utf-8"))
+    assert rotated["salt"] != doc["salt"]
+    assert rotated["created_at_epoch_sec"] > doc["created_at_epoch_sec"]
+    # 솔트 순환으로 이전 익명 ID 연속성이 끊겨 CORR-R16 미연결
+    assert not any(a["rule_id"] == "CORR-R16" for a in a2)
+    if os.name == "posix":
+        assert salt.stat().st_mode & 0o777 == 0o600
+
+    # 2) 손상
+    st2 = tmp_path / "corrupt_salt_state.json"
+    salt2 = _salt_path(st2)
+    p3, _ = _run_stream(_r03_burst(), extra_args=args_for(st2))
+    assert p3.returncode == 0, p3.stderr
+    before = json.loads(salt2.read_text(encoding="utf-8"))["salt"]
+    salt2.write_text("{broken-salt-file", encoding="utf-8")
+    p4, a4 = _run_stream(_r16_hit(), extra_args=args_for(st2))
+    assert p4.returncode == 0, p4.stderr
+    assert "[경고][anon-salt]" in p4.stderr and "손상" in p4.stderr
+    after = json.loads(salt2.read_text(encoding="utf-8"))
+    assert after["salt"] != before
+    assert not any(a["rule_id"] == "CORR-R16" for a in a4)
+
+
+def test_rt_p3_04_persist_with_env_salt_does_not_create_salt_file(tmp_path: Path) -> None:
+    """--anon-salt-env 가 함께 지정되면 --persist-anon-salt 여도 .salt 파일을 생성하지 않는다."""
+    st = tmp_path / "env_persist_state.json"
+    p, _ = _run_stream(
+        _r03_burst(),
+        extra_args=["--state-file", str(st), "--persist-anon-salt", "--anon-salt-env", "ARTEX_TEST_ANON_SALT"],
+        env_extra={"ARTEX_TEST_ANON_SALT": "daily-lab-salt-2026-12-01"},
+    )
+    assert p.returncode == 0, p.stderr
+    assert not _salt_path(st).exists()
+    assert "daily-lab-salt-2026-12-01" not in st.read_text(encoding="utf-8")
+
+
+def test_rt_p3_04_legacy_state_with_embedded_salt_is_dropped_on_save(tmp_path: Path) -> None:
+    """레거시 상태 파일에 anon_salt 가 있어도 무시하고, 저장 시 상태 파일에서 제거한다."""
+    import hashlib
+
+    st = tmp_path / "legacy_state.json"
+    payload = {
+        "buckets": {},
+        "cooldowns": {},
+        "watermark": None,
+        "alert_seq": 0,
+        "prev_bundle_hash": "0" * 64,
+        "anon_salt": "legacy-embedded-salt-value",
+        "state_evictions": 0,
+    }
+    # Rust json::dumps 와 동일한 직렬화(키 정렬·구분자)인지 확인하기 위해 저장 후 로드 성공 여부로 판단한다.
+    payload_str = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False)
+    env = {
+        "schema": "artex.state_store.v1",
+        "version": 1,
+        "saved_at_utc": "2026-12-25T00:00:00Z",
+        "payload_sha256": hashlib.sha256(payload_str.encode("utf-8")).hexdigest(),
+        "payload": payload,
+    }
+    st.write_text(json.dumps(env, sort_keys=True, separators=(",", ":"), ensure_ascii=False), encoding="utf-8")
+    p, _ = _run_stream(_r16_hit(), extra_args=["--state-file", str(st), "--persist-anon-salt"])
+    assert p.returncode == 0, p.stderr
+    text = st.read_text(encoding="utf-8")
+    assert "legacy-embedded-salt-value" not in text
+    assert "anon_salt" not in json.loads(text)["payload"]
+    salt_doc = json.loads(_salt_path(st).read_text(encoding="utf-8"))
+    assert salt_doc["salt"] != "legacy-embedded-salt-value"
+
+
+def test_rt_p3_04_notices_in_rust_stderr_and_cli_help(tmp_path: Path) -> None:
+    """--persist-anon-salt 실행 시 stderr 안내 및 CLI 도움말에 분리 저장·3일 순환·재식별 리스크 문구가 포함된다."""
+    st = tmp_path / "notice_state.json"
+    p, _ = _run_stream(_r16_hit(), extra_args=["--state-file", str(st), "--persist-anon-salt"])
+    assert p.returncode == 0, p.stderr
+    notice = [ln for ln in p.stderr.splitlines() if "[안내][anon-salt]" in ln]
+    assert notice, p.stderr
+    for tok in SALT_NOTICE_TOKENS:
+        assert tok in notice[0], tok
+
+    # 기본 모드에서는 안내를 출력하지 않는다.
+    p0, _ = _run_stream(_r16_hit(), extra_args=["--state-file", str(tmp_path / "plain_state.json")])
+    assert "[anon-salt]" not in p0.stderr
+
+    h = subprocess.run([sys.executable, "-m", "artex_shield", "watch", "--help"], capture_output=True, text=True, cwd=str(REPO_ROOT), check=False)
+    assert h.returncode == 0, h.stderr
+    help_text = " ".join(h.stdout.split())
+    for tok in SALT_NOTICE_TOKENS:
+        assert tok in help_text, tok
+
+    # Python watch 래퍼(--quiet)도 Rust 의 [anon-salt] 안내를 stderr 로 전달한다.
+    st2 = tmp_path / "cli_notice_state.json"
+    ev = json.dumps(_r16_hit()[0]) + "\\n"
+    r = subprocess.run(
+        [sys.executable, "-m", "artex_shield", "watch", "--stdin", "--dry-run", "--quiet",
+         "--state-file", str(st2), "--persist-anon-salt"],
+        input=ev, capture_output=True, text=True, cwd=str(REPO_ROOT), check=False,
+    )
+    assert r.returncode == 0, r.stderr
+    assert "[안내][anon-salt]" in r.stderr
+    assert _salt_path(st2).is_file()

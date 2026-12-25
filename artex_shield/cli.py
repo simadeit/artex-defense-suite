@@ -265,6 +265,10 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 if proc.stderr:
                     print(proc.stderr, file=sys.stderr, end="")
                 return proc.returncode
+            # RT-P3-04: Rust 엔진의 솔트 분리 저장·자동 순환 안내/경고([anon-salt])는 --quiet 여부와 무관하게 전달한다.
+            for ln in (proc.stderr or "").splitlines():
+                if "[anon-salt]" in ln:
+                    print(ln, file=sys.stderr)
             seq = 0
             for ln in proc.stdout.splitlines():
                 s_ln = ln.strip()
@@ -511,7 +515,15 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument("--state-file", default=None, help="[Opt-in] Phase 3 장기 영속 상태 파일 경로(원본 IP 평문 미저장)")
     w.add_argument("--long-window-sec", "--long-window-secs", dest="long_window_sec", type=int, default=None, help="장기 슬라이딩 윈도우(초, Rust 기본 72000=20시간)")
     w.add_argument("--max-state-bytes", type=int, default=None, help="상태 파일 크기 상한(바이트, 기본 64MiB)")
-    w.add_argument("--persist-anon-salt", action="store_true", help="[Opt-in] 재시작 간 익명 ID 연속성을 위한 솔트 영속화(기본 OFF, 법무 확인 필요)")
+    w.add_argument(
+        "--persist-anon-salt",
+        action="store_true",
+        help=(
+            "[Opt-in] 재시작 간 익명 ID 연속성을 위한 솔트 영속화(기본 비활성화, --state-file 필요). "
+            "솔트는 상태 파일과 분리된 파일(<state-file>.salt, 0600)에 저장되며 3일(259,200초)마다 자동 순환됨. "
+            "솔트 보관 기간 동안 해시 ID의 개인정보 재식별 리스크 검토 필요 [외부 변호사 최종 확인 필요]"
+        ),
+    )
     w.add_argument("--anon-salt-env", default=None, help="익명화 솔트를 읽을 환경변수 이름(미설정 시 fail-closed)")
     w.add_argument("--quiet", action="store_true", help="표준오류 요약 생략")
     w.set_defaults(func=cmd_watch)
