@@ -2,18 +2,20 @@
 
 - 표준 라이브러리만 사용, 외부 CDN·폰트·스크립트 0건.
 - 배치 리포트(JSON) 모드(BATCH)와 실시간 serve SSE(/events) 모드(LIVE)를 단일 CDO 디자인 토큰으로 지원한다.
-- 보안 헤더(CSP, nosniff, X-Frame-Options DENY) 적용, 화면 렌더링은 textContent 기반.
+- Phase 3 DFIR Inspector Drawer & 방향성 공격 체인 그래프(SVG, settle-and-freeze 정적 레이아웃) 지원.
+- 보안 헤더(CSP, nosniff, X-Frame-Options DENY) 적용, 화면 렌더링은 textContent / DOM API 기반.
 """
 
 from __future__ import annotations
 
 import json
 import os
+import re
 from http import HTTPStatus
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
-from urllib.parse import urlparse
+from urllib.parse import parse_qs, unquote, urlparse
 
 LOOPBACK_HOSTS = {"127.0.0.1", "localhost", "::1"}
 SECURITY_HEADERS = {
@@ -23,6 +25,31 @@ SECURITY_HEADERS = {
     "Referrer-Policy": "no-referrer",
     "Cache-Control": "no-store",
 }
+
+STANDARD_DISCLAIMER = "법률·손해사정 자문 아님 / 공식 포렌식 증거 아님 (추정 참고용)"
+
+# 금전 피해액·과태료·법정 신고의무 단정 필드 차단 목록
+FORBIDDEN_DFIR_KEYS = frozenset({
+    "estimated_financial_loss",
+    "financial_loss",
+    "monetary_damage",
+    "damage_krw",
+    "damage_usd",
+    "fine_amount",
+    "penalty_amount",
+    "administrative_fine",
+    "mandatory_reporting",
+    "reporting_deadline",
+    "reporting_obligation",
+    "legal_obligation",
+    "legal_verdict",
+    "is_reportable",
+})
+
+_ALERT_ID_RE = re.compile(r"^[A-Za-z0-9._:@-]{1,128}$")
+_REPO_ROOT = Path(__file__).resolve().parents[2]
+_DEFAULT_DFIR_SAMPLE = _REPO_ROOT / "tests" / "fixtures" / "dfir" / "dfir-inspector-graph.sample.json"
+_DEFAULT_DFIR_LOG_GAP = _REPO_ROOT / "tests" / "fixtures" / "dfir" / "dfir-inspector-graph.log-gap.sample.json"
 
 HTML = r"""<!doctype html>
 <html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1">
@@ -34,7 +61,7 @@ HTML = r"""<!doctype html>
  *{box-sizing:border-box}
  html,body{max-width:100%}
  body{margin:0;font-family:system-ui,-apple-system,"Apple SD Gothic Neo","Malgun Gothic","Noto Sans KR",sans-serif;background:var(--canvas);color:var(--ink);font-size:14px;line-height:1.5}
- .mono,.pill,.sev,.hitl,.kpi .v,.kv dd,code,#checks-grid,.chip,.st-val,.st-badge{font-family:var(--mono);font-variant-numeric:tabular-nums}
+ .mono,.pill,.sev,.hitl,.kpi .v,.kv dd,code,#checks-grid,.chip,.st-val,.st-badge,.ins-id,.ins-hash,.tl-time,.tl-ref,.g-btn{font-family:var(--mono);font-variant-numeric:tabular-nums}
  .wrap{max-width:1200px;margin:0 auto;padding:0 20px}
  .vh{position:absolute!important;width:1px;height:1px;overflow:hidden;clip:rect(0 0 0 0);white-space:nowrap}
  header{background:var(--canvas);border-bottom:1px solid var(--line)}
@@ -70,7 +97,9 @@ HTML = r"""<!doctype html>
  .kpi.crit.has-crit .v{color:var(--crit)}
 
  .sec-head{display:flex;align-items:center;justify-content:space-between;gap:10px;flex-wrap:wrap;margin-bottom:10px}
+ .sec-head-left{display:flex;align-items:baseline;gap:10px;flex-wrap:wrap}
  .sec-head h2{margin:0}
+ .sec-hint{font-size:12px;color:var(--sub)}
  .filters{display:flex;gap:6px;flex-wrap:wrap}
  .chip{background:var(--surface);color:var(--sub);border:1px solid var(--line);border-radius:3px;padding:4px 10px;font-size:12px;cursor:pointer;min-height:32px}
  .chip:hover{color:var(--ink)}
@@ -87,6 +116,10 @@ HTML = r"""<!doctype html>
  .hitl{display:inline-block;border:1px solid var(--crit);color:var(--crit);background:transparent;border-radius:3px;padding:0 7px;font-size:11px;font-weight:700;white-space:nowrap}
  .info{color:var(--sub);font-size:12px;white-space:nowrap}
  #alerts th:last-child,#alerts td:last-child{white-space:nowrap}
+ #alerts tbody tr:not(.empty-row){cursor:pointer}
+ #alerts tbody tr:not(.empty-row):hover{background:var(--surface)}
+ #alerts tbody tr.is-selected{background:var(--surface2)}
+ #alerts tbody tr:not(.empty-row):focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
  tr.critical td:first-child{border-left:3px solid var(--crit)}
  tr.row-new td:first-child{border-left:2px solid var(--accent)}
  tr.critical.row-new td:first-child{border-left:2px solid var(--crit)}
@@ -114,6 +147,77 @@ HTML = r"""<!doctype html>
  .meta-bar span{min-width:0;overflow-wrap:anywhere}
  .meta-wh{font-family:var(--mono);font-variant-numeric:tabular-nums;color:var(--ink)}
  .meta-wh.off{color:var(--sub)}
+
+ /* Phase 3 DFIR Inspector Drawer (Flat Dark, No Glow/Blur/Physics) */
+ .ins-scrim{position:fixed;inset:0;background:rgba(0,0,0,0.62);z-index:35}
+ .ins-scrim[hidden]{display:none}
+ .ins-drawer{position:fixed;top:0;right:0;width:580px;max-width:94vw;height:100vh;height:100dvh;background:var(--surface);border-left:1px solid var(--line);z-index:40;display:flex;flex-direction:column;min-width:0}
+ .ins-drawer[hidden]{display:none}
+ .ins-head{padding:14px 16px 12px;border-bottom:1px solid var(--line);background:var(--canvas);display:grid;gap:8px;flex-shrink:0}
+ .ins-head-top{display:flex;align-items:flex-start;justify-content:space-between;gap:10px}
+ .ins-title-wrap{display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
+ .ins-id{font-size:12px;color:var(--sub);overflow-wrap:anywhere}
+ .ins-rule{font-family:var(--mono);font-size:13px;font-weight:700;color:var(--ink);border:1px solid var(--line);background:var(--surface);padding:1px 7px;border-radius:3px;white-space:nowrap}
+ .ins-close{background:var(--surface);color:var(--ink);border:1px solid var(--line);border-radius:3px;min-width:44px;min-height:44px;font-size:18px;line-height:1;cursor:pointer;flex-shrink:0;display:inline-flex;align-items:center;justify-content:center}
+ .ins-close:hover{background:var(--surface2);border-color:var(--ink)}
+ .ins-close:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+ .ins-meta-row{display:flex;align-items:center;justify-content:space-between;gap:8px 12px;flex-wrap:wrap;font-size:12px;color:var(--sub)}
+ .ins-evid-badge{display:inline-flex;align-items:center;gap:5px;font-family:var(--mono);font-size:11px;font-weight:700;padding:2px 8px;border-radius:3px;border:1px solid var(--pass);color:var(--pass);background:var(--surface)}
+ .ins-evid-badge.gap{border-color:var(--high);color:var(--high);background:var(--surface2)}
+ .ins-gap-banner{border:1px solid var(--high);border-left:3px solid var(--high);background:var(--surface2);color:var(--ink);padding:8px 10px;font-size:12px;line-height:1.45}
+ .ins-gap-banner strong{color:var(--high)}
+ .ins-gap-banner[hidden]{display:none}
+
+ .ins-tabs{display:flex;border-bottom:1px solid var(--line);background:var(--canvas);flex-shrink:0}
+ .ins-tab{flex:1;background:transparent;border:none;border-bottom:2px solid transparent;color:var(--sub);font-size:13px;font-weight:600;padding:10px 12px;min-height:44px;cursor:pointer;text-align:center}
+ .ins-tab:hover{color:var(--ink);background:var(--surface)}
+ .ins-tab[aria-selected="true"]{color:var(--ink);border-bottom-color:var(--accent);background:var(--surface)}
+ .ins-tab:focus-visible{outline:2px solid var(--accent);outline-offset:-2px}
+
+ .ins-body{flex:1;overflow-y:auto;overflow-x:hidden;padding:14px 16px;display:grid;gap:14px;align-content:start;min-width:0}
+ .ins-panel[hidden]{display:none}
+ .ins-panel{display:grid;gap:14px;min-width:0}
+ .ins-card{border:1px solid var(--line);background:var(--canvas);padding:12px;min-width:0}
+ .ins-card h3{margin:0 0 8px;font-size:13px;font-weight:700;color:var(--ink);display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+ .ins-kv{display:grid;grid-template-columns:116px minmax(0,1fr);gap:6px 10px;margin:0;font-size:12px}
+ .ins-kv dt{color:var(--sub);margin:0}
+ .ins-kv dd{margin:0;color:var(--ink);overflow-wrap:anywhere;min-width:0}
+ .ins-hash{font-size:11px;color:var(--accent)}
+ .ins-chip-list{display:flex;flex-wrap:wrap;gap:6px}
+ .ins-tag{font-family:var(--mono);font-size:11px;border:1px solid var(--line);background:var(--surface);color:var(--ink);padding:2px 7px;border-radius:3px;max-width:100%;overflow-wrap:anywhere}
+ .ins-tag.ok{border-color:var(--pass);color:var(--pass)}
+ .ins-tag.warn{border-color:var(--high);color:var(--high)}
+ .ins-tag.rule{border-color:var(--accent);color:var(--accent)}
+
+ .tl-list{list-style:none;margin:0;padding:0;display:grid;gap:8px}
+ .tl-item{border-left:2px solid var(--line);padding:6px 0 6px 10px;display:grid;gap:3px;min-width:0}
+ .tl-item.alert{border-left-color:var(--high)}
+ .tl-top{display:flex;align-items:center;gap:6px;flex-wrap:wrap;font-size:11px;color:var(--sub)}
+ .tl-time{color:var(--ink);font-weight:600}
+ .tl-sum{font-size:13px;color:var(--ink);overflow-wrap:anywhere}
+ .tl-ref{font-size:11px;color:var(--sub)}
+
+ /* Attack Chain Directed Graph (Settle-and-Freeze SVG) */
+ .g-bar{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap}
+ .g-ctrls{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
+ .g-btn{background:var(--surface2);color:var(--ink);border:1px solid var(--line);border-radius:3px;padding:4px 10px;min-height:36px;min-width:36px;font-size:12px;cursor:pointer}
+ .g-btn:hover{border-color:var(--ink)}
+ .g-btn:focus-visible{outline:2px solid var(--accent);outline-offset:2px}
+ .g-legend{display:flex;align-items:center;gap:10px;flex-wrap:wrap;font-size:11px;color:var(--sub)}
+ .g-leg-item{display:inline-flex;align-items:center;gap:5px;white-space:nowrap}
+ .g-leg-line{display:inline-block;width:16px;height:0;border-top:2px solid var(--accent)}
+ .g-leg-line.gap{border-top:2px dashed var(--high)}
+ .g-stage{border:1px solid var(--line);background:var(--canvas);overflow:auto;max-width:100%;height:286px;position:relative}
+ .g-stage svg{display:block;user-select:none}
+ .g-node{cursor:pointer}
+ .g-node:focus-visible{outline:none}
+ .g-edge-hit{cursor:pointer;stroke:transparent;stroke-width:12;fill:none}
+ .g-detail{border:1px solid var(--line);background:var(--canvas);padding:10px 12px;font-size:12px;min-width:0}
+ .g-detail-empty{color:var(--sub)}
+
+ .ins-foot{padding:10px 16px;border-top:1px solid var(--line);background:var(--canvas);color:var(--sub);font-size:11px;line-height:1.4;flex-shrink:0}
+ .ins-foot strong{color:var(--med);font-weight:600}
+
  @media(max-width:900px){#checks-grid{grid-template-columns:repeat(2,minmax(0,1fr))}}
  tr.empty-row td{color:var(--sub);text-align:center;padding:24px 12px}
  @media(max-width:640px){
@@ -145,6 +249,10 @@ HTML = r"""<!doctype html>
    #alerts td.ip,#alerts td.host,#alerts td.col-ev,#alerts td.col-act,#alerts td.col-hitl{grid-column:1 / -1}
    #alerts td[data-label]::before{content:attr(data-label) " · ";color:var(--sub);font-family:var(--mono);font-size:11px;font-weight:600}
    #alerts td.col-hitl{padding-top:4px}
+   .ins-drawer{width:100vw;max-width:100vw;left:0;right:0;border-left:none}
+   .ins-kv{grid-template-columns:1fr}
+   .g-btn{min-height:44px;min-width:44px}
+   .g-stage{height:280px}
  }
 </style></head>
 <body>
@@ -175,7 +283,10 @@ HTML = r"""<!doctype html>
   <div class="kpi"><div class="l" id="l-kpi-4">확정 노출 (행)</div><div class="v" id="c-rows">-</div></div>
  </section>
  <section id="sec-alerts">
-  <div class="sec-head"><h2>탐지 경보</h2><div class="filters" id="filters" role="group" aria-label="심각도 필터"></div></div>
+  <div class="sec-head">
+   <div class="sec-head-left"><h2>탐지 경보</h2><span class="sec-hint">경보 행 클릭 → 우측 DFIR Inspector</span></div>
+   <div class="filters" id="filters" role="group" aria-label="심각도 필터"></div>
+  </div>
   <div class="scroll" id="alerts-scroll"><table id="alerts"><thead><tr><th>룰</th><th>등급</th><th>출발지</th><th>호스트</th><th>근거</th><th>권고</th><th>HITL</th></tr></thead><tbody></tbody></table></div>
  </section>
  <details class="checks" id="checks-box" open>
@@ -189,6 +300,65 @@ HTML = r"""<!doctype html>
  <span id="meta-wh" class="meta-wh off">Webhook Opt-in: OFF (기본)</span>
  <span id="meta-hitl">HITL 필수 · 127.0.0.1 전용 · 읽기 전용 · 자동 차단·보복 금지</span>
 </div></div></footer>
+
+<div id="ins-scrim" class="ins-scrim" hidden></div>
+<aside id="inspector-drawer" class="ins-drawer" role="dialog" aria-modal="true" aria-labelledby="ins-heading" hidden>
+ <div class="ins-head">
+  <div class="ins-head-top">
+   <div class="ins-title-wrap">
+    <h2 id="ins-heading" class="vh">DFIR Inspector</h2>
+    <span id="ins-rule" class="ins-rule">-</span>
+    <span id="ins-sev" class="sev other">-</span>
+    <span id="ins-id" class="ins-id">-</span>
+   </div>
+   <button type="button" id="ins-close" class="ins-close" aria-label="Inspector 닫기">×</button>
+  </div>
+  <div class="ins-meta-row">
+   <span id="ins-time" class="mono">-</span>
+   <span id="ins-evid-badge" class="ins-evid-badge">확정</span>
+  </div>
+  <div id="ins-gap-banner" class="ins-gap-banner" role="alert" hidden>
+   <strong>log_gap 경고 (추정 강등):</strong> <span id="ins-gap-text"></span>
+  </div>
+ </div>
+ <div class="ins-tabs" role="tablist" aria-label="Inspector 보기 전환">
+  <button type="button" id="tab-btn-timeline" class="ins-tab" role="tab" aria-selected="true" aria-controls="panel-timeline">타임라인 &amp; 증거</button>
+  <button type="button" id="tab-btn-graph" class="ins-tab" role="tab" aria-selected="false" aria-controls="panel-graph">공격 체인 그래프</button>
+ </div>
+ <div class="ins-body">
+  <div id="panel-timeline" class="ins-panel" role="tabpanel" aria-labelledby="tab-btn-timeline">
+   <div class="ins-card">
+    <h3><span>포렌식 해시 체인</span><span id="ins-chain-state" class="ins-tag ok">verified</span></h3>
+    <dl class="ins-kv" id="ins-chain-kv"></dl>
+   </div>
+   <div class="ins-card">
+    <h3><span>마스킹 자산 &amp; 출발지</span></h3>
+    <dl class="ins-kv" id="ins-assets-kv"></dl>
+   </div>
+   <div class="ins-card">
+    <h3><span>이벤트 타임라인</span><span id="ins-tl-count" class="ins-tag">0건</span></h3>
+    <ol class="tl-list" id="ins-tl-list"></ol>
+   </div>
+  </div>
+  <div id="panel-graph" class="ins-panel" role="tabpanel" aria-labelledby="tab-btn-graph" hidden>
+   <div class="g-bar">
+    <div class="g-ctrls" role="group" aria-label="그래프 줌 컨트롤">
+     <button type="button" id="g-zoom-out" class="g-btn" aria-label="축소">−</button>
+     <button type="button" id="g-zoom-reset" class="g-btn" aria-label="원래 크기">100%</button>
+     <button type="button" id="g-zoom-in" class="g-btn" aria-label="확대">+</button>
+    </div>
+    <div class="g-legend">
+     <span class="g-leg-item"><span class="g-leg-line"></span>관측됨 →</span>
+     <span class="g-leg-item"><span class="g-leg-line gap"></span>log_gap 추정 →</span>
+    </div>
+   </div>
+   <div class="g-stage" id="g-stage" aria-label="방향성 공격 체인 그래프"></div>
+   <div class="g-detail" id="g-detail"><span class="g-detail-empty">노드 또는 엣지(→)를 클릭하면 상세 증거 메타데이터가 표시됩니다.</span></div>
+  </div>
+ </div>
+ <div class="ins-foot" id="ins-disclaimer"><strong>면책:</strong> 법률·손해사정 자문 아님 / 공식 포렌식 증거 아님 (추정 참고용)</div>
+</aside>
+
 <script>
 function td(tr, text, cls){var c=document.createElement('td');c.textContent=text==null?'':String(text);if(cls)c.className=cls;tr.appendChild(c);}
 var ORDER={critical:0,high:1,medium:2,low:3};
@@ -200,6 +370,10 @@ var PENDING_ALERTS=[], PENDING_METRICS=null;
 var MANUAL_PAUSED=false, AUTO_PAUSED=false;
 var NEW_IDS={};
 var SEEN_IDS={};
+var SELECTED_AID=null;
+var CURRENT_INSPECTOR=null;
+var GRAPH_ZOOM=1.0;
+var GRAPH_SELECTED_KEY=null;
 
 function setStatusBadge(kind, label){
  var b=document.getElementById('st-badge');
@@ -227,6 +401,15 @@ function fmtTime(ts){
  var s=String(ts);
  var m=s.match(/T(\d{2}:\d{2}:\d{2})/);
  return m?m[1]+'Z':s.slice(0,19);
+}
+function fmtKstFull(ts){
+ if(!ts)return '-';
+ var d=new Date(String(ts));
+ if(isNaN(d.getTime()))return String(ts);
+ var kst=new Date(d.getTime()+9*3600*1000);
+ var p=function(n){return n<10?'0'+n:String(n);};
+ return kst.getUTCFullYear()+'-'+p(kst.getUTCMonth()+1)+'-'+p(kst.getUTCDate())+' '+
+        p(kst.getUTCHours())+':'+p(kst.getUTCMinutes())+':'+p(kst.getUTCSeconds())+' KST';
 }
 function updateMetaBar(whEnabled, maskPii){
  var el=document.getElementById('meta-wh');
@@ -271,6 +454,9 @@ function tdLabeled(tr, text, cls, label){
  if(label)c.setAttribute('data-label',label);
  tr.appendChild(c);
 }
+function alertKeyOf(a, idx){
+ return String(a.alert_id||((a.rule_id||'R')+'-'+String(idx)));
+}
 function renderAlerts(){
  var tb=document.querySelector('#alerts tbody');tb.textContent='';
  var now=Date.now();
@@ -282,20 +468,25 @@ function renderAlerts(){
   er.appendChild(ec);tb.appendChild(er);
   return;
  }
- rows.forEach(function(a){
+ rows.forEach(function(a, idx){
   var l=lvl(a), tr=document.createElement('tr');
-  var aid=a.alert_id||'';
-  var isNew=aid&&NEW_IDS[aid]&&NEW_IDS[aid]>now;
-  tr.className=l+(isNew?' row-new':'');
-  if(aid)tr.dataset.aid=aid;
+  var aid=alertKeyOf(a, idx);
+  var isNew=a.alert_id&&NEW_IDS[a.alert_id]&&NEW_IDS[a.alert_id]>now;
+  tr.className=l+(isNew?' row-new':'')+(SELECTED_AID===aid?' is-selected':'');
+  tr.dataset.aid=aid;
+  tr.tabIndex=0;
+  tr.setAttribute('role','button');
+  tr.setAttribute('aria-label',(a.rule_id||'경보')+' 상세 Inspector 열기');
+  tr.addEventListener('click',function(){openInspector(a, aid);});
+  tr.addEventListener('keydown',function(ev){if(ev.key==='Enter'||ev.key===' '){ev.preventDefault();openInspector(a, aid);}});
   td(tr,a.rule_id,'rid');
   var c=document.createElement('td');c.className='col-sev';var b=document.createElement('span');b.className='sev '+(ORDER.hasOwnProperty(l)?l:'other');b.textContent=(l||'-').toUpperCase();c.appendChild(b);tr.appendChild(c);
-  tdLabeled(tr,a.src_ip||a.masked_ip,'ip','출발지');
+  tdLabeled(tr,a.src_ip_anon||a.src_ip||a.masked_ip||a.src_ip_masked,'ip','출발지');
   tdLabeled(tr,a.host||a.target_host,'host','호스트');
   tdLabeled(tr,a.evidence_summary||('events='+String(a.event_count||a.matched_count||1)),'col-ev','근거');
   tdLabeled(tr,a.recommended_action||'운영자 검토 및 승인(HITL)','col-act','권고');
   var h=document.createElement('td');h.className='col-hitl';var s=document.createElement('span');
-  if(a.requires_hitl!==false){s.className='hitl';s.textContent='HITL 필수';}else{s.className='info';s.textContent='알림';}
+  if(a.requires_hitl!==false&&a.hitl_required!==false){s.className='hitl';s.textContent='HITL 필수';}else{s.className='info';s.textContent='알림';}
   h.appendChild(s);tr.appendChild(h);
   tb.appendChild(tr);});
 }
@@ -317,6 +508,358 @@ function updateAlertKpis(){
  document.getElementById('c-alerts').textContent=String(ALERTS.length);
  setCritKpi(ALERTS.filter(function(a){return lvl(a)==='critical';}).length);
 }
+
+/* === Phase 3 DFIR Inspector Drawer === */
+function switchInspectorTab(tab){
+ var isGraph=(tab==='graph');
+ var bT=document.getElementById('tab-btn-timeline');
+ var bG=document.getElementById('tab-btn-graph');
+ var pT=document.getElementById('panel-timeline');
+ var pG=document.getElementById('panel-graph');
+ bT.setAttribute('aria-selected',isGraph?'false':'true');
+ bG.setAttribute('aria-selected',isGraph?'true':'false');
+ pT.hidden=isGraph;
+ pG.hidden=!isGraph;
+ if(isGraph&&CURRENT_INSPECTOR){renderAttackGraph(CURRENT_INSPECTOR.attack_chain_graph);}
+}
+function closeInspector(){
+ document.getElementById('inspector-drawer').hidden=true;
+ document.getElementById('ins-scrim').hidden=true;
+ SELECTED_AID=null;
+ document.querySelectorAll('#alerts tbody tr.is-selected').forEach(function(r){r.classList.remove('is-selected');});
+}
+function appendKv(dl, k, v, cls){
+ var dt=document.createElement('dt');dt.textContent=k;
+ var dd=document.createElement('dd');dd.textContent=(v==null||v==='')?'-':String(v);
+ if(cls)dd.className=cls;
+ dl.appendChild(dt);dl.appendChild(dd);
+}
+function buildFallbackInspector(a, aid){
+ var ip=a.src_ip_anon||a.src_ip||a.masked_ip||a.src_ip_masked||'masked';
+ var host=a.host||a.target_host||'unknown-host';
+ var ts=a.timestamp_utc||a.timestamp||'';
+ var hasGap=!!a.has_log_gap||Number(a.dropped_events_count||0)>0;
+ return {
+  schema_version:'dfir-inspector-graph.v1',
+  alert:{
+   alert_id:aid,rule_id:a.rule_id||'-',title:a.title||a.evidence_summary||'',
+   level:lvl(a)||'medium',timestamp_utc:ts,src_ip_anon:ip,host:host,
+   bundle_id:a.bundle_id||'-',chain_head_hash:a.chain_head_hash||'-',
+   correlated_rules:a.correlated_rules||[],evidence_summary:a.evidence_summary||''
+  },
+  evidence_status:{
+   evidence_level:hasGap?'추정':'확정',has_log_gap:hasGap,
+   dropped_events_count:Number(a.dropped_events_count||0),
+   parse_error_count:Number(a.parse_error_count||0),
+   log_continuity_warnings:hasGap?['실시간 스트림 log_gap 감지: 증거 수준이 추정으로 강등되었습니다.']:[],
+   chain_integrity:a.chain_head_hash?'verified':'unverified',
+   bundle_id:a.bundle_id||'-',bundle_root_hash:a.chain_head_hash||'-',prev_bundle_hash:'-'
+  },
+  affected_assets:{hosts:[host],src_ips_masked:[ip],accounts_masked:[],tables:{},webshell_or_artifacts:[]},
+  timeline:[{seq:1,kind:'alert',timestamp_utc:ts,event_type:'alert',host:host,summary:a.evidence_summary||a.rule_id||'탐지 경보',rule_ids:[a.rule_id||'-'],evidence_refs:[a.bundle_id||'live']}],
+  attack_chain_graph:{
+   nodes:[
+    {id:'n-ip',node_type:'external_ip',label_masked:ip,first_seen_utc:ts,last_seen_utc:ts,compromise_confidence:hasGap?'inferred':'observed',evidence_refs:['live']},
+    {id:'n-host',node_type:'host',label_masked:host,first_seen_utc:ts,last_seen_utc:ts,compromise_confidence:hasGap?'inferred':'observed',evidence_refs:['live']}
+   ],
+   edges:[
+    {id:'e-1',source:'n-ip',target:'n-host',relation:'detect',rule_ids:[a.rule_id||'-'],timestamp_utc:ts,event_count:Number(a.event_count||a.matched_count||1),evidence_hash_refs:a.chain_head_hash?[a.chain_head_hash]:[],requires_hitl:true,is_gap_inferred:hasGap}
+   ]
+  },
+  disclaimer:'법률·손해사정 자문 아님 / 공식 포렌식 증거 아님 (추정 참고용)'
+ };
+}
+function renderInspectorPayload(data){
+ CURRENT_INSPECTOR=data;
+ GRAPH_ZOOM=1.0;
+ GRAPH_SELECTED_KEY=null;
+ var al=data.alert||{};
+ var ev=data.evidence_status||{};
+ var assets=data.affected_assets||{};
+ var l=String(al.level||'').toLowerCase();
+ document.getElementById('ins-rule').textContent=al.rule_id||'-';
+ var sevEl=document.getElementById('ins-sev');
+ sevEl.className='sev '+(ORDER.hasOwnProperty(l)?l:'other');
+ sevEl.textContent=(l||'-').toUpperCase();
+ document.getElementById('ins-id').textContent=al.alert_id||'-';
+ document.getElementById('ins-time').textContent=fmtKstFull(al.timestamp_utc||al.timestamp);
+
+ var hasGap=!!ev.has_log_gap||Number(ev.dropped_events_count||0)>0||Number(ev.parse_error_count||0)>0;
+ var badge=document.getElementById('ins-evid-badge');
+ var banner=document.getElementById('ins-gap-banner');
+ var gapText=document.getElementById('ins-gap-text');
+ if(hasGap){
+  badge.className='ins-evid-badge gap';
+  badge.textContent='추정 (log_gap)';
+  var warns=Array.isArray(ev.log_continuity_warnings)&&ev.log_continuity_warnings.length>0
+   ?ev.log_continuity_warnings.join(' ')
+   :('로그 유실(드롭 '+String(ev.dropped_events_count||0)+'건)으로 인해 증거 수준이 추정으로 자동 강등되었습니다.');
+  gapText.textContent=warns;
+  banner.hidden=false;
+ } else {
+  badge.className='ins-evid-badge';
+  badge.textContent=ev.evidence_level||'확정';
+  banner.hidden=true;
+ }
+
+ var chainState=document.getElementById('ins-chain-state');
+ var cStatus=String(ev.chain_integrity||'unverified');
+ chainState.className='ins-tag '+(cStatus==='verified'?'ok':'warn');
+ chainState.textContent=cStatus;
+
+ var ckv=document.getElementById('ins-chain-kv');ckv.textContent='';
+ appendKv(ckv,'bundle_id',ev.bundle_id||al.bundle_id||'-','mono');
+ appendKv(ckv,'chain_head_hash',al.chain_head_hash||ev.bundle_root_hash||'-','ins-hash');
+ appendKv(ckv,'prev_bundle_hash',ev.prev_bundle_hash||'-','ins-hash');
+ appendKv(ckv,'유실 / 파싱오류',String(ev.dropped_events_count||0)+'건 / '+String(ev.parse_error_count||0)+'건','mono');
+
+ var akv=document.getElementById('ins-assets-kv');akv.textContent='';
+ var ips=Array.isArray(assets.src_ips_masked)&&assets.src_ips_masked.length?assets.src_ips_masked:[al.src_ip_anon||'-'];
+ var hosts=Array.isArray(assets.hosts)&&assets.hosts.length?assets.hosts:[al.host||'-'];
+ appendKv(akv,'출발지(마스킹)',ips.join(', '),'mono');
+ appendKv(akv,'영향 호스트',hosts.join(', '),'mono');
+ if(Array.isArray(assets.accounts_masked)&&assets.accounts_masked.length){
+  appendKv(akv,'마스킹 계정',assets.accounts_masked.join(', '),'mono');
+ }
+ if(assets.tables&&typeof assets.tables==='object'){
+  var tKeys=Object.keys(assets.tables);
+  if(tKeys.length){
+   appendKv(akv,'조회 테이블',tKeys.map(function(k){return k+' ('+Number(assets.tables[k]).toLocaleString()+'행)';}).join(', '),'mono');
+  }
+ }
+ if(Array.isArray(assets.webshell_or_artifacts)&&assets.webshell_or_artifacts.length){
+  appendKv(akv,'의심 아티팩트',assets.webshell_or_artifacts.map(function(w){return (w.host?w.host+':':'')+w.path;}).join(', '),'mono');
+ }
+
+ var tl=Array.isArray(data.timeline)?data.timeline:[];
+ document.getElementById('ins-tl-count').textContent=String(tl.length)+'건';
+ var tList=document.getElementById('ins-tl-list');tList.textContent='';
+ tl.forEach(function(item){
+  var li=document.createElement('li');
+  li.className='tl-item '+(item.kind==='alert'?'alert':'event');
+  var top=document.createElement('div');top.className='tl-top';
+  var tEl=document.createElement('span');tEl.className='tl-time';tEl.textContent='#'+String(item.seq||'-')+' '+fmtKstFull(item.timestamp_utc);
+  top.appendChild(tEl);
+  if(item.host){var hEl=document.createElement('span');hEl.className='ins-tag';hEl.textContent=item.host;top.appendChild(hEl);}
+  (item.rule_ids||[]).forEach(function(rid){var rEl=document.createElement('span');rEl.className='ins-tag rule';rEl.textContent=rid;top.appendChild(rEl);});
+  li.appendChild(top);
+  var sum=document.createElement('div');sum.className='tl-sum';sum.textContent=item.summary||'';
+  li.appendChild(sum);
+  if(Array.isArray(item.evidence_refs)&&item.evidence_refs.length){
+   var ref=document.createElement('div');ref.className='tl-ref';ref.textContent='증거 참조: '+item.evidence_refs.join(', ');
+   li.appendChild(ref);
+  }
+  tList.appendChild(li);
+ });
+
+ var disc=document.getElementById('ins-disclaimer');
+ disc.textContent='';
+ var st=document.createElement('strong');st.textContent='면책: ';
+ disc.appendChild(st);
+ disc.appendChild(document.createTextNode(data.disclaimer||'법률·손해사정 자문 아님 / 공식 포렌식 증거 아님 (추정 참고용)'));
+
+ var gDetail=document.getElementById('g-detail');
+ gDetail.textContent='';
+ var emptySp=document.createElement('span');emptySp.className='g-detail-empty';
+ emptySp.textContent='노드 또는 엣지(→)를 클릭하면 상세 증거 메타데이터가 표시됩니다.';
+ gDetail.appendChild(emptySp);
+
+ if(!document.getElementById('panel-graph').hidden){
+  renderAttackGraph(data.attack_chain_graph);
+ }
+}
+function openInspector(a, aid){
+ SELECTED_AID=aid;
+ document.querySelectorAll('#alerts tbody tr').forEach(function(r){
+  r.classList.toggle('is-selected',r.dataset.aid===aid);
+ });
+ document.getElementById('ins-scrim').hidden=false;
+ document.getElementById('inspector-drawer').hidden=false;
+ renderInspectorPayload(buildFallbackInspector(a, aid));
+ var url='/api/inspector/'+encodeURIComponent(aid);
+ if(a.has_log_gap||Number(a.dropped_events_count||0)>0){url+='?scenario=log-gap';}
+ fetch(url).then(function(r){return r.ok?r.json():null;}).then(function(d){
+  if(d&&d.alert&&SELECTED_AID===aid){renderInspectorPayload(d);}
+ }).catch(function(){});
+}
+
+/* === Deterministic Layered Directed SVG Attack Chain Graph (Settle-and-Freeze) === */
+var SVG_NS='http://www.w3.org/2000/svg';
+function svgEl(tag, attrs){
+ var el=document.createElementNS(SVG_NS, tag);
+ if(attrs){Object.keys(attrs).forEach(function(k){el.setAttribute(k, String(attrs[k]));});}
+ return el;
+}
+var NODE_META={
+ external_ip:{col:0,label:'IP',color:'#F97316'},
+ host:{col:1,label:'HOST',color:'#38BDF8'},
+ secret_artifact:{col:2,label:'SECRET',color:'#FBBF24'},
+ account:{col:2,label:'ACCT',color:'#FBBF24'},
+ db_table:{col:3,label:'DB',color:'#EF4444'},
+ webshell_file:{col:3,label:'WEBSHELL',color:'#EF4444'},
+ relay_proxy:{col:3,label:'RELAY',color:'#F97316'}
+};
+function showGraphDetail(kind, item){
+ var box=document.getElementById('g-detail');box.textContent='';
+ var dl=document.createElement('dl');dl.className='ins-kv';
+ if(kind==='node'){
+  appendKv(dl,'구분 / 유형','노드 · '+String(item.node_type||'-'),'mono');
+  appendKv(dl,'라벨(마스킹)',item.label_masked||item.id,'mono');
+  appendKv(dl,'신뢰도',item.compromise_confidence==='inferred'?'추정 (inferred)':'관측됨 (observed)','mono');
+  appendKv(dl,'관측 구간',fmtKstFull(item.first_seen_utc)+' ~ '+fmtKstFull(item.last_seen_utc),'mono');
+  appendKv(dl,'증거 참조',(item.evidence_refs||[]).join(', ')||'-','mono');
+ } else {
+  appendKv(dl,'구분 / 관계','엣지(→) · '+String(item.relation||'-'),'mono');
+  appendKv(dl,'경로',String(item.source)+' → '+String(item.target),'mono');
+  appendKv(dl,'룰 / 건수',(item.rule_ids||[]).join(', ')+' · '+String(item.event_count||1)+'건','mono');
+  appendKv(dl,'시각(KST)',fmtKstFull(item.timestamp_utc),'mono');
+  appendKv(dl,'log_gap 추정',item.is_gap_inferred?('예 ('+(item.gap_reason||'log_gap')+')'):'아니오 (관측됨)','mono');
+  appendKv(dl,'증거 해시',(item.evidence_hash_refs||[]).map(function(h){return String(h).slice(0,16)+'…';}).join(', ')||'-','ins-hash');
+ }
+ box.appendChild(dl);
+}
+function renderAttackGraph(graph){
+ var stage=document.getElementById('g-stage');stage.textContent='';
+ var nodes=(graph&&Array.isArray(graph.nodes))?graph.nodes:[];
+ var edges=(graph&&Array.isArray(graph.edges))?graph.edges:[];
+ if(nodes.length===0){
+  var p=document.createElement('div');p.style.padding='24px';p.style.color='#8B98A5';p.textContent='표시할 공격 체인 그래프 데이터가 없습니다.';
+  stage.appendChild(p);return;
+ }
+ var exfilTargets={};
+ edges.forEach(function(e){if(e.relation==='exfil_suspect'){exfilTargets[e.target]=true;}});
+
+ var cols={0:[],1:[],2:[],3:[],4:[]};
+ nodes.forEach(function(n){
+  var meta=NODE_META[n.node_type]||{col:1,label:'NODE',color:'#8B98A5'};
+  var c=(n.node_type==='external_ip'&&exfilTargets[n.id])?4:meta.col;
+  cols[c].push(n);
+ });
+ var activeCols=Object.keys(cols).map(Number).filter(function(c){return cols[c].length>0;});
+ var nodeW=138, nodeH=42, colGap=56, rowGap=14, padX=18, padY=18;
+ var pos={};
+ var maxRows=1;
+ activeCols.forEach(function(c, ci){
+  var list=cols[c];
+  if(list.length>maxRows)maxRows=list.length;
+  var x=padX+ci*(nodeW+colGap);
+  list.forEach(function(n, ri){
+   pos[n.id]={x:x,y:padY+ri*(nodeH+rowGap),cx:x+nodeW/2,cy:padY+ri*(nodeH+rowGap)+nodeH/2,node:n};
+  });
+ });
+ var baseW=padX*2+activeCols.length*nodeW+Math.max(0,activeCols.length-1)*colGap;
+ var baseH=padY*2+maxRows*nodeH+Math.max(0,maxRows-1)*rowGap;
+ var svg=svgEl('svg',{
+  width:Math.round(baseW*GRAPH_ZOOM),
+  height:Math.round(baseH*GRAPH_ZOOM),
+  viewBox:'0 0 '+baseW+' '+baseH,
+  role:'img',
+  'aria-label':'방향성 공격 체인 그래프'
+ });
+
+ var defs=svgEl('defs');
+ [['arrow-obs','#38BDF8'],['arrow-gap','#F97316'],['arrow-sel','#F5F5F7']].forEach(function(m){
+  var mk=svgEl('marker',{id:m[0],viewBox:'0 0 10 10',refX:9,refY:5,markerWidth:7,markerHeight:7,orient:'auto-start-reverse'});
+  mk.appendChild(svgEl('path',{d:'M 0 1 L 10 5 L 0 9 z',fill:m[1]}));
+  defs.appendChild(mk);
+ });
+ svg.appendChild(defs);
+
+ var edgeLayer=svgEl('g');
+ edges.forEach(function(e){
+  var s=pos[e.source], t=pos[e.target];
+  if(!s||!t)return;
+  var isGap=!!e.is_gap_inferred;
+  var isSel=(GRAPH_SELECTED_KEY===('e:'+e.id));
+  var x1,y1,x2,y2,dStr,lx,ly;
+  if(s.x===t.x){
+   x1=s.x+nodeW;y1=s.cy;x2=t.x+nodeW;y2=t.cy;
+   var bulge=32;
+   dStr='M '+x1+' '+y1+' C '+(x1+bulge)+' '+y1+', '+(x2+bulge)+' '+y2+', '+x2+' '+y2;
+   lx=x1+bulge+4;ly=(y1+y2)/2;
+  } else {
+   var fwd=(t.x>s.x);
+   x1=fwd?(s.x+nodeW):s.x;
+   y1=s.cy;
+   x2=fwd?t.x:(t.x+nodeW);
+   y2=t.cy;
+   var dx=(x2-x1)*0.45;
+   dStr='M '+x1+' '+y1+' C '+(x1+dx)+' '+y1+', '+(x2-dx)+' '+y2+', '+x2+' '+y2;
+   lx=(x1+x2)/2;ly=(y1+y2)/2-6;
+  }
+  var stroke=isSel?'#F5F5F7':(isGap?'#F97316':'#38BDF8');
+  var marker=isSel?'url(#arrow-sel)':(isGap?'url(#arrow-gap)':'url(#arrow-obs)');
+  var pathAttrs={d:dStr,fill:'none',stroke:stroke,'stroke-width':isSel?2.2:1.5,'marker-end':marker};
+  if(isGap)pathAttrs['stroke-dasharray']='5 4';
+  edgeLayer.appendChild(svgEl('path',pathAttrs));
+
+  var hit=svgEl('path',{d:dStr,'class':'g-edge-hit'});
+  hit.addEventListener('click',function(){GRAPH_SELECTED_KEY='e:'+e.id;showGraphDetail('edge',e);renderAttackGraph(graph);});
+  edgeLayer.appendChild(hit);
+
+  var lblText=(e.rule_ids&&e.rule_ids.length?e.rule_ids[0]:e.relation)+(isGap?' · 추정':'');
+  var lblW=Math.max(36, lblText.length*6.8+10);
+  var lblG=svgEl('g',{style:'cursor:pointer'});
+  lblG.appendChild(svgEl('rect',{x:lx-lblW/2,y:ly-9,width:lblW,height:16,rx:2,fill:'#0D1014',stroke:isGap?'#F97316':'#2F3336','stroke-width':1}));
+  var txt=svgEl('text',{x:lx,y:ly+3,'text-anchor':'middle',fill:isGap?'#F97316':'#8B98A5','font-size':10,'font-family':'ui-monospace,Menlo,Consolas,monospace'});
+  txt.textContent=lblText;
+  lblG.appendChild(txt);
+  lblG.addEventListener('click',function(){GRAPH_SELECTED_KEY='e:'+e.id;showGraphDetail('edge',e);renderAttackGraph(graph);});
+  edgeLayer.appendChild(lblG);
+ });
+ svg.appendChild(edgeLayer);
+
+ var nodeLayer=svgEl('g');
+ nodes.forEach(function(n){
+  var p=pos[n.id];
+  if(!p)return;
+  var meta=NODE_META[n.node_type]||{label:'NODE',color:'#8B98A5'};
+  var isSel=(GRAPH_SELECTED_KEY===('n:'+n.id));
+  var g=svgEl('g',{'class':'g-node',tabindex:0,role:'button','aria-label':(meta.label+' '+n.label_masked)});
+  g.appendChild(svgEl('rect',{
+   x:p.x,y:p.y,width:nodeW,height:nodeH,rx:3,
+   fill:isSel?'#16181C':'#0D1014',
+   stroke:isSel?'#F5F5F7':meta.color,
+   'stroke-width':isSel?2:1.2
+  }));
+  var tType=svgEl('text',{x:p.x+8,y:p.y+15,fill:meta.color,'font-size':10,'font-weight':'700','font-family':'ui-monospace,Menlo,Consolas,monospace'});
+  tType.textContent=meta.label+(n.compromise_confidence==='inferred'?' · 추정':'');
+  g.appendChild(tType);
+  var rawLbl=String(n.label_masked||n.id);
+  var clipLbl=rawLbl.length>19?(rawLbl.slice(0,18)+'…'):rawLbl;
+  var tLbl=svgEl('text',{x:p.x+8,y:p.y+33,fill:'#F5F5F7','font-size':11,'font-family':'ui-monospace,Menlo,Consolas,monospace'});
+  tLbl.textContent=clipLbl;
+  g.appendChild(tLbl);
+  var onSel=function(){GRAPH_SELECTED_KEY='n:'+n.id;showGraphDetail('node',n);renderAttackGraph(graph);};
+  g.addEventListener('click',onSel);
+  g.addEventListener('keydown',function(ev){if(ev.key==='Enter'||ev.key===' '){ev.preventDefault();onSel();}});
+  nodeLayer.appendChild(g);
+ });
+ svg.appendChild(nodeLayer);
+ stage.appendChild(svg);
+ document.getElementById('g-zoom-reset').textContent=Math.round(GRAPH_ZOOM*100)+'%';
+}
+
+document.getElementById('ins-close').addEventListener('click',closeInspector);
+document.getElementById('ins-scrim').addEventListener('click',closeInspector);
+document.getElementById('tab-btn-timeline').addEventListener('click',function(){switchInspectorTab('timeline');});
+document.getElementById('tab-btn-graph').addEventListener('click',function(){switchInspectorTab('graph');});
+document.getElementById('g-zoom-out').addEventListener('click',function(){
+ GRAPH_ZOOM=Math.max(0.6, Math.round((GRAPH_ZOOM-0.15)*100)/100);
+ if(CURRENT_INSPECTOR)renderAttackGraph(CURRENT_INSPECTOR.attack_chain_graph);
+});
+document.getElementById('g-zoom-reset').addEventListener('click',function(){
+ GRAPH_ZOOM=1.0;
+ if(CURRENT_INSPECTOR)renderAttackGraph(CURRENT_INSPECTOR.attack_chain_graph);
+});
+document.getElementById('g-zoom-in').addEventListener('click',function(){
+ GRAPH_ZOOM=Math.min(1.6, Math.round((GRAPH_ZOOM+0.15)*100)/100);
+ if(CURRENT_INSPECTOR)renderAttackGraph(CURRENT_INSPECTOR.attack_chain_graph);
+});
+document.addEventListener('keydown',function(ev){
+ if(ev.key==='Escape'&&!document.getElementById('inspector-drawer').hidden){closeInspector();}
+});
+
 function flushLive(){
  if(PENDING_METRICS){applyMetrics(PENDING_METRICS);PENDING_METRICS=null;}
  if(MANUAL_PAUSED||AUTO_PAUSED){updatePauseUi();return;}
@@ -451,6 +994,43 @@ fetch('/api/report').then(r=>r.json()).then(function(d){
 """
 
 
+def _sanitize_dfir_obj(obj: Any) -> Any:
+    """금전 피해액·과태료·법정 신고의무 단정 필드를 재귀적으로 제거하고 regulatory_fine_estimate는 공란 유지한다."""
+    if isinstance(obj, dict):
+        out: dict[str, Any] = {}
+        for k, v in obj.items():
+            if k in FORBIDDEN_DFIR_KEYS:
+                continue
+            if k == "regulatory_fine_estimate":
+                out[k] = ""
+                continue
+            out[k] = _sanitize_dfir_obj(v)
+        return out
+    if isinstance(obj, list):
+        return [_sanitize_dfir_obj(item) for item in obj]
+    return obj
+
+
+def _enforce_evidence_policy(ev: dict[str, Any]) -> dict[str, Any]:
+    """log_gap 또는 이벤트 유실이 있으면 evidence_level을 반드시 '추정'으로 강등한다."""
+    out = dict(ev)
+    dropped = int(out.get("dropped_events_count") or 0)
+    parse_err = int(out.get("parse_error_count") or 0)
+    has_gap = bool(out.get("has_log_gap")) or dropped > 0 or parse_err > 0
+    out["has_log_gap"] = has_gap
+    out["dropped_events_count"] = dropped
+    out["parse_error_count"] = parse_err
+    if has_gap:
+        out["evidence_level"] = "추정"
+        warns = list(out.get("log_continuity_warnings") or [])
+        if not warns:
+            warns.append(f"로그 유실({dropped}건)로 인해 evidence_level을 '추정'으로 자동 강등했습니다.")
+        out["log_continuity_warnings"] = warns
+    elif not out.get("evidence_level"):
+        out["evidence_level"] = "확정"
+    return out
+
+
 def load_report(report_path: Path | None) -> dict[str, Any]:
     if report_path and Path(report_path).exists():
         data = json.loads(Path(report_path).read_text(encoding="utf-8"))
@@ -461,13 +1041,200 @@ def load_report(report_path: Path | None) -> dict[str, Any]:
     return {"available": False, "mode": "batch"}
 
 
+def load_dfir_graph(
+    graph_path: Path | None = None,
+    *,
+    report_data: dict[str, Any] | None = None,
+    scenario: str = "default",
+) -> dict[str, Any]:
+    """DFIR 방향성 공격 체인 그래프 JSON을 로드하고 금지 필드 제거 및 log_gap 정책을 적용한다."""
+    raw: dict[str, Any] | None = None
+    if scenario == "log-gap" and _DEFAULT_DFIR_LOG_GAP.exists():
+        raw = json.loads(_DEFAULT_DFIR_LOG_GAP.read_text(encoding="utf-8"))
+    elif graph_path and Path(graph_path).exists():
+        raw = json.loads(Path(graph_path).read_text(encoding="utf-8"))
+    elif report_data and isinstance(report_data.get("dfir_graph"), dict):
+        raw = dict(report_data["dfir_graph"])
+    elif _DEFAULT_DFIR_SAMPLE.exists():
+        raw = json.loads(_DEFAULT_DFIR_SAMPLE.read_text(encoding="utf-8"))
+
+    if raw is None:
+        return {
+            "schema_version": "dfir-inspector-graph.v1",
+            "available": False,
+            "evidence_status": _enforce_evidence_policy({}),
+            "timeline": [],
+            "affected_assets": {},
+            "attack_chain_graph": {"nodes": [], "edges": []},
+            "disclaimer": STANDARD_DISCLAIMER,
+        }
+
+    sanitized = _sanitize_dfir_obj(raw)
+    sanitized["available"] = True
+    sanitized["evidence_status"] = _enforce_evidence_policy(sanitized.get("evidence_status") or {})
+    sanitized["disclaimer"] = STANDARD_DISCLAIMER
+    return sanitized
+
+
+def build_inspector_payload(
+    alert_id: str,
+    report_data: dict[str, Any],
+    dfir_graph: dict[str, Any] | None = None,
+) -> dict[str, Any]:
+    """선택된 경보의 Inspector Drawer 페이로드를 생성한다."""
+    alerts = report_data.get("alerts") if isinstance(report_data.get("alerts"), list) else []
+    matched_alert: dict[str, Any] | None = None
+    for idx, a in enumerate(alerts):
+        if not isinstance(a, dict):
+            continue
+        key = str(a.get("alert_id") or f"{a.get('rule_id', 'R')}-{idx}")
+        if key == alert_id or str(a.get("alert_id") or "") == alert_id:
+            matched_alert = a
+            break
+
+    graph_doc = dfir_graph if dfir_graph is not None else load_dfir_graph(report_data=report_data)
+    trigger_alerts = graph_doc.get("trigger_alerts") if isinstance(graph_doc.get("trigger_alerts"), list) else []
+    matched_trigger: dict[str, Any] | None = None
+    for ta in trigger_alerts:
+        if isinstance(ta, dict) and str(ta.get("alert_id") or "") == alert_id:
+            matched_trigger = ta
+            break
+    if matched_trigger is None and matched_alert is not None:
+        rule_id = str(matched_alert.get("rule_id") or "")
+        for ta in trigger_alerts:
+            if isinstance(ta, dict) and str(ta.get("rule_id") or "") == rule_id:
+                matched_trigger = ta
+                break
+
+    src = matched_alert or matched_trigger
+    if src is None:
+        return {"found": False, "error": "alert_not_found", "disclaimer": STANDARD_DISCLAIMER}
+
+    ev_status = dict(graph_doc.get("evidence_status") or {})
+    if matched_alert is not None:
+        if matched_alert.get("has_log_gap") or int(matched_alert.get("dropped_events_count") or 0) > 0:
+            ev_status["has_log_gap"] = True
+            ev_status["dropped_events_count"] = max(
+                int(ev_status.get("dropped_events_count") or 0),
+                int(matched_alert.get("dropped_events_count") or 1),
+            )
+    ev_status = _enforce_evidence_policy(ev_status)
+
+    src_ip_anon = (
+        src.get("src_ip_anon")
+        or src.get("src_ip_masked")
+        or src.get("masked_ip")
+        or src.get("src_ip")
+        or "-"
+    )
+    host = src.get("host") or src.get("target_host") or "-"
+    ts = src.get("timestamp_utc") or src.get("timestamp") or ""
+    bundle_id = src.get("bundle_id") or (matched_trigger or {}).get("bundle_id") or ev_status.get("bundle_id") or "-"
+    chain_head = (
+        src.get("chain_head_hash")
+        or (matched_trigger or {}).get("chain_head_hash")
+        or ev_status.get("bundle_root_hash")
+        or "-"
+    )
+    if bundle_id != "-":
+        ev_status["bundle_id"] = bundle_id
+
+    alert_summary = {
+        "alert_id": str(src.get("alert_id") or alert_id),
+        "rule_id": str(src.get("rule_id") or "-"),
+        "title": str(src.get("title") or src.get("evidence_summary") or ""),
+        "level": str(src.get("level") or src.get("severity") or "medium").lower(),
+        "timestamp_utc": str(ts),
+        "src_ip_anon": str(src_ip_anon),
+        "host": str(host),
+        "matched_count": int(src.get("matched_count") or src.get("event_count") or 1),
+        "correlated_rules": list(src.get("correlated_rules") or []),
+        "requires_hitl": bool(src.get("requires_hitl", src.get("hitl_required", True))),
+        "evidence_summary": str(src.get("evidence_summary") or ""),
+        "bundle_id": str(bundle_id),
+        "chain_head_hash": str(chain_head),
+    }
+
+    graph_obj = graph_doc.get("attack_chain_graph") if isinstance(graph_doc.get("attack_chain_graph"), dict) else {}
+    nodes = list(graph_obj.get("nodes") or [])
+    edges = list(graph_obj.get("edges") or [])
+    timeline = list(graph_doc.get("timeline") or [])
+    affected = dict(graph_doc.get("affected_assets") or {})
+
+    if not nodes:
+        nodes = [
+            {
+                "id": "n-ip-1",
+                "node_type": "external_ip",
+                "label_masked": str(src_ip_anon),
+                "first_seen_utc": str(ts),
+                "last_seen_utc": str(ts),
+                "compromise_confidence": "inferred" if ev_status["has_log_gap"] else "observed",
+                "evidence_refs": [str(bundle_id)],
+            },
+            {
+                "id": "n-host-1",
+                "node_type": "host",
+                "label_masked": str(host),
+                "first_seen_utc": str(ts),
+                "last_seen_utc": str(ts),
+                "compromise_confidence": "inferred" if ev_status["has_log_gap"] else "observed",
+                "evidence_refs": [str(bundle_id)],
+            },
+        ]
+        edges = [
+            {
+                "id": "e-1",
+                "source": "n-ip-1",
+                "target": "n-host-1",
+                "relation": "detect",
+                "rule_ids": [alert_summary["rule_id"]],
+                "timestamp_utc": str(ts),
+                "event_count": alert_summary["matched_count"],
+                "evidence_hash_refs": [str(chain_head)] if chain_head != "-" else [],
+                "requires_hitl": alert_summary["requires_hitl"],
+                "is_gap_inferred": bool(ev_status["has_log_gap"]),
+            }
+        ]
+    if not timeline:
+        timeline = [
+            {
+                "seq": 1,
+                "kind": "alert",
+                "timestamp_utc": str(ts),
+                "event_type": "alert",
+                "host": str(host),
+                "summary": alert_summary["evidence_summary"] or alert_summary["title"] or alert_summary["rule_id"],
+                "rule_ids": [alert_summary["rule_id"]],
+                "evidence_refs": [str(bundle_id)],
+            }
+        ]
+
+    payload = {
+        "found": True,
+        "schema_version": "dfir-inspector-graph.v1",
+        "alert": alert_summary,
+        "evidence_status": ev_status,
+        "affected_assets": affected,
+        "timeline": timeline,
+        "attack_chain_graph": {"nodes": nodes, "edges": edges},
+        "disclaimer": STANDARD_DISCLAIMER,
+    }
+    return _sanitize_dfir_obj(payload)
+
+
 def _container_bind_allowed() -> bool:
     """컨테이너 내부 바인딩 예외: 환경변수 ARTEX_ALLOW_CONTAINER_BIND=1 일 때만 허용.
     이 경우에도 호스트 공개는 compose의 127.0.0.1 포트 게시로 루프백에 제한한다."""
     return os.environ.get("ARTEX_ALLOW_CONTAINER_BIND") == "1"
 
 
-def make_dashboard_server(report_path: Path | None, host: str = "127.0.0.1", port: int = 8770) -> ThreadingHTTPServer:
+def make_dashboard_server(
+    report_path: Path | None,
+    host: str = "127.0.0.1",
+    port: int = 8770,
+    dfir_graph_path: Path | None = None,
+) -> ThreadingHTTPServer:
     if host not in LOOPBACK_HOSTS and not _container_bind_allowed():
         raise ValueError(f"대시보드는 루프백(127.0.0.1)에만 바인딩할 수 있습니다: {host!r}")
     html = HTML.encode("utf-8")
@@ -489,13 +1256,34 @@ def make_dashboard_server(report_path: Path | None, host: str = "127.0.0.1", por
             self.wfile.write(body)
 
         def do_GET(self) -> None:  # noqa: N802
-            path = urlparse(self.path).path
+            parsed = urlparse(self.path)
+            path = parsed.path
+            qs = parse_qs(parsed.query)
+            scenario = (qs.get("scenario") or ["default"])[0]
             if path in ("/", "/index.html"):
                 self._send(HTTPStatus.OK, html, "text/html; charset=utf-8")
             elif path == "/health":
                 self._send(HTTPStatus.OK, b'{"status":"ok","service":"artex-shield-dashboard","binding":"loopback-only"}', "application/json")
             elif path == "/api/report":
                 body = json.dumps(load_report(report_path), ensure_ascii=False).encode("utf-8")
+                self._send(HTTPStatus.OK, body, "application/json; charset=utf-8")
+            elif path == "/api/dfir/graph":
+                report_data = load_report(report_path)
+                graph_data = load_dfir_graph(dfir_graph_path, report_data=report_data, scenario=scenario)
+                body = json.dumps(graph_data, ensure_ascii=False).encode("utf-8")
+                self._send(HTTPStatus.OK, body, "application/json; charset=utf-8")
+            elif path.startswith("/api/inspector/"):
+                alert_id = unquote(path[len("/api/inspector/"):])
+                if not alert_id or not _ALERT_ID_RE.match(alert_id):
+                    self._send(HTTPStatus.BAD_REQUEST, b'{"error":"invalid_alert_id"}', "application/json")
+                    return
+                report_data = load_report(report_path)
+                graph_data = load_dfir_graph(dfir_graph_path, report_data=report_data, scenario=scenario)
+                payload = build_inspector_payload(alert_id, report_data, graph_data)
+                if not payload.get("found"):
+                    self._send(HTTPStatus.NOT_FOUND, json.dumps(payload, ensure_ascii=False).encode("utf-8"), "application/json; charset=utf-8")
+                    return
+                body = json.dumps(payload, ensure_ascii=False).encode("utf-8")
                 self._send(HTTPStatus.OK, body, "application/json; charset=utf-8")
             elif path == "/favicon.ico":
                 self._send(HTTPStatus.NO_CONTENT, b"", "image/x-icon")
@@ -505,8 +1293,13 @@ def make_dashboard_server(report_path: Path | None, host: str = "127.0.0.1", por
     return ThreadingHTTPServer((host, port), Handler)
 
 
-def serve_dashboard(report_path: Path | None, host: str = "127.0.0.1", port: int = 8770) -> None:
-    server = make_dashboard_server(report_path, host, port)
+def serve_dashboard(
+    report_path: Path | None,
+    host: str = "127.0.0.1",
+    port: int = 8770,
+    dfir_graph_path: Path | None = None,
+) -> None:
+    server = make_dashboard_server(report_path, host, port, dfir_graph_path=dfir_graph_path)
     print(f"ARTEX-Shield 대시보드 실행 중: http://{host}:{server.server_address[1]} (루프백 전용 · 종료: Ctrl+C)")
     try:
         server.serve_forever()
