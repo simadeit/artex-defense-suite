@@ -11,7 +11,7 @@ use crate::crypto::{constant_time_eq, hmac_sha256_hex, sha256_hex};
 use crate::json::{self, Json};
 use crate::matcher::{Alert, Detector};
 use crate::state_store::{self, LoadOutcome, PersistentState};
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
@@ -515,7 +515,10 @@ struct EmittedAlert {
 pub struct StreamEngine {
     cfg: StreamConfig,
     detector: Detector,
-    window: VecDeque<(i64, Json, crate::matcher::PreparedEvent)>,
+    window: VecDeque<(u64, i64, Json, crate::matcher::PreparedEvent)>,
+    next_seq: u64,
+    window_out_of_order: bool,
+    window_last_ts: Option<i64>,
     ring: Ring,
     keys: BoundedState<()>,
     cooldowns: BoundedState<(i64, String, u64)>,
@@ -535,13 +538,19 @@ pub struct StreamEngine {
     dirty_buckets: BTreeSet<String>,
     anon_salt: String,
     anon_to_src: HashMap<String, String>,
-    /// P1-2: 윈도우 내 룰별 (src_ip, host) 그룹 크기 — 임계치 미달이면 detector 전체 재평가를 건너뛴다.
-    win_group_counts: Vec<HashMap<(String, String), u32>>,
-    /// P1-2: 윈도우 내 R03 대상 호스트별 매칭 수(교차 IP 분산 보조 집계용).
-    win_r03_host_counts: HashMap<String, u32>,
-    /// P1-2: 윈도우 내 단건·특수 룰 매칭 수 및 디셉션/클라우드 이벤트 수.
-    win_rule_hits: Vec<u32>,
-    win_special_events: u32,
+    /// P0-2: 증분 슬라이딩 윈도우 인덱스 — 유경보 구간 O(N²) 전체 재스캔 제거.
+    win_group_seqs: Vec<HashMap<(String, String), VecDeque<(u64, i64)>>>,
+    win_r03_host_seqs: HashMap<String, VecDeque<(u64, i64)>>,
+    win_rule_seqs: Vec<VecDeque<u64>>,
+    win_r06_seqs: VecDeque<u64>,
+    win_deception_seqs: VecDeque<u64>,
+    win_g04_groups: HashMap<String, (usize, usize, VecDeque<u64>)>,
+    dirty_groups: Vec<HashSet<(String, String)>>,
+    dirty_r03_hosts: HashSet<String>,
+    dirty_special_rules: HashSet<usize>,
+    dirty_single_seqs: Vec<u64>,
+    dirty_g04_keys: HashSet<String>,
+    dirty_deception: bool,
     state_corrupted_recovered: bool,
 }
 
@@ -646,6 +655,9 @@ impl StreamEngine {
             cfg,
             detector,
             window: VecDeque::new(),
+            next_seq: 0,
+            window_out_of_order: false,
+            window_last_ts: None,
             ring: Ring::new(),
             keys,
             cooldowns,
@@ -666,10 +678,18 @@ impl StreamEngine {
             anon_salt,
             anon_to_src: HashMap::new(),
             state_corrupted_recovered,
-            win_group_counts: Vec::new(),
-            win_r03_host_counts: HashMap::new(),
-            win_rule_hits: Vec::new(),
-            win_special_events: 0,
+            win_group_seqs: Vec::new(),
+            win_r03_host_seqs: HashMap::new(),
+            win_rule_seqs: Vec::new(),
+            win_r06_seqs: VecDeque::new(),
+            win_deception_seqs: VecDeque::new(),
+            win_g04_groups: HashMap::new(),
+            dirty_groups: Vec::new(),
+            dirty_r03_hosts: HashSet::new(),
+            dirty_special_rules: HashSet::new(),
+            dirty_single_seqs: Vec::new(),
+            dirty_g04_keys: HashSet::new(),
+            dirty_deception: false,
         };
         for n in &salt_notices {
             eprintln!("{}", n);
@@ -824,7 +844,7 @@ impl StreamEngine {
         if !skewed {
             // 워터마크가 크게 전진해 기존 dirty 윈도우 이벤트가 잘려나가기 전에 먼저 평가
             if self.window_dirty {
-                if let Some((front_t, _, _)) = self.window.front() {
+                if let Some((_, front_t, _, _)) = self.window.front() {
                     if et - *front_t > self.cfg.short_window_secs {
                         self.evaluate(now, sink);
                     }
@@ -872,7 +892,7 @@ impl StreamEngine {
                 self.dirty_buckets.insert(bkey);
             } else if et_low == "cloud_api" {
                 let act = field(&ev, "action_name", "");
-                if matches!(act.as_str(), "CreateUser" | "CreateAccessKey" | "CreateLoginProfile" | "CreateOpenIDConnectProvider") {
+                if matches!(act.as_str(), "CreateUser" | "CreateAccessKey" | "CreateLoginProfile" | "CreateOpenIDConnectProvider" | "SendSSHPublicKey" | "CreateKeyPair" | "ImportKeyPair") {
                     let bkey = self.persistent.record_bucket("R12", &host, &anon_src, et, self.cfg.max_keys);
                     self.dirty_buckets.insert(bkey);
                 }
@@ -880,9 +900,15 @@ impl StreamEngine {
         }
 
         if self.detector.is_relevant_event(&ev) {
+            let seq = self.next_seq;
+            self.next_seq = self.next_seq.wrapping_add(1);
+            if self.window_last_ts.map_or(false, |prev| et < prev) {
+                self.window_out_of_order = true;
+            }
+            self.window_last_ts = Some(et);
             let prepared = self.detector.prepare_stream_event(&ev);
-            self.win_account(&prepared, true);
-            self.window.push_back((et, ev, prepared));
+            self.win_account(seq, et, &prepared, true);
+            self.window.push_back((seq, et, ev, prepared));
             self.window_dirty = true;
             self.prune_window_fast();
             self.since_eval += 1;
@@ -893,105 +919,329 @@ impl StreamEngine {
     }
 
 
-    /// P1-2: 룰 분류. 0=일반 임계치 그룹(src,host), 1=R03(그룹 + 대상 호스트 분산), 2=단건/특수(매칭 1건이라도 있으면 평가 필요)
+    /// P0-2: 룰 분류.
+    /// 0=일반 임계치 그룹(src,host), 1=R03(그룹+대상호스트), 2=다건 특수(R08/R11/R18/R21), 3=단건 즉시 매칭
     fn rule_kind(rule: &crate::matcher::Rule, detector: &Detector) -> u8 {
         if matches!(rule.id.as_str(), "R11" | "R18" | "R21" | "R08") {
             return 2;
         }
         if let Some(tk) = rule.threshold_key.as_ref() {
-            if detector.threshold_of(tk).is_some() {
-                return if rule.id == "R03" { 1 } else { 0 };
+            if let Some(min_c) = detector.threshold_of(tk) {
+                if min_c > 1 {
+                    return if rule.id == "R03" { 1 } else { 0 };
+                }
             }
         }
-        2
+        3
     }
 
-    fn win_account(&mut self, p: &crate::matcher::PreparedEvent, add: bool) {
+    /// CORR-G04 증분 분류: (gkey, is_denied, is_sensitive_success)
+    fn g04_classify(ev: &Json) -> Option<(String, bool, bool)> {
+        let et = crate::matcher::field_str_pub(ev, "event_type", "").trim().to_ascii_lowercase();
+        if et != "cloud_api" && et != "cloudtrail" {
+            return None;
+        }
+        let src = crate::matcher::field_str_pub(ev, "src_ip", "").trim().to_string();
+        let acct = {
+            let a = crate::matcher::field_str_pub(ev, "account", "").trim().to_string();
+            if !a.is_empty() {
+                a
+            } else {
+                let p = crate::matcher::field_str_pub(ev, "principal", "").trim().to_string();
+                if !p.is_empty() { p } else { crate::matcher::field_str_pub(ev, "access_key_id", "").trim().to_string() }
+            }
+        };
+        let gkey = if !src.is_empty() && src != "unknown" {
+            format!("ip:{}", src)
+        } else if !acct.is_empty() && acct != "unknown" {
+            format!("acct:{}", acct)
+        } else {
+            return None;
+        };
+        let action_low = {
+            let a = crate::matcher::field_str_pub(ev, "action", "").trim().to_ascii_lowercase();
+            if !a.is_empty() { a } else { crate::matcher::field_str_pub(ev, "event_name", "").trim().to_ascii_lowercase() }
+        };
+        let err_low = {
+            let e1 = crate::matcher::field_str_pub(ev, "error_code", "").trim().to_ascii_lowercase();
+            if !e1.is_empty() { e1 } else { crate::matcher::field_str_pub(ev, "error", "").trim().to_ascii_lowercase() }
+        };
+        let res_low = {
+            let r1 = crate::matcher::field_str_pub(ev, "result", "").trim().to_ascii_lowercase();
+            if !r1.is_empty() {
+                r1
+            } else {
+                let r2 = crate::matcher::field_str_pub(ev, "status", "").trim().to_ascii_lowercase();
+                if !r2.is_empty() { r2 } else { crate::matcher::field_str_pub(ev, "outcome", "").trim().to_ascii_lowercase() }
+            }
+        };
+        let is_denied = err_low.contains("accessdenied")
+            || err_low.contains("unauthorized")
+            || err_low.contains("forbidden")
+            || matches!(res_low.as_str(), "denied" | "access_denied" | "accessdenied" | "failed" | "failure" | "error" | "unauthorized");
+        let is_sens = !is_denied
+            && matches!(
+                action_low.as_str(),
+                "getsecretvalue" | "batchgetsecretvalue" | "copyobject" | "deleteobject" | "deleteobjects" | "getobject"
+            );
+        if !is_denied && !is_sens {
+            return None;
+        }
+        Some((gkey, is_denied, is_sens))
+    }
+
+    fn dq_remove_seq(dq: &mut VecDeque<u64>, seq: u64) {
+        if dq.front().copied() == Some(seq) {
+            dq.pop_front();
+        } else {
+            dq.retain(|&s| s != seq);
+        }
+    }
+
+    fn dq_remove_pair(dq: &mut VecDeque<(u64, i64)>, seq: u64) {
+        if dq.front().map(|(s, _)| *s) == Some(seq) {
+            dq.pop_front();
+        } else {
+            dq.retain(|(s, _)| *s != seq);
+        }
+    }
+
+    fn win_account(&mut self, seq: u64, et: i64, p: &crate::matcher::PreparedEvent, add: bool) {
         let n = self.detector.rules_slice().len();
-        if self.win_group_counts.len() != n {
-            self.win_group_counts = (0..n).map(|_| HashMap::new()).collect();
-            self.win_rule_hits = vec![0; n];
+        if self.win_group_seqs.len() != n {
+            self.win_group_seqs = (0..n).map(|_| HashMap::new()).collect();
+            self.win_rule_seqs = (0..n).map(|_| VecDeque::new()).collect();
+            self.dirty_groups = (0..n).map(|_| HashSet::new()).collect();
         }
-        let et = crate::matcher::field_str_pub(&p.ev, "event_type", "").trim().to_ascii_lowercase();
-        if matches!(et.as_str(), "deception_hit" | "cloud_api" | "cloudtrail") {
-            if add { self.win_special_events += 1; } else { self.win_special_events = self.win_special_events.saturating_sub(1); }
+        let et_str = crate::matcher::field_str_pub(&p.ev, "event_type", "").trim().to_ascii_lowercase();
+        if et_str == "deception_hit" {
+            if add {
+                self.win_deception_seqs.push_back(seq);
+                self.dirty_single_seqs.push(seq);
+                self.dirty_deception = true;
+            } else {
+                Self::dq_remove_seq(&mut self.win_deception_seqs, seq);
+            }
         }
+        if let Some((gkey, is_denied, is_sens)) = Self::g04_classify(&p.ev) {
+            if add {
+                let entry = self.win_g04_groups.entry(gkey.clone()).or_insert_with(|| (0, 0, VecDeque::new()));
+                if is_denied { entry.0 += 1; }
+                if is_sens { entry.1 += 1; }
+                entry.2.push_back(seq);
+                self.dirty_g04_keys.insert(gkey);
+            } else if let Some(entry) = self.win_g04_groups.get_mut(&gkey) {
+                if is_denied { entry.0 = entry.0.saturating_sub(1); }
+                if is_sens { entry.1 = entry.1.saturating_sub(1); }
+                Self::dq_remove_seq(&mut entry.2, seq);
+                if entry.2.is_empty() {
+                    self.win_g04_groups.remove(&gkey);
+                }
+            }
+        }
+        let mut pushed_single = false;
         for idx in 0..n {
             if !self.detector.prepared_matches_rule(p, idx) {
                 continue;
             }
             let rule = &self.detector.rules_slice()[idx];
             let kind = Self::rule_kind(rule, &self.detector);
+            if kind == 3 {
+                if add {
+                    if !pushed_single {
+                        self.dirty_single_seqs.push(seq);
+                        pushed_single = true;
+                    }
+                    if rule.id == "R06" {
+                        self.win_r06_seqs.push_back(seq);
+                    }
+                } else if rule.id == "R06" {
+                    Self::dq_remove_seq(&mut self.win_r06_seqs, seq);
+                }
+                continue;
+            }
             if kind == 2 {
-                if add { self.win_rule_hits[idx] += 1; } else { self.win_rule_hits[idx] = self.win_rule_hits[idx].saturating_sub(1); }
+                if add {
+                    self.win_rule_seqs[idx].push_back(seq);
+                    self.dirty_special_rules.insert(idx);
+                } else {
+                    Self::dq_remove_seq(&mut self.win_rule_seqs[idx], seq);
+                }
                 continue;
             }
             if kind == 1 {
                 let th = crate::matcher::target_host_of_pub(&p.ev);
                 if add {
-                    *self.win_r03_host_counts.entry(th).or_insert(0) += 1;
-                } else if let Some(c) = self.win_r03_host_counts.get_mut(&th) {
-                    *c = c.saturating_sub(1);
-                    if *c == 0 { self.win_r03_host_counts.remove(&th); }
+                    self.win_r03_host_seqs.entry(th.clone()).or_default().push_back((seq, et));
+                    self.dirty_r03_hosts.insert(th);
+                } else if let Some(dq) = self.win_r03_host_seqs.get_mut(&th) {
+                    Self::dq_remove_pair(dq, seq);
+                    if dq.is_empty() {
+                        self.win_r03_host_seqs.remove(&th);
+                    }
                 }
             }
-            let key = (crate::matcher::field_str_pub(&p.ev, "src_ip", "unknown"), crate::matcher::field_str_pub(&p.ev, "host", "unknown"));
-            let m = &mut self.win_group_counts[idx];
+            let key = (
+                crate::matcher::field_str_pub(&p.ev, "src_ip", "unknown"),
+                crate::matcher::field_str_pub(&p.ev, "host", "unknown"),
+            );
+            let m = &mut self.win_group_seqs[idx];
             if add {
-                *m.entry(key).or_insert(0) += 1;
-            } else if let Some(c) = m.get_mut(&key) {
-                *c = c.saturating_sub(1);
-                if *c == 0 { m.remove(&key); }
+                m.entry(key.clone()).or_default().push_back((seq, et));
+                self.dirty_groups[idx].insert(key);
+            } else if let Some(dq) = m.get_mut(&key) {
+                Self::dq_remove_pair(dq, seq);
+                if dq.is_empty() {
+                    m.remove(&key);
+                }
             }
         }
     }
 
-    /// P1-2: 현재 윈도우에서 detector 가 경보를 낼 가능성이 전혀 없으면 false.
-    fn window_may_alert(&self) -> bool {
-        if self.win_special_events > 0 {
-            return true;
+    /// P0-2: 변경된(dirty) 후보 그룹·룰의 이벤트만 선별해 O(1) 분할 상환으로 평가한다.
+    fn collect_dirty_eval_seqs(&mut self) -> BTreeSet<u64> {
+        let mut selected: BTreeSet<u64> = BTreeSet::new();
+        for seq in self.dirty_single_seqs.drain(..) {
+            selected.insert(seq);
         }
-        let n = self.detector.rules_slice().len();
-        if self.win_group_counts.len() != n {
-            return true;
-        }
-        for idx in 0..n {
-            let rule = &self.detector.rules_slice()[idx];
-            let kind = Self::rule_kind(rule, &self.detector);
-            if kind == 2 {
-                if self.win_rule_hits[idx] > 0 {
-                    return true;
+        let dirty_special: Vec<usize> = self.dirty_special_rules.drain().collect();
+        for idx in dirty_special {
+            if let Some(dq) = self.win_rule_seqs.get(idx) {
+                for &seq in dq {
+                    selected.insert(seq);
                 }
+            }
+        }
+        let has_deception = !self.win_deception_seqs.is_empty();
+        let n = self.detector.rules_slice().len();
+        for idx in 0..n {
+            if idx >= self.dirty_groups.len() || self.dirty_groups[idx].is_empty() {
                 continue;
             }
-            let min_count = rule.threshold_key.as_ref().and_then(|tk| self.detector.threshold_of(tk)).unwrap_or(0);
-            if min_count <= 1 {
-                if !self.win_group_counts[idx].is_empty() {
-                    return true;
+            let dirty_keys: Vec<(String, String)> = self.dirty_groups[idx].drain().collect();
+            let (rule_id, rule_level, min_count, win_secs, kind) = {
+                let rule = &self.detector.rules_slice()[idx];
+                let mc = rule.threshold_key.as_ref().and_then(|tk| self.detector.threshold_of(tk)).unwrap_or(1).max(1);
+                let ws = self.detector.window_seconds(rule);
+                let k = Self::rule_kind(rule, &self.detector);
+                (rule.id.clone(), rule.level.to_lowercase(), mc, ws, k)
+            };
+            let cooldown = match rule_level.as_str() {
+                "critical" => self.cfg.critical_cooldown_secs,
+                _ => self.cfg.high_cooldown_secs,
+            };
+            for key in dirty_keys {
+                let Some(dq) = self.win_group_seqs[idx].get(&key) else {
+                    continue;
+                };
+                if (dq.len() as i64) < min_count {
+                    continue;
                 }
-            } else if self.win_group_counts[idx].values().any(|&c| c as i64 >= min_count) {
-                return true;
-            }
-            if kind == 1 {
-                let mc = min_count.max(1);
-                if self.win_r03_host_counts.values().any(|&c| c as i64 >= mc) {
-                    return true;
+                let latest_et = dq.back().map(|(_, t)| *t).unwrap_or(0);
+                // 쿨다운 중인 일반 임계치 그룹(kind 0)은 재평가 생략(CORR-R16 비활성 시)
+                if kind == 0 && !has_deception {
+                    let anon_src = self.anon_key(&key.0);
+                    let cd_key = format!("{}|{}|{}|", rule_id, key.1, anon_src);
+                    if let Some((last_ep, last_ts, sup)) = self.cooldowns.get(&cd_key).cloned() {
+                        let within = latest_et <= last_ep || (latest_et >= last_ep && latest_et - last_ep < cooldown);
+                        if within {
+                            self.cooldowns.insert(cd_key, (last_ep, last_ts, sup + 1));
+                            self.stats.suppressed += 1;
+                            continue;
+                        }
+                    }
+                }
+                let cutoff = if win_secs > 0 { latest_et - win_secs } else { i64::MIN };
+                for &(seq, t) in dq.iter().rev() {
+                    if t >= cutoff {
+                        selected.insert(seq);
+                    } else if !self.window_out_of_order {
+                        break;
+                    }
                 }
             }
         }
-        false
+        if !self.dirty_r03_hosts.is_empty() {
+            let dirty_hosts: Vec<String> = self.dirty_r03_hosts.drain().collect();
+            let (r03_min, r03_win) = self
+                .detector
+                .rules_slice()
+                .iter()
+                .find(|r| r.id == "R03")
+                .map(|r| {
+                    let mc = r.threshold_key.as_ref().and_then(|tk| self.detector.threshold_of(tk)).unwrap_or(5).max(1);
+                    (mc, self.detector.window_seconds(r))
+                })
+                .unwrap_or((5, 3600));
+            for th in dirty_hosts {
+                if let Some(dq) = self.win_r03_host_seqs.get(&th) {
+                    if (dq.len() as i64) >= r03_min {
+                        let latest_et = dq.back().map(|(_, t)| *t).unwrap_or(0);
+                        let cutoff = if r03_win > 0 { latest_et - r03_win } else { i64::MIN };
+                        for &(seq, t) in dq.iter().rev() {
+                            if t >= cutoff {
+                                selected.insert(seq);
+                            } else if !self.window_out_of_order {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        if !self.dirty_g04_keys.is_empty() {
+            let g04_denied_threshold = (*self.detector.thresholds.get("g04_denied_threshold").unwrap_or(&3)).max(1) as usize;
+            let dirty_g04: Vec<String> = self.dirty_g04_keys.drain().collect();
+            for gkey in dirty_g04 {
+                if let Some((denied_cnt, sens_cnt, dq)) = self.win_g04_groups.get(&gkey) {
+                    if *denied_cnt >= g04_denied_threshold && *sens_cnt > 0 {
+                        for &seq in dq {
+                            selected.insert(seq);
+                        }
+                    }
+                }
+            }
+        }
+        let had_dirty_dec = self.dirty_deception;
+        self.dirty_deception = false;
+        if has_deception && (had_dirty_dec || !selected.is_empty()) {
+            for &seq in &self.win_deception_seqs {
+                selected.insert(seq);
+            }
+            for &seq in &self.win_r06_seqs {
+                selected.insert(seq);
+            }
+            for (idx, rule) in self.detector.rules_slice().iter().enumerate() {
+                if rule.id == "R03" {
+                    if let Some(m) = self.win_group_seqs.get(idx) {
+                        for dq in m.values() {
+                            for &(seq, _) in dq {
+                                selected.insert(seq);
+                            }
+                        }
+                    }
+                } else if rule.id == "R21" {
+                    if let Some(dq) = self.win_rule_seqs.get(idx) {
+                        for &seq in dq {
+                            selected.insert(seq);
+                        }
+                    }
+                }
+            }
+        }
+        selected
     }
 
     fn win_pop_front(&mut self) {
-        if let Some((_, _, p)) = self.window.pop_front() {
-            self.win_account(&p, false);
+        if let Some((seq, et, _, p)) = self.window.pop_front() {
+            self.win_account(seq, et, &p, false);
         }
     }
 
     fn prune_window_fast(&mut self) {
         if let Some(w) = self.watermark {
             let cutoff = w - self.cfg.long_window_secs;
-            while let Some((t, _, _)) = self.window.front() {
+            while let Some((_, t, _, _)) = self.window.front() {
                 if *t < cutoff {
                     self.win_pop_front();
                 } else {
@@ -1011,10 +1261,10 @@ impl StreamEngine {
             let cutoff = w - self.cfg.long_window_secs;
             let mut kept = VecDeque::with_capacity(self.window.len());
             while let Some(item) = self.window.pop_front() {
-                if item.0 >= cutoff {
+                if item.1 >= cutoff {
                     kept.push_back(item);
                 } else {
-                    self.win_account(&item.2, false);
+                    self.win_account(item.0, item.1, &item.3, false);
                 }
             }
             self.window = kept;
@@ -1025,6 +1275,8 @@ impl StreamEngine {
             self.stats.dropped += 1;
         }
     }
+
+
 
     fn maybe_meta_cardinality(&mut self, now: i64, sink: &mut dyn AlertSink) {
         let total = self.eviction_count();
@@ -1081,17 +1333,29 @@ impl StreamEngine {
             return;
         }
         self.window_dirty = false;
-        self.prune_window_full();
-        let prepared: Vec<&crate::matcher::PreparedEvent> = self.window.iter().map(|(_, _, p)| p).collect();
-        let mut alerts = if prepared.is_empty() {
-            Vec::new()
-        } else if !self.window_may_alert() {
-            // P1-2: 어떤 룰도 임계치에 도달할 수 없으면 detector 결과는 빈 목록 — 전체 재평가 생략(결과 동일).
+        if self.window_out_of_order {
+            self.prune_window_full();
+            self.window_out_of_order = false;
+        } else {
+            self.prune_window_fast();
+        }
+        let selected_seqs = self.collect_dirty_eval_seqs();
+        let mut alerts = if selected_seqs.is_empty() || self.window.is_empty() {
             Vec::new()
         } else {
-            match self.detector.evaluate_prepared(&prepared) {
-                Ok(a) => a,
-                Err(_) => return,
+            let mut prepared: Vec<&crate::matcher::PreparedEvent> = Vec::with_capacity(selected_seqs.len());
+            for seq in selected_seqs {
+                if let Ok(pos) = self.window.binary_search_by_key(&seq, |item| item.0) {
+                    prepared.push(&self.window[pos].3);
+                }
+            }
+            if prepared.is_empty() {
+                Vec::new()
+            } else {
+                match self.detector.evaluate_prepared(&prepared) {
+                    Ok(a) => a,
+                    Err(_) => return,
+                }
             }
         };
 
@@ -1351,7 +1615,7 @@ impl StreamEngine {
     fn find_context_ids(&self, host: &str, src_ip: &str) -> (Option<String>, Option<String>) {
         let mut session_id: Option<String> = None;
         let mut event_id: Option<String> = None;
-        for (_, ev, _) in self.window.iter().rev() {
+        for (_, _, ev, _) in self.window.iter().rev() {
             let ev_host = field(ev, "host", "");
             let ev_src = field(ev, "src_ip", "");
             if (!host.is_empty() && ev_host == host) || (!src_ip.is_empty() && ev_src == src_ip) {
@@ -1472,7 +1736,7 @@ fn snapshot_bundle_id(host: &str, captured_at: i64, alert_id: &str) -> String {
         if has_gap {
             warnings.push("사건 구간에 log_gap 이 있어 evidence_level 을 '추정' 이하로 강등했습니다. 원본 로그 재수집·해시 검증 전 승격 불가.".into());
         }
-        let earliest = self.window.front().map(|(t, _, _)| *t).unwrap_or(e.event_time);
+        let earliest = self.window.front().map(|(_, t, _, _)| *t).unwrap_or(e.event_time);
         let bundle_root = if self.cfg.snapshot_dir.is_some() { self.prev_bundle_hash.clone() } else { String::new() };
         let doc = json::obj(vec![
             ("schema_version", Json::Str("artex.stream_to_leakledger.v1".into())),
@@ -1487,7 +1751,7 @@ fn snapshot_bundle_id(host: &str, captured_at: i64, alert_id: &str) -> String {
                 json::obj(vec![
                     ("earliest_compromise_at_utc", Json::Str(format_utc(earliest))),
                     ("alert_triggered_at_utc", Json::Str(format_utc(e.captured_at))),
-                    ("snapshot_window_start_utc", Json::Str(format_utc(self.window.iter().map(|(t, _, _)| *t).min().unwrap_or(earliest)))),
+                    ("snapshot_window_start_utc", Json::Str(format_utc(self.window.iter().map(|(_, t, _, _)| *t).min().unwrap_or(earliest)))),
                     ("snapshot_window_end_utc", Json::Str(format_utc(e.captured_at))),
                 ]),
             ),

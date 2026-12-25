@@ -29,8 +29,15 @@ from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import unquote_plus
 
-FORMATS = ("cloudtrail", "k8s-audit", "web-access", "railway-http", "railway-logs", "falco", "auditd")
-FORMAT_ALIASES = {"railway_http": "railway-http", "railway_logs": "railway-logs"}
+FORMATS = ("cloudtrail", "k8s-audit", "web-access", "railway-http", "railway-logs", "falco", "auditd", "syslog-auth")
+FORMAT_ALIASES = {
+    "railway_http": "railway-http",
+    "railway_logs": "railway-logs",
+    "auth-log": "syslog-auth",
+    "auth_log": "syslog-auth",
+    "syslog": "syslog-auth",
+    "openssh": "syslog-auth",
+}
 REDACTED = "[REDACTED]"
 
 SENSITIVE_PARAM_RE = re.compile(
@@ -212,6 +219,9 @@ def detect_format(path: str | Path) -> str:
     """파일 내용으로 입력 형식을 추정한다."""
     text = Path(path).read_text(encoding="utf-8", errors="replace")
     head = text.lstrip()[:4000]
+    first_line = head.splitlines()[0].strip() if head else ""
+    if APACHE_ERROR_RE.match(first_line):
+        return "web-access"
     if head.startswith("{") or head.startswith("["):
         if '"Records"' in text or '"eventSource"' in text or '"protoPayload"' in text or '"operationName"' in text:
             return "cloudtrail"
@@ -229,12 +239,21 @@ def detect_format(path: str | Path) -> str:
                     return "railway-http"
                 if {"service", "level", "message"}.issubset(keys):
                     return "railway-logs"
+                if "output_fields" in keys and ("rule" in keys or "priority" in keys):
+                    return "falco"
         except (json.JSONDecodeError, IndexError):
             pass
         return "cloudtrail"
-    if COMBINED_LOG_RE.match(head.splitlines()[0] if head else ""):
+    first_line = head.splitlines()[0].strip() if head else ""
+    if COMBINED_LOG_RE.match(first_line) or _is_nginx_kv_line(first_line) or APACHE_ERROR_RE.match(first_line):
         return "web-access"
-    raise ValueError("입력 형식을 자동 판별하지 못했습니다. --format 으로 cloudtrail|k8s-audit|web-access|railway-http|railway-logs 를 지정하십시오.")
+    if AUDITD_LINE_RE.match(first_line):
+        return "auditd"
+    if FALCO_TEXT_DETECT_RE.match(first_line):
+        return "falco"
+    if SYSLOG_LINE_RE.match(first_line):
+        return "syslog-auth"
+    raise ValueError("입력 형식을 자동 판별하지 못했습니다. --format 으로 cloudtrail|k8s-audit|web-access|railway-http|railway-logs|falco|auditd|syslog-auth 를 지정하십시오.")
 
 
 # ---------------------------------------------------------------------------
@@ -253,7 +272,119 @@ REMOTE_COMMAND_ACTIONS = {
     "ExecutePatchJob",
     "google.cloud.osconfig.v1.OsConfigService.ExecutePatchJob",
 }
-IDENTITY_CREATE_ACTIONS = {"CreateUser", "CreateAccessKey", "CreateLoginProfile", "CreateOpenIDConnectProvider"}
+IDENTITY_CREATE_ACTIONS = {
+    "CreateUser",
+    "CreateAccessKey",
+    "CreateLoginProfile",
+    "CreateOpenIDConnectProvider",
+    "SendSSHPublicKey",
+    "CreateKeyPair",
+    "ImportKeyPair",
+}
+_IAM_POLICY_WRITE_ACTIONS = {
+    "CreatePolicyVersion",
+    "PutUserPolicy",
+    "PutRolePolicy",
+    "PutGroupPolicy",
+    "AttachUserPolicy",
+    "AttachRolePolicy",
+    "AttachGroupPolicy",
+}
+_AWS_ACCT_ARN_RE = re.compile(r"arn:aws[a-z-]*:iam::(\d{12}):")
+
+
+def _is_cloudtrail_console_login_failure(rec: dict[str, Any], short: str) -> bool:
+    if short != "ConsoleLogin":
+        return False
+    if rec.get("errorMessage") or rec.get("errorCode"):
+        return True
+    resp = rec.get("responseElements")
+    if isinstance(resp, dict) and str(resp.get("ConsoleLogin", "")).lower() == "failure":
+        return True
+    return False
+
+
+def _is_cloudtrail_admin_policy_escalation(rec: dict[str, Any], short: str) -> bool:
+    if short not in _IAM_POLICY_WRITE_ACTIONS:
+        return False
+    params = rec.get("requestParameters")
+    if not isinstance(params, dict):
+        return False
+    policy_arn = str(params.get("policyArn", ""))
+    if "AdministratorAccess" in policy_arn or "IAMFullAccess" in policy_arn:
+        return True
+    raw_doc = params.get("policyDocument")
+    if isinstance(raw_doc, str):
+        try:
+            doc = json.loads(raw_doc)
+        except json.JSONDecodeError:
+            doc = None
+    elif isinstance(raw_doc, dict):
+        doc = raw_doc
+    else:
+        doc = None
+    if isinstance(doc, dict):
+        stmts = doc.get("Statement")
+        if isinstance(stmts, dict):
+            stmts = [stmts]
+        if isinstance(stmts, list):
+            for st in stmts:
+                if not isinstance(st, dict):
+                    continue
+                if str(st.get("Effect", "")).lower() != "allow":
+                    continue
+                act = st.get("Action")
+                res = st.get("Resource")
+                act_wild = act == "*" or (isinstance(act, list) and "*" in act)
+                res_wild = res == "*" or (isinstance(res, list) and "*" in res)
+                if act_wild and res_wild:
+                    return True
+    return False
+
+
+def _is_cloudtrail_external_trust_role(rec: dict[str, Any], short: str) -> bool:
+    if short not in ("CreateRole", "UpdateAssumeRolePolicy"):
+        return False
+    params = rec.get("requestParameters")
+    if not isinstance(params, dict):
+        return False
+    raw_doc = params.get("assumeRolePolicyDocument") or params.get("policyDocument")
+    if isinstance(raw_doc, str):
+        try:
+            doc = json.loads(raw_doc)
+        except json.JSONDecodeError:
+            doc = None
+    elif isinstance(raw_doc, dict):
+        doc = raw_doc
+    else:
+        doc = None
+    if not isinstance(doc, dict):
+        return False
+    own_acct = str(rec.get("recipientAccountId") or (rec.get("userIdentity") or {}).get("accountId") or "")
+    stmts = doc.get("Statement")
+    if isinstance(stmts, dict):
+        stmts = [stmts]
+    if not isinstance(stmts, list):
+        return False
+    for st in stmts:
+        if not isinstance(st, dict) or str(st.get("Effect", "")).lower() != "allow":
+            continue
+        principal = st.get("Principal")
+        if principal == "*":
+            return True
+        if isinstance(principal, dict):
+            aws_p = principal.get("AWS")
+            vals = aws_p if isinstance(aws_p, list) else ([aws_p] if aws_p else [])
+            for v in vals:
+                sv = str(v).strip()
+                if sv == "*":
+                    return True
+                m = _AWS_ACCT_ARN_RE.search(sv)
+                if m and own_acct and m.group(1) != own_acct:
+                    return True
+                if sv.isdigit() and len(sv) == 12 and own_acct and sv != own_acct:
+                    return True
+    return False
 
 
 def _short_action(name: str) -> str:
@@ -360,9 +491,15 @@ def normalize_cloudtrail(text: str, opts: NormalizeOptions | None = None) -> Nor
         action = f["action"]
         short = _short_action(action)
         targets = _cloud_targets(rec)
+        priv_tier = ""
         if _is_remote_command(action):
             etype = "cloud_remote_command_fanout" if len(set(targets)) >= opts.fanout_min_targets else "cloud_remote_command"
-        elif short in IDENTITY_CREATE_ACTIONS or short.startswith(("List", "Describe", "Get")):
+        elif _is_cloudtrail_console_login_failure(rec, short):
+            etype = "auth_failed"
+        elif _is_cloudtrail_admin_policy_escalation(rec, short) or _is_cloudtrail_external_trust_role(rec, short):
+            etype = "privilege_change"
+            priv_tier = "admin"
+        elif short in IDENTITY_CREATE_ACTIONS or short.startswith(("List", "Describe", "Get", "BatchGet")):
             etype = "cloud_api"
         else:
             if not opts.keep_unmatched:
@@ -381,6 +518,8 @@ def normalize_cloudtrail(text: str, opts: NormalizeOptions | None = None) -> Nor
         ev["action_name"] = short
         ev["action"] = short  # R09는 `action_prefix` 조건으로 `action` 필드를 본다
         ev["cloud_provider"] = f["provider"]
+        if priv_tier:
+            ev["privilege_tier"] = priv_tier
         ev["event_source"] = f["service"]
         if etype.startswith("cloud_remote_command"):
             ev["target_vm_count"] = len(set(targets))
@@ -441,6 +580,43 @@ def _registry_fields(rec: dict[str, Any]) -> dict[str, str]:
         "src_ip": normalize_ip(src),
         "timestamp": str(rec.get("timestamp", rec.get("time", rec.get("op_time", "")))),
     }
+
+
+def _k8s_has_privileged_spec(req_obj: dict[str, Any]) -> bool:
+    """Pod/Workload requestObject에서 privileged/hostPID/hostIPC/hostPath 설정을 탐지한다."""
+    if not isinstance(req_obj, dict):
+        return False
+    spec = req_obj.get("spec")
+    if not isinstance(spec, dict):
+        return False
+    # Deployment/DaemonSet/CronJob 템플릿 내부 spec도 검사
+    candidates: list[dict[str, Any]] = [spec]
+    tpl = spec.get("template")
+    if isinstance(tpl, dict) and isinstance(tpl.get("spec"), dict):
+        candidates.append(tpl["spec"])
+    jtpl = spec.get("jobTemplate")
+    if isinstance(jtpl, dict) and isinstance(jtpl.get("spec"), dict):
+        j_tpl = jtpl["spec"].get("template")
+        if isinstance(j_tpl, dict) and isinstance(j_tpl.get("spec"), dict):
+            candidates.append(j_tpl["spec"])
+    for sp in candidates:
+        if sp.get("hostPID") is True or sp.get("hostIPC") is True or sp.get("hostNetwork") is True:
+            return True
+        vols = sp.get("volumes")
+        if isinstance(vols, list):
+            for v in vols:
+                if isinstance(v, dict) and "hostPath" in v and v["hostPath"]:
+                    return True
+        for ckey in ("containers", "initContainers", "ephemeralContainers"):
+            containers = sp.get(ckey)
+            if isinstance(containers, list):
+                for c in containers:
+                    if not isinstance(c, dict):
+                        continue
+                    sc = c.get("securityContext")
+                    if isinstance(sc, dict) and sc.get("privileged") is True:
+                        return True
+    return False
 
 
 def normalize_k8s_audit(text: str, opts: NormalizeOptions | None = None) -> NormalizeResult:
@@ -507,10 +683,21 @@ def normalize_k8s_audit(text: str, opts: NormalizeOptions | None = None) -> Norm
         stage = str(rec.get("stage", "ResponseComplete"))
         ts = str(rec.get("requestReceivedTimestamp", rec.get("stageTimestamp", "")))
         target = "/".join(x for x in (str(oref.get("namespace", "")), str(oref.get("name", ""))) if x) or uri_path
+        verb_low = str(rec.get("verb", "")).lower()
+        resource = str(oref.get("resource", "")).lower()
+        req_obj = rec.get("requestObject") if isinstance(rec.get("requestObject"), dict) else {}
+        is_privileged = verb_low in ("create", "update", "patch") and _k8s_has_privileged_spec(req_obj)
+        is_persistence = verb_low == "create" and resource in ("cronjobs", "daemonsets")
         if is_exec and (anonymous or denied) and stage in ("ResponseComplete", ""):
             etype = "kubelet_unauth_exec"
         elif is_exec:
             etype = "k8s_pod_exec"
+        elif is_privileged:
+            etype = "k8s_privileged_workload"
+        elif is_persistence:
+            etype = "k8s_persistence_workload"
+        elif anonymous and denied:
+            etype = "web_access"
         else:
             if not opts.keep_unmatched:
                 continue
@@ -549,11 +736,42 @@ COMBINED_LOG_RE = re.compile(
     r'(?P<status>\d{3}|-) (?P<bytes>\d+|-)'
     r'(?: "(?P<referer>(?:\\.|[^"\\])*)" "(?P<ua>(?:\\.|[^"\\])*)")?'
 )
+NGINX_KV_PAIR_RE = re.compile(r'([A-Za-z0-9_.-]+)="((?:\\.|[^"\\])*)"')
+APACHE_ERROR_RE = re.compile(
+    r"^\[(?P<time>(?:Mon|Tue|Wed|Thu|Fri|Sat|Sun)\s+[A-Z][a-z]{2}\s+\d{1,2}\s+\d{2}:\d{2}:\d{2}(?:\.\d+)?\s+\d{4})\]\s+"
+    r"\[(?P<level>[^\]]+)\]\s+(?:\[client\s+(?P<client>[^\]]+)\]\s+)?(?P<msg>.*)$"
+)
+AUDITD_LINE_RE = re.compile(r"^type=[A-Z0-9_]+\s+msg=audit\(")
+FALCO_TEXT_DETECT_RE = re.compile(
+    r"^(?:\d{4}-\d{2}-\d{2}[T\s])?\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?:\s+"
+    r"(?:Emergency|Alert|Critical|Error|Warning|Notice|Informational|Debug)\s+"
+)
+SYSLOG_LINE_RE = re.compile(
+    r"^(?P<mon>Jan|Feb|Mar|Apr|May|Jun|Jul|Aug|Sep|Oct|Nov|Dec)\s+(?P<day>\d{1,2})\s+"
+    r"(?P<hms>\d{2}:\d{2}:\d{2})\s+(?P<host>\S+)\s+(?P<proc>[^:]{1,64}):\s+(?P<msg>.*)$"
+)
 SQLI_RE = re.compile(
     r"(?i)(\bunion\b(\s|/\*.*?\*/)+(\ball\b(\s|/\*.*?\*/)+)?\bselect\b|\bor\b\s+['\"]?\d+['\"]?\s*=\s*['\"]?\d+|"
     r"\band\b\s+['\"]?\d+['\"]?\s*=\s*['\"]?\d+|\bsleep\s*\(|\bbenchmark\s*\(|\bpg_sleep\s*\(|"
     r"information_schema|\bwaitfor\b\s+\bdelay\b|\bextractvalue\s*\(|\bupdatexml\s*\(|'\s*or\s*'|\"\s*or\s*\")"
 )
+LFI_RE = re.compile(
+    r"(?i)(?:(?:\.\.[/\\]){2,}(?:etc/passwd|etc/shadow|etc/hosts|proc/self|windows/win\.ini|win\.ini|boot\.ini|[a-z0-9_.-]+/[a-z0-9_.-]+))"
+)
+LOG4SHELL_RE = re.compile(r"(?i)\$\{\s*(?:jndi|\$\{[^}]*\}ndi)\s*:")
+
+
+def _is_nginx_kv_line(line: str) -> bool:
+    return ('src_ip="' in line or 'uri_path="' in line) and ('status="' in line or 'http_method="' in line)
+
+
+def _parse_apache_err_time(value: str) -> str:
+    clean = re.sub(r"\.\d+", "", value.strip())
+    try:
+        dt = datetime.strptime(clean, "%a %b %d %H:%M:%S %Y").replace(tzinfo=timezone.utc)
+        return dt.strftime("%Y-%m-%dT%H:%M:%SZ")
+    except ValueError:
+        return value
 
 
 def _unquote_iterative(text: str, max_passes: int = 5) -> str:
@@ -590,27 +808,71 @@ def normalize_web_access(text: str, opts: NormalizeOptions | None = None) -> Nor
     skipped = 0
     total = 0
     for line in text.splitlines():
-        if not line.strip():
+        stripped = line.rstrip("\r\n")
+        if not stripped.strip():
             continue
         total += 1
-        m = COMBINED_LOG_RE.match(line.rstrip("\r\n"))
-        if not m:
+        m = COMBINED_LOG_RE.match(stripped)
+        host_val = "web-server"
+        referer = ""
+        if m:
+            req = m.group("request")
+            parts = req.split(" ")
+            method = parts[0] if parts else ""
+            target = parts[1] if len(parts) >= 2 else ""
+            iso, epoch = _parse_clf_time(m.group("time"))
+            status = m.group("status")
+            nbytes = int(m.group("bytes")) if m.group("bytes").isdigit() else 0
+            path, _, query = target.partition("?")
+            src_ip = normalize_ip(m.group("ip"))
+            user = m.group("user")
+            actor = "" if user == "-" else user
+            ua_raw = m.group("ua") or ""
+            referer = m.group("referer") or ""
+        elif _is_nginx_kv_line(stripped):
+            kv = {k: v for k, v in NGINX_KV_PAIR_RE.findall(stripped)}
+            method = kv.get("http_method", "")
+            path = kv.get("uri_path", "")
+            q_raw = kv.get("uri_query", "")
+            query = "" if q_raw in ("", "-") else q_raw
+            target = f"{path}?{query}" if query else path
+            iso, epoch = _parse_clf_time(kv.get("time_local", ""))
+            status = kv.get("status", "-")
+            b_raw = kv.get("bytes_out", "0")
+            nbytes = int(b_raw) if b_raw.isdigit() else 0
+            src_ip = normalize_ip(kv.get("src_ip") or kv.get("src") or "")
+            u_raw = kv.get("user", "-")
+            actor = "" if u_raw in ("", "-") else u_raw
+            ua_raw = kv.get("http_user_agent", "")
+            if ua_raw == "-":
+                ua_raw = ""
+            referer = kv.get("http_referer", "")
+            host_val = kv.get("site") or kv.get("server") or "web-server"
+        else:
+            m_err = APACHE_ERROR_RE.match(stripped)
+            if m_err:
+                iso_err = _parse_apache_err_time(m_err.group("time"))
+                client_raw = (m_err.group("client") or "").split(":", 1)[0]
+                ev_err = _base_event(
+                    opts,
+                    event_type="web_error",
+                    timestamp=iso_err,
+                    actor="",
+                    target="apache-error",
+                    src_ip=normalize_ip(client_raw) if client_raw else "",
+                    host="web-server",
+                    source_format="web-access",
+                )
+                ev_err["level"] = _clean(m_err.group("level").lower(), 32)
+                ev_err["message"] = _clean(mask_sensitive_params(m_err.group("msg")), 512)
+                if opts.keep_unmatched:
+                    events.append(ev_err)
+                continue
             skipped += 1
             continue
-        req = m.group("request")
-        parts = req.split(" ")
-        method = parts[0] if parts else ""
-        target = parts[1] if len(parts) >= 2 else ""
-        iso, epoch = _parse_clf_time(m.group("time"))
-        status = m.group("status")
-        nbytes = int(m.group("bytes")) if m.group("bytes").isdigit() else 0
-        path, _, query = target.partition("?")
-        src_ip = normalize_ip(m.group("ip"))
-        user = m.group("user")
-        actor = "" if user == "-" else user
         ev = _base_event(
             opts, event_type="web_access", timestamp=iso, actor=actor, target=_clean(mask_sensitive_params(path), 512),
-            src_ip=src_ip, host="web-server", source_format="web-access",
+            src_ip=src_ip, host=host_val, source_format="web-access",
         )
         ev["method"] = _clean(method, 16)
         ev["path"] = ev["target"]
@@ -618,12 +880,26 @@ def normalize_web_access(text: str, opts: NormalizeOptions | None = None) -> Nor
         ev["status_code"] = status
         ev["response_bytes"] = nbytes
         ev["bytes_sent"] = nbytes
-        ev["user_agent"] = _clean(mask_sensitive_params(m.group("ua") or ""), 256)
+        ev["user_agent"] = _clean(mask_sensitive_params(ua_raw), 256)
         decoded = _unquote_iterative(target, max_passes=5)
+        decoded_ua = _unquote_iterative(ua_raw, max_passes=3) if ua_raw else ""
+        decoded_ref = _unquote_iterative(referer, max_passes=3) if referer and referer != "-" else ""
         sqli = bool(SQLI_RE.search(decoded))
+        lfi = bool(LFI_RE.search(decoded))
+        exploit = bool(LOG4SHELL_RE.search(decoded) or LOG4SHELL_RE.search(decoded_ua) or LOG4SHELL_RE.search(decoded_ref))
         rows.append({"ev": ev, "epoch": epoch, "sqli": sqli, "path": path, "status": status, "bytes": nbytes})
         if opts.keep_unmatched:
             events.append(ev)
+        if lfi:
+            ev_lfi = dict(ev)
+            ev_lfi["event_type"] = "web_lfi_attempt"
+            ev_lfi["lfi_indicator"] = True
+            events.append(ev_lfi)
+        if exploit:
+            ev_exp = dict(ev)
+            ev_exp["event_type"] = "web_exploit_attempt"
+            ev_exp["exploit_indicator"] = "log4shell_jndi"
+            events.append(ev_exp)
 
     # 기준 응답 크기: SQLi 징후가 없는 HTTP 200 응답의 중앙값
     baseline = _median([r["bytes"] for r in rows if r["status"] == "200" and not r["sqli"]])
@@ -891,6 +1167,93 @@ def normalize_railway_logs(text: str, opts: NormalizeOptions | None = None) -> N
 
 
 # ---------------------------------------------------------------------------
+# 5) OpenSSH / Linux auth.log (Syslog)
+# ---------------------------------------------------------------------------
+
+_MONTH_NUM = {
+    "Jan": 1, "Feb": 2, "Mar": 3, "Apr": 4, "May": 5, "Jun": 6,
+    "Jul": 7, "Aug": 8, "Sep": 9, "Oct": 10, "Nov": 11, "Dec": 12,
+}
+_SSH_FAILED_PW_RE = re.compile(r"Failed\s+(?:password|publickey|none)\s+for\s+(?:invalid user\s+)?(?P<user>\S+)\s+from\s+(?P<ip>\S+)")
+_SSH_INVALID_USER_RE = re.compile(r"Invalid user\s+(?P<user>\S+)\s+from\s+(?P<ip>\S+)")
+_SSH_ACCEPTED_RE = re.compile(r"Accepted\s+(?:password|publickey|keyboard-interactive/pam)\s+for\s+(?P<user>\S+)\s+from\s+(?P<ip>\S+)")
+_PAM_AUTH_FAIL_RE = re.compile(r"authentication failure;.*\brhost=(?P<ip>\S+)(?:.*\buser=(?P<user>\S+))?")
+
+
+def normalize_syslog_auth(text: str, opts: NormalizeOptions | None = None) -> NormalizeResult:
+    """OpenSSH / Linux auth.log(syslog) 인증 이벤트를 정규화 JSONL로 변환한다."""
+    opts = opts or NormalizeOptions()
+    events: list[dict[str, Any]] = []
+    total = 0
+    skipped = 0
+    year = datetime.now(timezone.utc).year
+    prev_mon: int | None = None
+    for raw_line in text.splitlines():
+        line = raw_line.rstrip("\r\n")
+        if not line.strip():
+            continue
+        total += 1
+        m = SYSLOG_LINE_RE.match(line)
+        if not m:
+            skipped += 1
+            continue
+        mon = _MONTH_NUM.get(m.group("mon"), 1)
+        if prev_mon is not None and prev_mon == 12 and mon == 1:
+            year += 1
+        prev_mon = mon
+        day = int(m.group("day"))
+        ts = f"{year:04d}-{mon:02d}-{day:02d}T{m.group('hms')}Z"
+        host = m.group("host")
+        proc = m.group("proc")
+        msg = m.group("msg")
+
+        etype = ""
+        user = ""
+        src_ip = ""
+        m_fp = _SSH_FAILED_PW_RE.search(msg)
+        if m_fp:
+            etype = "auth_failed"
+            user = m_fp.group("user")
+            src_ip = normalize_ip(m_fp.group("ip"))
+        else:
+            m_pam = _PAM_AUTH_FAIL_RE.search(msg)
+            if m_pam:
+                etype = "auth_failed"
+                src_ip = normalize_ip(m_pam.group("ip"))
+                user = m_pam.group("user") or "unknown"
+            else:
+                m_inv = _SSH_INVALID_USER_RE.search(msg)
+                if m_inv:
+                    etype = "auth_failed"
+                    user = m_inv.group("user")
+                    src_ip = normalize_ip(m_inv.group("ip"))
+                else:
+                    m_acc = _SSH_ACCEPTED_RE.search(msg)
+                    if m_acc:
+                        etype = "auth_success"
+                        user = m_acc.group("user")
+                        src_ip = normalize_ip(m_acc.group("ip"))
+
+        if not etype:
+            skipped += 1
+            continue
+        ev = _base_event(
+            opts,
+            event_type=etype,
+            timestamp=ts,
+            actor=user or "unknown",
+            target=proc.split("[", 1)[0],
+            src_ip=src_ip or "unknown",
+            host=host,
+            source_format="syslog-auth",
+        )
+        ev["user"] = _clean(user or "unknown", 128)
+        ev["process"] = _clean(proc.split("[", 1)[0], 64)
+        events.append(ev)
+    return NormalizeResult(events, "syslog-auth", total, skipped)
+
+
+# ---------------------------------------------------------------------------
 # 공통 진입점
 # ---------------------------------------------------------------------------
 
@@ -902,7 +1265,7 @@ def normalize_file(
 ) -> NormalizeResult:
     fmt = detect_format(path) if source_format in ("auto", "", None) else FORMAT_ALIASES.get(source_format, source_format)
     if fmt not in FORMATS:
-        raise ValueError(f"지원하지 않는 형식: {fmt!r} (cloudtrail|k8s-audit|web-access|railway-http|railway-logs|falco|auditd|auto)")
+        raise ValueError(f"지원하지 않는 형식: {fmt!r} (cloudtrail|k8s-audit|web-access|railway-http|railway-logs|falco|auditd|syslog-auth|auto)")
     text = Path(path).read_text(encoding="utf-8", errors="replace")
     if fmt == "cloudtrail":
         return normalize_cloudtrail(text, opts)
@@ -912,13 +1275,15 @@ def normalize_file(
         return normalize_railway_http(text, opts)
     if fmt == "railway-logs":
         return normalize_railway_logs(text, opts)
+    if fmt == "syslog-auth":
+        return normalize_syslog_auth(text, opts)
     if fmt == "falco":
         from .parsers import normalize_falco
-        evs, total, skipped = normalize_falco(text, host_override=opts.host_name if opts else None)
+        evs, total, skipped = normalize_falco(text, host_override=(opts.host or None) if opts else None)
         return NormalizeResult(evs, "falco", total, skipped)
     if fmt == "auditd":
         from .parsers import normalize_auditd
-        evs, total, skipped = normalize_auditd(text, host_override=opts.host_name if opts else None)
+        evs, total, skipped = normalize_auditd(text, host_override=(opts.host or None) if opts else None)
         return NormalizeResult(evs, "auditd", total, skipped)
     return normalize_web_access(text, opts)
 

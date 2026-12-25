@@ -47,7 +47,7 @@ _SHELL_OR_DL = frozenset({
     "sh", "/bin/sh", "bash", "/bin/bash", "dash", "/bin/dash",
     "curl", "wget", "python3", "nc", "ncat", "socat",
 })
-_CRED_DUMP_KEYWORDS = ("minidump", "sekurlsa", "lsass", "procdump", "comsvcs.dll")
+_CRED_DUMP_KEYWORDS = ("minidump", "sekurlsa", "lsass", "procdump", "comsvcs.dll", "/etc/shadow", "/etc/gshadow")
 _PERSIST_WEBROOT_MARKERS = (
     "authorized_keys",
     "/etc/cron",
@@ -57,6 +57,9 @@ _PERSIST_WEBROOT_MARKERS = (
     "/srv/www/",
     "inetpub/wwwroot",
     ".aspx",
+    "crontabs",
+    "/etc/ssh/ssh_config",
+    "/etc/ssh/sshd_config",
 )
 _SECRET_FILE_MARKERS = (
     "/.env",
@@ -82,6 +85,8 @@ _PRIV_PATTERNS = (
     "chmod +s",
     "chmod u+s",
     "chmod 4755",
+    "useradd ",
+    "adduser ",
 )
 
 
@@ -174,8 +179,24 @@ def _classify_host_event(
     # 1) R07: 자격증명 메모리/스토어 덤프 명령
     if any(kw in cmd_low for kw in _CRED_DUMP_KEYWORDS):
         event_type = "process_creation"
-    # 2) R13: 관리자 권한/특권 변경
-    elif any(pat in cmd_low for pat in _PRIV_PATTERNS) or "sudoers" in path_low or "privilege" in rule_low:
+    # 1b) R23: 컨테이너 내부 비인가 셸 실행(Falco 등, 웹앱 부모는 R17 우선)
+    elif (
+        extra
+        and extra.get("container_id")
+        and p_parent not in _WEB_PARENTS
+        and (
+            ("shell" in rule_low and "container" in rule_low)
+            or (p_parent in ("runc", "containerd-shim", "docker-shim") and p_base in ("sh", "bash", "dash", "ash"))
+        )
+    ):
+        event_type = "kubelet_unauth_exec"
+    # 2) R13: 관리자 권한/특권 변경(로컬 계정 생성 포함)
+    elif (
+        any(pat in cmd_low for pat in _PRIV_PATTERNS)
+        or p_base in ("useradd", "adduser")
+        or "sudoers" in path_low
+        or "privilege" in rule_low
+    ):
         event_type = "privilege_change"
         privilege_tier = "admin"
     # 3) R19a / R19b: 리눅스 지속성 파일 변조 또는 웹루트 스크립트 쓰기
@@ -219,6 +240,10 @@ def _classify_host_event(
         ev["image"] = p_image
     if clean_cmd:
         ev["command"] = clean_cmd
+    elif p_image:
+        ev["command"] = p_image
+    if event_type == "kubelet_unauth_exec":
+        ev["approved"] = "false"
     if norm_path:
         ev["target_path"] = norm_path
     if cwd:
@@ -303,8 +328,65 @@ def normalize_falco_record(rec: dict[str, Any], host_override: str | None = None
     )
 
 
+_FALCO_TEXT_RE = re.compile(
+    r"^(?P<ts>(?:\d{4}-\d{2}-\d{2}[T\s])?\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})?):\s+"
+    r"(?P<prio>Emergency|Alert|Critical|Error|Warning|Notice|Informational|Debug)\s+"
+    r"(?P<msg>.*?)\s*\((?P<kv>.*)\)\s*$"
+)
+_FALCO_KV_SPLIT_RE = re.compile(r"\s+(?=[A-Za-z_][A-Za-z0-9_.-]*=)")
+
+
+def _parse_falco_text_line(line: str) -> dict[str, Any] | None:
+    """Falco 표준 텍스트 출력 1줄을 Falco JSON 레코드 호환 dict로 변환한다."""
+    m = _FALCO_TEXT_RE.match(line)
+    if not m:
+        return None
+    raw_ts = m.group("ts").strip()
+    if len(raw_ts) >= 8 and raw_ts[2] == ":" and "T" not in raw_ts and "-" not in raw_ts[:10]:
+        today = datetime.now(timezone.utc).strftime("%Y-%m-%d")
+        ts = f"{today}T{raw_ts.split('.', 1)[0]}Z"
+    else:
+        ts = raw_ts.replace(" ", "T")
+        if "." in ts:
+            head, _, tail = ts.partition(".")
+            tz = "Z" if ("Z" in tail or "+" not in tail) else tail[tail.find("+"):]
+            ts = f"{head}{tz}"
+        elif not ts.endswith("Z") and "+" not in ts[10:]:
+            ts += "Z"
+    kv_raw = m.group("kv").strip()
+    kv: dict[str, str] = {}
+    if kv_raw:
+        for tok in _FALCO_KV_SPLIT_RE.split(kv_raw):
+            if "=" in tok:
+                k, _, v = tok.partition("=")
+                kv[k.strip()] = v.strip()
+    key_map = {
+        "evt_type": "evt.type",
+        "user": "user.name",
+        "user_uid": "user.uid",
+        "process": "proc.name",
+        "proc_exepath": "proc.exepath",
+        "parent": "proc.pname",
+        "command": "proc.cmdline",
+        "container_id": "container.id",
+        "container_name": "container.name",
+        "k8s_ns": "k8s.ns.name",
+        "k8s_pod_name": "k8s.pod.name",
+        "fd_name": "fd.name",
+    }
+    output_fields: dict[str, Any] = {}
+    for k, v in kv.items():
+        output_fields[key_map.get(k, k)] = v
+    return {
+        "time": ts,
+        "priority": m.group("prio"),
+        "rule": m.group("msg").strip(),
+        "output_fields": output_fields,
+    }
+
+
 def normalize_falco(text: str, host_override: str | None = None) -> tuple[list[dict[str, Any]], int, int]:
-    """Falco JSONL 텍스트 전체를 정규화한다. (events, total, skipped) 반환."""
+    """Falco JSONL 및 텍스트 출력 전체를 정규화한다. (events, total, skipped) 반환."""
     events: list[dict[str, Any]] = []
     total = 0
     skipped = 0
@@ -316,8 +398,10 @@ def normalize_falco(text: str, host_override: str | None = None) -> tuple[list[d
         try:
             rec = json.loads(line)
         except json.JSONDecodeError:
-            skipped += 1
-            continue
+            rec = _parse_falco_text_line(line)
+            if rec is None:
+                skipped += 1
+                continue
         ev = normalize_falco_record(rec, host_override=host_override)
         if ev is None:
             skipped += 1
@@ -390,7 +474,7 @@ def _audit_group_to_event(group: dict[str, Any], host_override: str | None = Non
     actor = f"auid:{auid}/uid:{uid}" if (auid or uid) else "unknown"
     is_write = bool(group.get("is_write")) or syscall in ("openat", "open", "creat", "rename", "renameat", "257", "2", "85", "82")
     if group.get("nametype") in ("CREATE", "NORMAL", "DELETE") and path:
-        is_write = is_write or group.get("nametype") == "CREATE"
+        is_write = is_write or group.get("nametype") in ("CREATE", "DELETE")
     return _classify_host_event(
         timestamp=ts,
         host=host,

@@ -21,6 +21,7 @@ detection:
       - "ifconfig"
       - "netstat"
       - "ss "
+      - "route"
   condition: selection
 tags:
   - attack.discovery

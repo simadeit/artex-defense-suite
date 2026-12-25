@@ -17,6 +17,7 @@ detection:
       - "List"
       - "Describe"
       - "Get"
+      - "BatchGet"
   condition: selection
 tags:
   - attack.discovery

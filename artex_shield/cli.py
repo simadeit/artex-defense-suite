@@ -489,7 +489,7 @@ def build_parser() -> argparse.ArgumentParser:
         "민감 쿼리 파라미터 값은 [REDACTED]로 마스킹합니다. 집계 기준값 기본값은 예시 출발값([가정])입니다.",
     )
     n.add_argument("--input", nargs="+", required=True, help="원본 로그 파일(복수 가능)")
-    n.add_argument("--format", default="auto", choices=["auto", "cloudtrail", "k8s-audit", "web-access", "railway-http", "railway-logs", "railway_http", "railway_logs", "falco", "auditd"])
+    n.add_argument("--format", default="auto", choices=["auto", "cloudtrail", "k8s-audit", "web-access", "railway-http", "railway-logs", "railway_http", "railway_logs", "falco", "auditd", "syslog-auth", "auth-log", "auth_log", "syslog", "openssh"])
     n.add_argument("--out", default="-", help="정규화 JSONL 출력 경로(기본: 표준출력)")
     n.add_argument("--approved-actor", action="append", default=[], help="승인된 작업 주체(여러 번 지정 가능)")
     n.add_argument("--approved-src-ip", action="append", default=[], help="승인된 출발지 IP(여러 번 지정 가능)")

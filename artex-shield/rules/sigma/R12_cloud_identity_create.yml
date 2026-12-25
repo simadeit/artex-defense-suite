@@ -18,6 +18,9 @@ detection:
       - "CreateAccessKey"
       - "CreateLoginProfile"
       - "CreateOpenIDConnectProvider"
+      - "SendSSHPublicKey"
+      - "CreateKeyPair"
+      - "ImportKeyPair"
   condition: selection
 tags:
   - attack.persistence

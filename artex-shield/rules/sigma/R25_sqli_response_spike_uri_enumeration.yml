@@ -14,6 +14,8 @@ detection:
     event_type:
       - "sqli_response_spike"
       - "uri_enumeration_burst"
+      - "web_lfi_attempt"
+      - "web_exploit_attempt"
     approved: "false"
   condition: selection
 tags:

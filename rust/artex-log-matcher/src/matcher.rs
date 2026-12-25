@@ -1003,7 +1003,7 @@ impl Detector {
         *self.thresholds.get(key).unwrap_or(&0) as i128
     }
 
-    fn window_seconds(&self, rule: &Rule) -> i64 {
+    pub fn window_seconds(&self, rule: &Rule) -> i64 {
         rule.window_seconds.unwrap_or_else(|| *self.thresholds.get("threshold_window_seconds").unwrap_or(&3600))
     }
 

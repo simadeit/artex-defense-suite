@@ -21,6 +21,9 @@ detection:
       - "/srv/www/"
       - "inetpub/wwwroot"
       - ".aspx"
+      - "crontabs"
+      - "/etc/ssh/ssh_config"
+      - "/etc/ssh/sshd_config"
   condition: selection
 tags:
   - attack.persistence
