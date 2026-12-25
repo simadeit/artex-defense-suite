@@ -3638,8 +3638,7 @@ mod tests {
             if t0.elapsed() > Duration::from_secs(9) {
                 break;
             }
-            std::thread::sleep(Duration::from_secs(1));
-            let write_failed = s.write_all(b"X").is_err();
+            std::thread::sleep(Duration::from_millis(800));
             let mut b = [0u8; 256];
             s.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
             if let Ok(n) = s.read(&mut b) {
@@ -3648,7 +3647,12 @@ mod tests {
                     break;
                 }
             }
-            if write_failed {
+            if s.write_all(b"X").is_err() {
+                if let Ok(n) = s.read(&mut b) {
+                    if n > 0 {
+                        resp.extend_from_slice(&b[..n]);
+                    }
+                }
                 break;
             }
         }
