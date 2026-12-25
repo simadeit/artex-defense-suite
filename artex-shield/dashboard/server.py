@@ -346,6 +346,7 @@ HTML = r"""<!doctype html>
      <button type="button" id="g-zoom-out" class="g-btn" aria-label="축소">−</button>
      <button type="button" id="g-zoom-reset" class="g-btn" aria-label="원래 크기">100%</button>
      <button type="button" id="g-zoom-in" class="g-btn" aria-label="확대">+</button>
+     <button type="button" id="g-zoom-fit" class="g-btn" aria-label="전체 그래프 맞춤" aria-pressed="true">맞춤(Fit)</button>
     </div>
     <div class="g-legend">
      <span class="g-leg-item"><span class="g-leg-line"></span>관측됨 →</span>
@@ -373,6 +374,7 @@ var SEEN_IDS={};
 var SELECTED_AID=null;
 var CURRENT_INSPECTOR=null;
 var GRAPH_ZOOM=1.0;
+var GRAPH_FIT=true;
 var GRAPH_SELECTED_KEY=null;
 
 function setStatusBadge(kind, label){
@@ -572,6 +574,7 @@ function buildFallbackInspector(a, aid){
 function renderInspectorPayload(data){
  CURRENT_INSPECTOR=data;
  GRAPH_ZOOM=1.0;
+ GRAPH_FIT=true;
  GRAPH_SELECTED_KEY=null;
  var al=data.alert||{};
  var ev=data.evidence_status||{};
@@ -736,23 +739,32 @@ function renderAttackGraph(graph){
   cols[c].push(n);
  });
  var activeCols=Object.keys(cols).map(Number).filter(function(c){return cols[c].length>0;});
- var nodeW=138, nodeH=42, colGap=56, rowGap=14, padX=18, padY=18;
+ var nodeW=150, nodeH=42, rowGap=22, padX=18, padY=18;
+ function edgeLabelText(e){return (e.rule_ids&&e.rule_ids.length?e.rule_ids[0]:e.relation)+(e.is_gap_inferred?' · 추정':'');}
+ function edgeLabelWidth(e){return Math.max(36, edgeLabelText(e).length*6.8+10);}
+ /* 레이어 간 가로 간격: 가장 넓은 엣지 라벨 + 양쪽 여유(각 10px) 이상 확보 */
+ var maxLblW=36;
+ edges.forEach(function(e){maxLblW=Math.max(maxLblW, edgeLabelWidth(e));});
+ var colGap=Math.max(104, Math.ceil(maxLblW)+24);
  var pos={};
  var maxRows=1;
+ var colIndex={};
+ activeCols.forEach(function(c, ci){colIndex[c]=ci;});
  activeCols.forEach(function(c, ci){
   var list=cols[c];
   if(list.length>maxRows)maxRows=list.length;
   var x=padX+ci*(nodeW+colGap);
   list.forEach(function(n, ri){
-   pos[n.id]={x:x,y:padY+ri*(nodeH+rowGap),cx:x+nodeW/2,cy:padY+ri*(nodeH+rowGap)+nodeH/2,node:n};
+   pos[n.id]={x:x,y:padY+ri*(nodeH+rowGap),cx:x+nodeW/2,cy:padY+ri*(nodeH+rowGap)+nodeH/2,node:n,ci:ci};
   });
  });
  var baseW=padX*2+activeCols.length*nodeW+Math.max(0,activeCols.length-1)*colGap;
  var baseH=padY*2+maxRows*nodeH+Math.max(0,maxRows-1)*rowGap;
  var svg=svgEl('svg',{
-  width:Math.round(baseW*GRAPH_ZOOM),
-  height:Math.round(baseH*GRAPH_ZOOM),
+  width:baseW,
+  height:baseH,
   viewBox:'0 0 '+baseW+' '+baseH,
+  preserveAspectRatio:'xMidYMid meet',
   role:'img',
   'aria-label':'방향성 공격 체인 그래프'
  });
@@ -765,18 +777,28 @@ function renderAttackGraph(graph){
  });
  svg.appendChild(defs);
 
+ var nodeRects=nodes.filter(function(n){return !!pos[n.id];}).map(function(n){var p=pos[n.id];return {x:p.x,y:p.y,w:nodeW,h:nodeH};});
+ function rectsHit(a,b,m){return a.x<b.x+b.w+m && b.x<a.x+a.w+m && a.y<b.y+b.h+m && b.y<a.y+a.h+m;}
+ var placedLabels=[];
+ var labelJobs=[];
+
  var edgeLayer=svgEl('g');
  edges.forEach(function(e){
   var s=pos[e.source], t=pos[e.target];
   if(!s||!t)return;
   var isGap=!!e.is_gap_inferred;
   var isSel=(GRAPH_SELECTED_KEY===('e:'+e.id));
-  var x1,y1,x2,y2,dStr,lx,ly;
+  var x1,y1,x2,y2,dStr,lx,ly,bandL,bandR;
+  var lblW=edgeLabelWidth(e);
   if(s.x===t.x){
+   /* 같은 레이어 엣지: 우측 레이어 간 공간(마지막 레이어면 우측 바깥)으로 볼록하게 */
+   var hasRight=(s.ci<activeCols.length-1);
    x1=s.x+nodeW;y1=s.cy;x2=t.x+nodeW;y2=t.cy;
-   var bulge=32;
+   bandL=x1; bandR=hasRight?(x1+colGap):(x1+colGap);
+   lx=x1+colGap/2;
+   var bulge=Math.max(28, colGap/2);
    dStr='M '+x1+' '+y1+' C '+(x1+bulge)+' '+y1+', '+(x2+bulge)+' '+y2+', '+x2+' '+y2;
-   lx=x1+bulge+4;ly=(y1+y2)/2;
+   ly=(y1+y2)/2;
   } else {
    var fwd=(t.x>s.x);
    x1=fwd?(s.x+nodeW):s.x;
@@ -785,7 +807,8 @@ function renderAttackGraph(graph){
    y2=t.cy;
    var dx=(x2-x1)*0.45;
    dStr='M '+x1+' '+y1+' C '+(x1+dx)+' '+y1+', '+(x2-dx)+' '+y2+', '+x2+' '+y2;
-   lx=(x1+x2)/2;ly=(y1+y2)/2-6;
+   lx=(x1+x2)/2;ly=(y1+y2)/2;
+   bandL=Math.min(x1,x2); bandR=Math.max(x1,x2);
   }
   var stroke=isSel?'#F5F5F7':(isGap?'#F97316':'#38BDF8');
   var marker=isSel?'url(#arrow-sel)':(isGap?'url(#arrow-gap)':'url(#arrow-obs)');
@@ -797,12 +820,47 @@ function renderAttackGraph(graph){
   hit.addEventListener('click',function(){GRAPH_SELECTED_KEY='e:'+e.id;showGraphDetail('edge',e);renderAttackGraph(graph);});
   edgeLayer.appendChild(hit);
 
-  var lblText=(e.rule_ids&&e.rule_ids.length?e.rule_ids[0]:e.relation)+(isGap?' · 추정':'');
-  var lblW=Math.max(36, lblText.length*6.8+10);
-  var lblG=svgEl('g',{style:'cursor:pointer'});
-  lblG.appendChild(svgEl('rect',{x:lx-lblW/2,y:ly-9,width:lblW,height:16,rx:2,fill:'#0D1014',stroke:isGap?'#F97316':'#2F3336','stroke-width':1}));
-  var txt=svgEl('text',{x:lx,y:ly+3,'text-anchor':'middle',fill:isGap?'#F97316':'#8B98A5','font-size':10,'font-family':'ui-monospace,Menlo,Consolas,monospace'});
-  txt.textContent=lblText;
+  labelJobs.push({e:e,isGap:isGap,lx:lx,ly:ly,lblW:lblW,bandL:bandL,bandR:bandR,text:edgeLabelText(e)});
+ });
+
+ /* 라벨 배치: 레이어 사이(또는 마지막 레이어 우측) 여유 공간 안에만 배치 → 노드와 가로로 분리.
+    여러 레이어를 건너뛰는 엣지는 출발~도착 사이 여유 공간 중 중앙에 가장 가까운 곳을 고르고,
+    노드·다른 라벨과 겹치면 세로로 이동 */
+ var corridors=[];
+ for(var ci2=0;ci2<activeCols.length-1;ci2++){
+  var gl=padX+ci2*(nodeW+colGap)+nodeW;
+  corridors.push({l:gl,r:gl+colGap});
+ }
+ var lastRight=padX+(activeCols.length-1)*(nodeW+colGap)+nodeW;
+ corridors.push({l:lastRight,r:lastRight+colGap});
+ labelJobs.forEach(function(j){
+  var half=j.lblW/2;
+  var lx=j.lx;
+  var best=null, bestD=Infinity;
+  corridors.forEach(function(c){
+   if(c.r-c.l < j.lblW+8)return;
+   var cx=(c.l+c.r)/2;
+   var d=Math.abs(cx-j.lx);
+   if(d<bestD-0.01){bestD=d;best=c;}
+  });
+  if(best){
+   lx=Math.min(Math.max(lx,(best.l+best.r)/2-0.01), (best.l+best.r)/2+0.01);
+   lx=(best.l+best.r)/2;
+   lx=Math.min(Math.max(lx, best.l+4+half), best.r-4-half);
+  }
+  var ly=j.ly;
+  var cand=[0,-12,12,-24,24,-36,36,-48,48,-60,60,-72,72];
+  for(var k=0;k<cand.length;k++){
+   var r={x:lx-half,y:j.ly+cand[k]-9,w:j.lblW,h:16};
+   var bad=nodeRects.some(function(nr){return rectsHit(r,nr,4);})||placedLabels.some(function(pr){return rectsHit(r,pr,3);});
+   if(!bad){ly=j.ly+cand[k];break;}
+  }
+  placedLabels.push({x:lx-half,y:ly-9,w:j.lblW,h:16});
+  var e=j.e;
+  var lblG=svgEl('g',{'class':'g-edge-label',style:'cursor:pointer'});
+  lblG.appendChild(svgEl('rect',{x:lx-half,y:ly-9,width:j.lblW,height:16,rx:2,fill:'#0D1014',stroke:j.isGap?'#F97316':'#2F3336','stroke-width':1}));
+  var txt=svgEl('text',{x:lx,y:ly+3,'text-anchor':'middle',fill:j.isGap?'#F97316':'#8B98A5','font-size':10,'font-family':'ui-monospace,Menlo,Consolas,monospace'});
+  txt.textContent=j.text;
   lblG.appendChild(txt);
   lblG.addEventListener('click',function(){GRAPH_SELECTED_KEY='e:'+e.id;showGraphDetail('edge',e);renderAttackGraph(graph);});
   edgeLayer.appendChild(lblG);
@@ -810,6 +868,7 @@ function renderAttackGraph(graph){
  svg.appendChild(edgeLayer);
 
  var nodeLayer=svgEl('g');
+ var labelFits=[];
  nodes.forEach(function(n){
   var p=pos[n.id];
   if(!p)return;
@@ -826,10 +885,11 @@ function renderAttackGraph(graph){
   tType.textContent=meta.label+(n.compromise_confidence==='inferred'?' · 추정':'');
   g.appendChild(tType);
   var rawLbl=String(n.label_masked||n.id);
-  var clipLbl=rawLbl.length>19?(rawLbl.slice(0,18)+'…'):rawLbl;
   var tLbl=svgEl('text',{x:p.x+8,y:p.y+33,fill:'#F5F5F7','font-size':11,'font-family':'ui-monospace,Menlo,Consolas,monospace'});
-  tLbl.textContent=clipLbl;
+  tLbl.textContent=rawLbl;
+  var ttl=svgEl('title');ttl.textContent=rawLbl;tLbl.appendChild(ttl);
   g.appendChild(tLbl);
+  labelFits.push({el:tLbl,raw:rawLbl,maxW:nodeW-16});
   var onSel=function(){GRAPH_SELECTED_KEY='n:'+n.id;showGraphDetail('node',n);renderAttackGraph(graph);};
   g.addEventListener('click',onSel);
   g.addEventListener('keydown',function(ev){if(ev.key==='Enter'||ev.key===' '){ev.preventDefault();onSel();}});
@@ -837,7 +897,56 @@ function renderAttackGraph(graph){
  });
  svg.appendChild(nodeLayer);
  stage.appendChild(svg);
- document.getElementById('g-zoom-reset').textContent=Math.round(GRAPH_ZOOM*100)+'%';
+
+ /* 노드 내부 텍스트: 실제 렌더 폭 기준으로 박스 안(좌우 8px 여백)에서 말줄임 */
+ labelFits.forEach(function(f){
+  var w=0;
+  try{w=f.el.getComputedTextLength();}catch(err){w=0;}
+  if(w<=f.maxW)return;
+  var lo=0, hi=f.raw.length;
+  while(lo<hi){
+   var mid=Math.ceil((lo+hi)/2);
+   f.el.textContent=f.raw.slice(0,mid)+'…';
+   var cw=0;try{cw=f.el.getComputedTextLength();}catch(err){cw=f.maxW+1;}
+   if(cw<=f.maxW)lo=mid;else hi=mid-1;
+  }
+  f.el.textContent=(lo>0?f.raw.slice(0,lo):'')+'…';
+ });
+
+ /* 전체 DAG 바운딩 박스(노드·엣지·라벨) + 패딩 → viewBox */
+ var bb;
+ try{bb=svg.getBBox();}catch(err){bb={x:0,y:0,width:baseW,height:baseH};}
+ if(!bb||!(bb.width>0)||!(bb.height>0))bb={x:0,y:0,width:baseW,height:baseH};
+ var pad=16;
+ var vbX=bb.x-pad, vbY=bb.y-pad, vbW=bb.width+pad*2, vbH=bb.height+pad*2;
+ svg.setAttribute('viewBox',vbX+' '+vbY+' '+vbW+' '+vbH);
+ svg.setAttribute('preserveAspectRatio','xMidYMid meet');
+ svg.setAttribute('data-fit',GRAPH_FIT?'true':'false');
+
+ var stageW=Math.max(1, stage.clientWidth-2), stageH=Math.max(1, stage.clientHeight-2);
+ var fitScale=Math.min(stageW/vbW, stageH/vbH);
+ var pct;
+ if(GRAPH_FIT){
+  svg.setAttribute('width',stageW);
+  svg.setAttribute('height',stageH);
+  svg.style.maxWidth='100%';
+  pct=fitScale;
+ } else {
+  svg.setAttribute('width',Math.round(vbW*GRAPH_ZOOM));
+  svg.setAttribute('height',Math.round(vbH*GRAPH_ZOOM));
+  svg.style.maxWidth='none';
+  pct=GRAPH_ZOOM;
+ }
+ svg.setAttribute('data-scale',String(Math.round(pct*1000)/1000));
+ document.getElementById('g-zoom-reset').textContent=Math.round(pct*100)+'%';
+ var fitBtn=document.getElementById('g-zoom-fit');
+ if(fitBtn)fitBtn.setAttribute('aria-pressed',GRAPH_FIT?'true':'false');
+ stage.scrollLeft=0;stage.scrollTop=0;
+}
+function graphCurrentScale(){
+ var svg=document.querySelector('#g-stage svg');
+ var v=svg?parseFloat(svg.getAttribute('data-scale')):NaN;
+ return isFinite(v)&&v>0?v:(GRAPH_FIT?1:GRAPH_ZOOM);
 }
 
 document.getElementById('ins-close').addEventListener('click',closeInspector);
@@ -845,16 +954,29 @@ document.getElementById('ins-scrim').addEventListener('click',closeInspector);
 document.getElementById('tab-btn-timeline').addEventListener('click',function(){switchInspectorTab('timeline');});
 document.getElementById('tab-btn-graph').addEventListener('click',function(){switchInspectorTab('graph');});
 document.getElementById('g-zoom-out').addEventListener('click',function(){
- GRAPH_ZOOM=Math.max(0.6, Math.round((GRAPH_ZOOM-0.15)*100)/100);
+ var cur=graphCurrentScale();
+ GRAPH_FIT=false;
+ GRAPH_ZOOM=Math.max(0.2, Math.round((cur-0.15)*100)/100);
  if(CURRENT_INSPECTOR)renderAttackGraph(CURRENT_INSPECTOR.attack_chain_graph);
 });
 document.getElementById('g-zoom-reset').addEventListener('click',function(){
+ GRAPH_FIT=false;
  GRAPH_ZOOM=1.0;
  if(CURRENT_INSPECTOR)renderAttackGraph(CURRENT_INSPECTOR.attack_chain_graph);
 });
 document.getElementById('g-zoom-in').addEventListener('click',function(){
- GRAPH_ZOOM=Math.min(1.6, Math.round((GRAPH_ZOOM+0.15)*100)/100);
+ var cur=graphCurrentScale();
+ GRAPH_FIT=false;
+ GRAPH_ZOOM=Math.min(2.0, Math.round((cur+0.15)*100)/100);
  if(CURRENT_INSPECTOR)renderAttackGraph(CURRENT_INSPECTOR.attack_chain_graph);
+});
+document.getElementById('g-zoom-fit').addEventListener('click',function(){
+ GRAPH_FIT=true;
+ if(CURRENT_INSPECTOR)renderAttackGraph(CURRENT_INSPECTOR.attack_chain_graph);
+});
+window.addEventListener('resize',function(){
+ var pg=document.getElementById('panel-graph');
+ if(GRAPH_FIT&&CURRENT_INSPECTOR&&pg&&!pg.hidden)renderAttackGraph(CURRENT_INSPECTOR.attack_chain_graph);
 });
 document.addEventListener('keydown',function(ev){
  if(ev.key==='Escape'&&!document.getElementById('inspector-drawer').hidden){closeInspector();}

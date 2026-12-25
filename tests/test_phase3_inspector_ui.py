@@ -211,3 +211,15 @@ def test_forbidden_fields_stripped_and_fine_estimate_blank(tmp_path: Path):
     finally:
         srv.shutdown()
         srv.server_close()
+
+
+def test_graph_initial_fit_to_view_and_label_layout():
+    """CDO 1턴 심사 보완: 그래프 탭 초기 Fit-to-View, 맞춤(Fit) 버튼, 노드 텍스트 말줄임, 엣지 라벨 레이어 간 배치."""
+    assert 'id="g-zoom-fit"' in HTML
+    assert "맞춤(Fit)" in HTML
+    assert "preserveAspectRatio:'xMidYMid meet'" in HTML
+    assert "var GRAPH_FIT=true;" in HTML
+    assert "svg.getBBox()" in HTML
+    assert "getComputedTextLength()" in HTML
+    assert "corridors" in HTML
+    assert "g-zoom-fit').addEventListener" in HTML
