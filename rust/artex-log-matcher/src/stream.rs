@@ -2205,18 +2205,32 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
-fn deadline_read(stream: &mut TcpStream, chunk: &mut [u8], deadline: Instant) -> std::io::Result<usize> {
-    let now = Instant::now();
-    if now >= deadline {
-        return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "absolute deadline exceeded"));
+fn deadline_read(stream: &mut TcpStream, chunk: &mut [u8], deadline: Instant, reading: &AtomicBool) -> std::io::Result<usize> {
+    let eff_deadline = deadline.min(Instant::now() + IDLE_READ_TIMEOUT);
+    loop {
+        if !reading.load(Ordering::SeqCst) {
+            return Err(std::io::Error::new(std::io::ErrorKind::ConnectionAborted, "connection evicted"));
+        }
+        let now = Instant::now();
+        if now >= eff_deadline {
+            return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "read deadline exceeded"));
+        }
+        let slice = (eff_deadline - now).min(Duration::from_millis(50));
+        stream.set_read_timeout(Some(slice.max(Duration::from_millis(1))))?;
+        match stream.read(chunk) {
+            Ok(n) => return Ok(n),
+            Err(e) if matches!(e.kind(), std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut) => {
+                if !reading.load(Ordering::SeqCst) || Instant::now() >= eff_deadline {
+                    return Err(e);
+                }
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
     }
-    let remain = deadline - now;
-    let to = if remain < IDLE_READ_TIMEOUT { remain } else { IDLE_READ_TIMEOUT };
-    stream.set_read_timeout(Some(to.max(Duration::from_millis(1))))?;
-    stream.read(chunk)
 }
 
-fn read_http_request(stream: &mut TcpStream, started: Instant) -> Result<HttpRequest, (u16, String)> {
+fn read_http_request(stream: &mut TcpStream, started: Instant, reading: &AtomicBool) -> Result<HttpRequest, (u16, String)> {
     let header_deadline = started + HEADER_DEADLINE;
     let request_deadline = started + REQUEST_DEADLINE;
     let mut data: Vec<u8> = Vec::with_capacity(4096);
@@ -2230,7 +2244,7 @@ fn read_http_request(stream: &mut TcpStream, started: Instant) -> Result<HttpReq
         if data.len() > MAX_HTTP_HEADER {
             return Err((431, "header too large".into()));
         }
-        match deadline_read(stream, &mut chunk, header_deadline) {
+        match deadline_read(stream, &mut chunk, header_deadline, reading) {
             Ok(0) => return Err((400, "connection closed".into())),
             Ok(n) => data.extend_from_slice(&chunk[..n]),
             Err(_) => return Err((408, "read timeout".into())),
@@ -2266,7 +2280,7 @@ fn read_http_request(stream: &mut TcpStream, started: Instant) -> Result<HttpReq
     }
     let mut body = data[header_end + 4..].to_vec();
     while body.len() < len {
-        match deadline_read(stream, &mut chunk, request_deadline) {
+        match deadline_read(stream, &mut chunk, request_deadline, reading) {
             Ok(0) => return Err((400, "incomplete body".into())),
             Ok(n) => body.extend_from_slice(&chunk[..n]),
             Err(_) => return Err((408, "read timeout".into())),
@@ -2295,6 +2309,7 @@ fn respond_with_headers(stream: &mut TcpStream, status: u16, ctype: &str, body: 
     );
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
+    let _ = stream.shutdown(Shutdown::Write);
 }
 
 fn respond(stream: &mut TcpStream, status: u16, ctype: &str, body: &str) {
@@ -2325,6 +2340,7 @@ fn respond(stream: &mut TcpStream, status: u16, ctype: &str, body: &str) {
     );
     let _ = stream.write_all(resp.as_bytes());
     let _ = stream.flush();
+    let _ = stream.shutdown(Shutdown::Write);
 }
 
 fn header_any<'a>(req: &'a HttpRequest, names: &[&str]) -> Option<&'a String> {
@@ -2498,7 +2514,7 @@ fn handle_conn(mut stream: TcpStream, shared: Arc<Shared>, out: Arc<Mutex<Box<dy
     let started = Instant::now();
     let _ = stream.set_read_timeout(Some(IDLE_READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    let req = match read_http_request(&mut stream, started) {
+    let req = match read_http_request(&mut stream, started, &slot.reading) {
         Ok(r) => r,
         Err((code, msg)) => {
             respond(&mut stream, code, "application/json", &format!("{{\"error\": \"{}\"}}", msg));
@@ -3623,16 +3639,17 @@ mod tests {
                 break;
             }
             std::thread::sleep(Duration::from_secs(1));
-            if s.write_all(b"X").is_err() {
-                break;
-            }
+            let write_failed = s.write_all(b"X").is_err();
             let mut b = [0u8; 256];
-            s.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+            s.set_read_timeout(Some(Duration::from_millis(200))).unwrap();
             if let Ok(n) = s.read(&mut b) {
                 if n > 0 {
                     resp.extend_from_slice(&b[..n]);
                     break;
                 }
+            }
+            if write_failed {
+                break;
             }
         }
         let elapsed = t0.elapsed();

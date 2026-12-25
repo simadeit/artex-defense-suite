@@ -95,14 +95,18 @@ jobs:
           cargo --version
 
       - name: artex-log-matcher test & release build
+        shell: bash
         working-directory: rust/artex-log-matcher
         run: |
+          set -euo pipefail
           cargo test --offline
           cargo build --release --offline
 
       - name: leakledger-rs test & release build
+        shell: bash
         working-directory: rust/leakledger-rs
         run: |
+          set -euo pipefail
           cargo test --offline
           cargo build --release --offline
 
