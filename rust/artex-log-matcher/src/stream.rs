@@ -14,9 +14,9 @@ use crate::state_store::{self, LoadOutcome, PersistentState};
 use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
 use std::fs::{self, OpenOptions};
 use std::io::{BufRead, BufReader, Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -27,6 +27,20 @@ const RING_MAX_EVENTS: usize = 20_000;
 const RING_MAX_BYTES: usize = 16 * 1024 * 1024;
 const MAX_HTTP_BODY: usize = 8 * 1024 * 1024;
 const MAX_HTTP_HEADER: usize = 16 * 1024;
+/// P1-3: 동시 연결 상한(스레드 폭증 방지). 초과 시 가장 오래 요청을 읽는 중인 연결을 종료하고, 불가하면 503.
+pub const MAX_CONCURRENT_CONNS: usize = 64;
+/// P1-3: 무전송 유휴 읽기 타임아웃(초).
+const IDLE_READ_TIMEOUT: Duration = Duration::from_secs(3);
+/// P2-1: 헤더 수신 절대 기한 / 전체 요청 절대 기한(1B/s drip Slowloris 차단).
+const HEADER_DEADLINE: Duration = Duration::from_secs(5);
+const REQUEST_DEADLINE: Duration = Duration::from_secs(10);
+/// P0: HMAC 리플레이 캐시 상한 및 TTL(±300초 창의 2배).
+const REPLAY_CACHE_MAX: usize = 10_000;
+const REPLAY_TTL_SECS: i64 = 600;
+/// P1-3: Per-IP 토큰 버킷 기본값(Python serve 와 동일).
+const RATE_LIMIT_RPS: f64 = 100.0;
+const RATE_LIMIT_BURST: f64 = 200.0;
+const RATE_LIMIT_MAX_IPS: usize = 4096;
 const META_COOLDOWN_SECS: i64 = 300;
 static SALT_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -1678,11 +1692,118 @@ pub struct HttpAuth {
     pub hmac_secret: Option<String>,
 }
 
+/// P0: 유한 크기 TTL 리플레이 캐시. 동일 (timestamp, signature) 또는 동일 X-Nonce 재전송을 거부한다.
+struct ReplayNonceCache {
+    entries: HashMap<String, i64>,
+    order: VecDeque<(i64, String)>,
+    max_entries: usize,
+    ttl_secs: i64,
+}
+
+impl ReplayNonceCache {
+    fn new() -> Self {
+        ReplayNonceCache { entries: HashMap::new(), order: VecDeque::new(), max_entries: REPLAY_CACHE_MAX, ttl_secs: REPLAY_TTL_SECS }
+    }
+
+    /// 최초 수신이면 기록 후 true, 이미 본 키(리플레이)면 false.
+    fn check_and_record(&mut self, key: &str, now: i64) -> bool {
+        let cutoff = now - self.ttl_secs;
+        while let Some((t, k)) = self.order.front().map(|(t, k)| (*t, k.clone())) {
+            if t < cutoff {
+                self.order.pop_front();
+                if self.entries.get(&k) == Some(&t) {
+                    self.entries.remove(&k);
+                }
+            } else {
+                break;
+            }
+        }
+        if let Some(t) = self.entries.get(key) {
+            if *t >= cutoff {
+                return false;
+            }
+        }
+        while self.entries.len() >= self.max_entries {
+            match self.order.pop_front() {
+                Some((t, k)) => {
+                    if self.entries.get(&k) == Some(&t) {
+                        self.entries.remove(&k);
+                    }
+                }
+                None => break,
+            }
+        }
+        self.entries.insert(key.to_string(), now);
+        self.order.push_back((now, key.to_string()));
+        true
+    }
+}
+
+/// P1-3: Per-IP 토큰 버킷(유한 IP 테이블, LRU 축출).
+struct PerIpRateLimiter {
+    buckets: HashMap<String, (f64, Instant)>,
+    order: VecDeque<String>,
+    rps: f64,
+    burst: f64,
+    max_ips: usize,
+}
+
+impl PerIpRateLimiter {
+    fn new() -> Self {
+        PerIpRateLimiter { buckets: HashMap::new(), order: VecDeque::new(), rps: RATE_LIMIT_RPS, burst: RATE_LIMIT_BURST, max_ips: RATE_LIMIT_MAX_IPS }
+    }
+
+    fn allow(&mut self, ip: &str, now: Instant) -> bool {
+        let tokens = match self.buckets.get(ip) {
+            Some((prev, ts)) => {
+                let elapsed = now.saturating_duration_since(*ts).as_secs_f64();
+                (prev + elapsed * self.rps).min(self.burst)
+            }
+            None => {
+                while self.buckets.len() >= self.max_ips {
+                    match self.order.pop_front() {
+                        Some(k) => {
+                            self.buckets.remove(&k);
+                        }
+                        None => break,
+                    }
+                }
+                self.burst
+            }
+        };
+        self.order.retain(|k| k != ip);
+        self.order.push_back(ip.to_string());
+        if tokens < 1.0 {
+            self.buckets.insert(ip.to_string(), (tokens, now));
+            false
+        } else {
+            self.buckets.insert(ip.to_string(), (tokens - 1.0, now));
+            true
+        }
+    }
+}
+
+/// P1-3: 활성 연결 슬롯(상한 초과 시 가장 오래된 요청 수신 중 연결을 종료하기 위한 핸들).
+struct ConnSlot {
+    id: u64,
+    stream: TcpStream,
+    reading: AtomicBool,
+}
+
+struct ConnRegistry {
+    slots: Mutex<Vec<Arc<ConnSlot>>>,
+    next_id: AtomicU64,
+    active: AtomicUsize,
+}
+
 struct Shared {
     engine: Mutex<StreamEngine>,
     subs: Mutex<Vec<mpsc::SyncSender<String>>>,
     auth: HttpAuth,
     shutdown: AtomicBool,
+    replay: Mutex<ReplayNonceCache>,
+    limiter: Mutex<PerIpRateLimiter>,
+    conns: ConnRegistry,
 }
 
 struct HttpRequest {
@@ -1692,7 +1813,20 @@ struct HttpRequest {
     body: Vec<u8>,
 }
 
-fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, String)> {
+fn deadline_read(stream: &mut TcpStream, chunk: &mut [u8], deadline: Instant) -> std::io::Result<usize> {
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "absolute deadline exceeded"));
+    }
+    let remain = deadline - now;
+    let to = if remain < IDLE_READ_TIMEOUT { remain } else { IDLE_READ_TIMEOUT };
+    stream.set_read_timeout(Some(to.max(Duration::from_millis(1))))?;
+    stream.read(chunk)
+}
+
+fn read_http_request(stream: &mut TcpStream, started: Instant) -> Result<HttpRequest, (u16, String)> {
+    let header_deadline = started + HEADER_DEADLINE;
+    let request_deadline = started + REQUEST_DEADLINE;
     let mut data: Vec<u8> = Vec::with_capacity(4096);
     let mut chunk = [0u8; 8192];
     let header_end;
@@ -1704,11 +1838,14 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, String
         if data.len() > MAX_HTTP_HEADER {
             return Err((431, "header too large".into()));
         }
-        match stream.read(&mut chunk) {
+        match deadline_read(stream, &mut chunk, header_deadline) {
             Ok(0) => return Err((400, "connection closed".into())),
             Ok(n) => data.extend_from_slice(&chunk[..n]),
             Err(_) => return Err((408, "read timeout".into())),
         }
+    }
+    if Instant::now() > header_deadline {
+        return Err((408, "header deadline exceeded".into()));
     }
     let head = String::from_utf8_lossy(&data[..header_end]).to_string();
     let mut lines = head.split("\r\n");
@@ -1737,11 +1874,14 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, String
     }
     let mut body = data[header_end + 4..].to_vec();
     while body.len() < len {
-        match stream.read(&mut chunk) {
+        match deadline_read(stream, &mut chunk, request_deadline) {
             Ok(0) => return Err((400, "incomplete body".into())),
             Ok(n) => body.extend_from_slice(&chunk[..n]),
             Err(_) => return Err((408, "read timeout".into())),
         }
+    }
+    if Instant::now() > request_deadline {
+        return Err((408, "request deadline exceeded".into()));
     }
     body.truncate(len);
     Ok(HttpRequest { method, path, headers, body })
@@ -1749,6 +1889,20 @@ fn read_http_request(stream: &mut TcpStream) -> Result<HttpRequest, (u16, String
 
 fn find_subslice(hay: &[u8], needle: &[u8]) -> Option<usize> {
     hay.windows(needle.len()).position(|w| w == needle)
+}
+
+fn respond_with_headers(stream: &mut TcpStream, status: u16, ctype: &str, body: &str, extra: &str) {
+    let reason = match status {
+        429 => "Too Many Requests",
+        503 => "Service Unavailable",
+        _ => "Error",
+    };
+    let resp = format!(
+        "HTTP/1.1 {} {}\r\nContent-Type: {}\r\nContent-Length: {}\r\n{}Cache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n{}",
+        status, reason, ctype, body.len(), extra, body
+    );
+    let _ = stream.write_all(resp.as_bytes());
+    let _ = stream.flush();
 }
 
 fn respond(stream: &mut TcpStream, status: u16, ctype: &str, body: &str) {
@@ -1759,10 +1913,14 @@ fn respond(stream: &mut TcpStream, status: u16, ctype: &str, body: &str) {
         401 => "Unauthorized",
         404 => "Not Found",
         405 => "Method Not Allowed",
+        403 => "Forbidden",
         408 => "Request Timeout",
+        409 => "Conflict",
         411 => "Length Required",
         413 => "Payload Too Large",
+        429 => "Too Many Requests",
         431 => "Request Header Fields Too Large",
+        503 => "Service Unavailable",
         _ => "Error",
     };
     let resp = format!(
@@ -1777,28 +1935,51 @@ fn respond(stream: &mut TcpStream, status: u16, ctype: &str, body: &str) {
     let _ = stream.flush();
 }
 
-fn check_auth(req: &HttpRequest, auth: &HttpAuth, now: i64) -> Result<(), String> {
+fn header_any<'a>(req: &'a HttpRequest, names: &[&str]) -> Option<&'a String> {
+    names.iter().find_map(|n| req.headers.get(*n))
+}
+
+/// 인증 검사. 실패 시 (HTTP 상태, 사유). 리플레이는 409, 그 외 인증 실패는 401.
+fn check_auth(req: &HttpRequest, auth: &HttpAuth, now: i64, replay: &Mutex<ReplayNonceCache>) -> Result<(), (u16, String)> {
     if let Some(token) = &auth.token {
         let got = req.headers.get("authorization").cloned().unwrap_or_default();
         let expected = format!("Bearer {}", token);
         if !constant_time_eq(got.as_bytes(), expected.as_bytes()) {
-            return Err("invalid bearer token".into());
+            return Err((401, "invalid bearer token".into()));
         }
     }
     if let Some(secret) = &auth.hmac_secret {
-        let ts = req.headers.get("x-timestamp").ok_or("missing X-Timestamp")?;
-        let t: i64 = ts.trim().parse().map_err(|_| "bad X-Timestamp".to_string())?;
+        // P2-2: 표준 X-Timestamp/X-Signature-256 우선, 하위 호환 X-Artex-* 수용.
+        let ts = header_any(req, &["x-timestamp", "x-artex-timestamp"]).ok_or((401, "missing X-Timestamp".to_string()))?;
+        let t: i64 = ts.trim().parse().map_err(|_| (401, "bad X-Timestamp".to_string()))?;
         if (now - t).abs() > 300 {
-            return Err("X-Timestamp outside ±300s replay window".into());
+            return Err((401, "X-Timestamp outside ±300s replay window".into()));
         }
-        let sig = req.headers.get("x-signature-256").ok_or("missing X-Signature-256")?;
+        let sig = header_any(req, &["x-signature-256", "x-artex-signature"]).ok_or((401, "missing X-Signature-256".to_string()))?;
         let sig_hex = sig.trim().strip_prefix("sha256=").unwrap_or(sig.trim()).to_ascii_lowercase();
+        let nonce = header_any(req, &["x-nonce", "x-artex-nonce"]).map(|n| n.trim().to_string()).filter(|n| !n.is_empty());
         let mut msg = ts.trim().as_bytes().to_vec();
         msg.push(b'.');
+        let replay_key;
+        if let Some(n) = &nonce {
+            if n.len() > 128 || !n.bytes().all(|b| (0x21..=0x7e).contains(&b)) {
+                return Err((401, "invalid X-Nonce".into()));
+            }
+            msg.extend_from_slice(n.as_bytes());
+            msg.push(b'.');
+            replay_key = format!("nonce:{}", n);
+        } else {
+            replay_key = format!("sig:{}:{}", ts.trim(), sig_hex);
+        }
         msg.extend_from_slice(&req.body);
         let expected = hmac_sha256_hex(secret.as_bytes(), &msg);
         if !constant_time_eq(sig_hex.as_bytes(), expected.as_bytes()) {
-            return Err("invalid HMAC signature".into());
+            return Err((401, "invalid HMAC signature".into()));
+        }
+        // P0: 서명이 유효한 요청만 리플레이 캐시에 기록한다(캐시 오염 방지).
+        let fresh = replay.lock().map(|mut c| c.check_and_record(&replay_key, now)).unwrap_or(false);
+        if !fresh {
+            return Err((409, "HMAC replay detected".into()));
         }
     }
     Ok(())
@@ -1921,17 +2102,24 @@ impl AlertSink for CollectSink {
     }
 }
 
-fn handle_conn(mut stream: TcpStream, shared: Arc<Shared>, out: Arc<Mutex<Box<dyn AlertSink>>>) {
-    let _ = stream.set_read_timeout(Some(Duration::from_secs(5)));
+fn handle_conn(mut stream: TcpStream, shared: Arc<Shared>, out: Arc<Mutex<Box<dyn AlertSink>>>, slot: Arc<ConnSlot>, client_ip: String) {
+    let started = Instant::now();
+    let _ = stream.set_read_timeout(Some(IDLE_READ_TIMEOUT));
     let _ = stream.set_write_timeout(Some(Duration::from_secs(5)));
-    let req = match read_http_request(&mut stream) {
+    let req = match read_http_request(&mut stream, started) {
         Ok(r) => r,
         Err((code, msg)) => {
             respond(&mut stream, code, "application/json", &format!("{{\"error\": \"{}\"}}", msg));
             return;
         }
     };
+    // 요청 수신 완료: 상한 초과 시 축출 대상에서 제외(SSE 장기 연결 보호).
+    slot.reading.store(false, Ordering::SeqCst);
     let path = req.path.split('?').next().unwrap_or("").to_string();
+    if !shared.limiter.lock().map(|mut l| l.allow(&client_ip, Instant::now())).unwrap_or(false) {
+        respond_with_headers(&mut stream, 429, "application/json", "{\"error\": \"rate limit exceeded\"}", "Retry-After: 1\r\n");
+        return;
+    }
     match (req.method.as_str(), path.as_str()) {
         ("GET", "/health") => {
             let body = json::dumps(&json::obj(vec![
@@ -1952,8 +2140,9 @@ fn handle_conn(mut stream: TcpStream, shared: Arc<Shared>, out: Arc<Mutex<Box<dy
         ("GET", "/events") => handle_sse(stream, shared),
         ("POST", "/ingest") => {
             let now = now_epoch();
-            if let Err(why) = check_auth(&req, &shared.auth, now) {
-                respond(&mut stream, 401, "application/json", &format!("{{\"error\": \"unauthorized\", \"reason\": \"{}\"}}", why));
+            if let Err((code, why)) = check_auth(&req, &shared.auth, now, &shared.replay) {
+                let label = if code == 409 { "replay rejected" } else { "unauthorized" };
+                respond(&mut stream, code, "application/json", &format!("{{\"error\": \"{}\", \"reason\": \"{}\"}}", label, why));
                 return;
             }
             let (lines, oversized, max_line) = {
@@ -2006,15 +2195,29 @@ fn handle_conn(mut stream: TcpStream, shared: Arc<Shared>, out: Arc<Mutex<Box<dy
 pub fn run_listen(addr: &str, engine: StreamEngine, auth: HttpAuth, out: Box<dyn AlertSink>, shutdown: Arc<AtomicBool>) -> Result<(), String> {
     let host = addr.rsplit_once(':').map(|(h, _)| h.trim_matches(|c| c == '[' || c == ']')).unwrap_or(addr);
     if !(host == "127.0.0.1" || host == "localhost" || host == "::1") {
-        return Err(format!("--listen 은 루프백 주소(127.0.0.1/localhost/::1)만 허용합니다: {}", addr));
+        return Err(format!(
+            "--listen 은 루프백 주소(127.0.0.1/localhost/::1)만 허용합니다: {} — Zero-Dep Rust 리스너는 평문 HTTP 전용이며 TLS/mTLS 종단은 Python 'artex_shield serve --tls-cert/--mtls-ca' 또는 앞단 리버스 프록시에서 수행하고 Rust 리스너는 루프백 뒤에 두십시오(fail-closed).",
+            addr
+        ));
     }
     let listener = TcpListener::bind(addr).map_err(|e| format!("바인드 실패 {}: {}", addr, e))?;
     listener.set_nonblocking(true).map_err(|e| e.to_string())?;
     let local = listener.local_addr().map_err(|e| e.to_string())?;
     let eval_interval = engine.cfg.eval_interval_ms;
-    let shared = Arc::new(Shared { engine: Mutex::new(engine), subs: Mutex::new(Vec::new()), auth, shutdown: AtomicBool::new(false) });
+    let shared = Arc::new(Shared {
+        engine: Mutex::new(engine),
+        subs: Mutex::new(Vec::new()),
+        auth,
+        shutdown: AtomicBool::new(false),
+        replay: Mutex::new(ReplayNonceCache::new()),
+        limiter: Mutex::new(PerIpRateLimiter::new()),
+        conns: ConnRegistry { slots: Mutex::new(Vec::new()), next_id: AtomicU64::new(1), active: AtomicUsize::new(0) },
+    });
     let out = Arc::new(Mutex::new(out));
-    eprintln!("artex-log-matcher stream: listening on http://{}  (POST /ingest · GET /health · GET /metrics · GET /events)", local);
+    eprintln!(
+        "artex-log-matcher stream: listening on http://{}  (POST /ingest · GET /health · GET /metrics · GET /events) [평문·루프백 전용: TLS/mTLS 는 Python serve 또는 앞단 리버스 프록시에서 종단]",
+        local
+    );
     eprintln!("{}", HITL_NOTICE);
 
     // 주기 평가 스레드: 입력이 멈춰도 마지막 배치를 평가
@@ -2058,11 +2261,51 @@ pub fn run_listen(addr: &str, engine: StreamEngine, auth: HttpAuth, out: Box<dyn
 
     while !shutdown.load(Ordering::Relaxed) {
         match listener.accept() {
-            Ok((stream, _)) => {
+            Ok((mut stream, peer)) => {
                 let _ = stream.set_nonblocking(false);
-                let shared = Arc::clone(&shared);
+                let client_ip = peer.ip().to_string();
+                if shared.conns.active.load(Ordering::SeqCst) >= MAX_CONCURRENT_CONNS {
+                    // 상한 도달: 가장 오래된 '요청 수신 중' 연결을 종료해 슬롯을 확보한다.
+                    let victim = shared.conns.slots.lock().ok().and_then(|slots| {
+                        slots.iter().find(|s| s.reading.load(Ordering::SeqCst)).cloned()
+                    });
+                    match victim {
+                        Some(v) => {
+                            v.reading.store(false, Ordering::SeqCst);
+                            let _ = v.stream.shutdown(Shutdown::Both);
+                            let t0 = Instant::now();
+                            while shared.conns.active.load(Ordering::SeqCst) >= MAX_CONCURRENT_CONNS
+                                && t0.elapsed() < Duration::from_millis(500)
+                            {
+                                std::thread::sleep(Duration::from_millis(2));
+                            }
+                        }
+                        None => {}
+                    }
+                    if shared.conns.active.load(Ordering::SeqCst) >= MAX_CONCURRENT_CONNS {
+                        let _ = stream.set_write_timeout(Some(Duration::from_millis(500)));
+                        respond(&mut stream, 503, "application/json", "{\"error\": \"too many connections\"}");
+                        let _ = stream.shutdown(Shutdown::Both);
+                        continue;
+                    }
+                }
+                let slot = match stream.try_clone() {
+                    Ok(c) => Arc::new(ConnSlot { id: shared.conns.next_id.fetch_add(1, Ordering::SeqCst), stream: c, reading: AtomicBool::new(true) }),
+                    Err(_) => continue,
+                };
+                shared.conns.active.fetch_add(1, Ordering::SeqCst);
+                if let Ok(mut slots) = shared.conns.slots.lock() {
+                    slots.push(Arc::clone(&slot));
+                }
+                let shared2 = Arc::clone(&shared);
                 let out = Arc::clone(&out);
-                std::thread::spawn(move || handle_conn(stream, shared, out));
+                std::thread::spawn(move || {
+                    handle_conn(stream, Arc::clone(&shared2), out, Arc::clone(&slot), client_ip);
+                    if let Ok(mut slots) = shared2.conns.slots.lock() {
+                        slots.retain(|s| s.id != slot.id);
+                    }
+                    shared2.conns.active.fetch_sub(1, Ordering::SeqCst);
+                });
             }
             Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => std::thread::sleep(Duration::from_millis(20)),
             Err(_) => std::thread::sleep(Duration::from_millis(20)),
@@ -2088,7 +2331,7 @@ pub fn run_listen(addr: &str, engine: StreamEngine, auth: HttpAuth, out: Box<dyn
 
 // ───────────────────────────── CLI ─────────────────────────────
 
-pub const STREAM_USAGE: &str = "  artex-log-matcher stream --rules <dir> (--stdin | --listen 127.0.0.1:PORT) [--thresholds <yaml>] [--out <jsonl>]\n      [--token <bearer>] [--hmac-secret <secret>] [--trusted-input] [--max-keys <N>] [--max-line-bytes <N>]\n      [--max-future-skew-secs <N>] [--short-window-secs <N>] [--long-window-secs <N>]\n      [--critical-cooldown-secs <N>] [--high-cooldown-secs <N>] [--eval-every <N>]\n      [--snapshot-dir <dir>] [--leakledger-dir <dir>] [--state-file <path>] [--max-state-bytes <N>]\n      [--persist-anon-salt] [--anon-salt-env <VAR>] [--summary]\n";
+pub const STREAM_USAGE: &str = "  artex-log-matcher stream --rules <dir> (--stdin | --listen 127.0.0.1:PORT)\n      note: --listen 은 평문 HTTP·루프백(127.0.0.1/localhost/::1) 전용(비루프백은 fail-closed 종료). TLS/mTLS 종단은 Python 'artex_shield serve' 또는 앞단 리버스 프록시에서 수행. HMAC 헤더: X-Timestamp/X-Signature-256(하위 호환 X-Artex-*), 선택 X-Nonce, 리플레이 409, Per-IP 레이트 리밋 429, 동시 연결 상한 64. [--thresholds <yaml>] [--out <jsonl>]\n      [--token <bearer>] [--hmac-secret <secret>] [--trusted-input] [--max-keys <N>] [--max-line-bytes <N>]\n      [--max-future-skew-secs <N>] [--short-window-secs <N>] [--long-window-secs <N>]\n      [--critical-cooldown-secs <N>] [--high-cooldown-secs <N>] [--eval-every <N>]\n      [--snapshot-dir <dir>] [--leakledger-dir <dir>] [--state-file <path>] [--max-state-bytes <N>]\n      [--persist-anon-salt] [--anon-salt-env <VAR>] [--summary]\n";
 
 pub fn run_stream_cli(rest: &[String]) -> Result<(), String> {
     let mut cfg = StreamConfig::default();
@@ -2821,5 +3064,189 @@ mod tests {
             assert!(!rule_ids(&sink.order).contains(&"CORR-R16".to_string()));
         }
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    // ───────── 레드팀 b815dfa 보강 (P0 리플레이 · P1 루프백/레이트/연결 상한 · P2 기한/헤더) ─────────
+
+    fn rt_free_addr() -> String {
+        let l = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = l.local_addr().unwrap().port();
+        drop(l);
+        format!("127.0.0.1:{}", port)
+    }
+
+    fn rt_spawn(addr: &str, auth: HttpAuth, name: &str) -> (Arc<AtomicBool>, std::thread::JoinHandle<()>) {
+        let engine = engine_with(|_| {});
+        let sink = LineSink::new(Some(&tmpdir(name).join("out.jsonl"))).unwrap();
+        let sd = Arc::new(AtomicBool::new(false));
+        let sd2 = Arc::clone(&sd);
+        let a = addr.to_string();
+        let h = std::thread::spawn(move || run_listen(&a, engine, auth, Box::new(sink), sd2).unwrap());
+        for _ in 0..200 {
+            if TcpStream::connect(addr).is_ok() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        (sd, h)
+    }
+
+    fn rt_status(resp: &str) -> u16 {
+        resp.split_whitespace().nth(1).and_then(|s| s.parse().ok()).unwrap_or(0)
+    }
+
+    fn rt_signed_post(secret: &str, ts: i64, body: &str, legacy: bool, nonce: Option<&str>) -> String {
+        let mut msg = format!("{}.", ts).into_bytes();
+        if let Some(n) = nonce {
+            msg.extend_from_slice(n.as_bytes());
+            msg.push(b'.');
+        }
+        msg.extend_from_slice(body.as_bytes());
+        let sig = hmac_sha256_hex(secret.as_bytes(), &msg);
+        let (th, sh, nh) = if legacy { ("X-Artex-Timestamp", "X-Artex-Signature", "X-Artex-Nonce") } else { ("X-Timestamp", "X-Signature-256", "X-Nonce") };
+        let mut extra = format!("{}: {}\r\n{}: sha256={}\r\n", th, ts, sh, sig);
+        if let Some(n) = nonce {
+            extra.push_str(&format!("{}: {}\r\n", nh, n));
+        }
+        post("/ingest", body, &extra)
+    }
+
+    #[test]
+    fn rt_p0_listen_hmac_replay_rejected_409_and_header_aliases() {
+        let addr = rt_free_addr();
+        let (sd, h) = rt_spawn(&addr, HttpAuth { token: None, hmac_secret: Some("s3cret".into()) }, "rtp0");
+        let now = now_epoch();
+        let body = r#"{"timestamp":"2026-12-25T00:00:00Z","event_type":"web_access","host":"h","path":"/a","status_code":"200"}"#;
+        let req = rt_signed_post("s3cret", now, body, false, None);
+        assert_eq!(rt_status(&http(&addr, &req)), 202);
+        assert_eq!(rt_status(&http(&addr, &req)), 409);
+        assert_eq!(rt_status(&http(&addr, &req)), 409);
+        // 하위 호환 X-Artex-* 헤더 수용 + 리플레이 차단
+        let body2 = r#"{"timestamp":"2026-12-25T00:00:01Z","event_type":"web_access","host":"h","path":"/b","status_code":"200"}"#;
+        let legacy = rt_signed_post("s3cret", now, body2, true, None);
+        assert_eq!(rt_status(&http(&addr, &legacy)), 202);
+        assert_eq!(rt_status(&http(&addr, &legacy)), 409);
+        // X-Nonce: 동일 nonce 재사용(다른 본문)도 409
+        let n1 = rt_signed_post("s3cret", now, body, false, Some("n-1"));
+        assert_eq!(rt_status(&http(&addr, &n1)), 202);
+        let body3 = r#"{"timestamp":"2026-12-25T00:00:02Z","event_type":"web_access","host":"h","path":"/c","status_code":"200"}"#;
+        let n1_other = rt_signed_post("s3cret", now, body3, false, Some("n-1"));
+        assert_eq!(rt_status(&http(&addr, &n1_other)), 409);
+        let n2 = rt_signed_post("s3cret", now, body3, false, Some("n-2"));
+        assert_eq!(rt_status(&http(&addr, &n2)), 202);
+        // 창 밖 ±301초는 401 유지
+        let old = rt_signed_post("s3cret", now - 301, body3, false, None);
+        assert_eq!(rt_status(&http(&addr, &old)), 401);
+        sd.store(true, Ordering::Relaxed);
+        let _ = h.join();
+    }
+
+    #[test]
+    fn rt_p0_replay_cache_is_bounded() {
+        let mut c = ReplayNonceCache::new();
+        for i in 0..(REPLAY_CACHE_MAX + 500) {
+            assert!(c.check_and_record(&format!("k{}", i), 1000));
+        }
+        assert!(c.entries.len() <= REPLAY_CACHE_MAX);
+        let last = format!("k{}", REPLAY_CACHE_MAX + 499);
+        assert!(!c.check_and_record(&last, 1001));
+        // TTL 경과 후에는 같은 키를 다시 수용
+        assert!(c.check_and_record(&last, 1001 + REPLAY_TTL_SECS + 1));
+    }
+
+    #[test]
+    fn rt_p1_listen_non_loopback_rejected_with_tls_boundary_message() {
+        for addr in ["0.0.0.0:0", "[::]:0", "192.0.2.10:0"] {
+            let engine = engine_with(|_| {});
+            let sink = LineSink::new(Some(&tmpdir("rtlb").join("o.jsonl"))).unwrap();
+            let r = run_listen(addr, engine, HttpAuth::default(), Box::new(sink), Arc::new(AtomicBool::new(true)));
+            let err = r.unwrap_err();
+            assert!(err.contains("루프백"), "{}", err);
+            assert!(err.contains("TLS/mTLS"), "{}", err);
+        }
+        assert!(STREAM_USAGE.contains("루프백"));
+    }
+
+    #[test]
+    fn rt_p1_listen_rate_limit_429_and_conn_cap_threads_bounded() {
+        let addr = rt_free_addr();
+        let (sd, h) = rt_spawn(&addr, HttpAuth::default(), "rtp1");
+        let body = r#"{"timestamp":"2026-12-25T00:00:00Z","event_type":"web_access","host":"h","path":"/a","status_code":"200"}"#;
+        let codes = Arc::new(Mutex::new(std::collections::BTreeMap::<u16, usize>::new()));
+        let workers: Vec<_> = (0..16)
+            .map(|_| {
+                let a = addr.clone();
+                let codes = Arc::clone(&codes);
+                let req = post("/ingest", body, "");
+                std::thread::spawn(move || {
+                    for _ in 0..25 {
+                        let st = rt_status(&http(&a, &req));
+                        *codes.lock().unwrap().entry(st).or_insert(0) += 1;
+                    }
+                })
+            })
+            .collect();
+        for w in workers {
+            w.join().unwrap();
+        }
+        let codes = codes.lock().unwrap().clone();
+        assert!(codes.get(&429).copied().unwrap_or(0) > 0, "{:?}", codes);
+        assert!(codes.get(&202).copied().unwrap_or(0) >= 200, "{:?}", codes);
+        sd.store(true, Ordering::Relaxed);
+        let _ = h.join();
+
+        // 유휴 연결 300개: 스레드 수는 상한(64) + 여유 범위 내로 제한되고, 신규 정상 요청은 축출로 수용된다.
+        let addr2 = rt_free_addr();
+        let (sd2, h2) = rt_spawn(&addr2, HttpAuth::default(), "rtp1b");
+        let mut idle = Vec::new();
+        for _ in 0..300 {
+            if let Ok(s) = TcpStream::connect(&addr2) {
+                idle.push(s);
+            }
+        }
+        std::thread::sleep(Duration::from_millis(800));
+        let threads = fs::read_dir("/proc/self/task").map(|d| d.count()).unwrap_or(0);
+        let health = http(&addr2, "GET /health HTTP/1.1\r\nHost: localhost\r\n\r\n");
+        assert_eq!(rt_status(&health), 200, "{}", health);
+        drop(idle);
+        sd2.store(true, Ordering::Relaxed);
+        let _ = h2.join();
+        if threads > 0 {
+            // 테스트 프로세스 전체 스레드 수(병렬 테스트 포함)라 느슨한 상한만 확인한다.
+            assert!(threads < 300, "threads={}", threads);
+        }
+    }
+
+    #[test]
+    fn rt_p2_listen_drip_slowloris_hits_absolute_deadline() {
+        let addr = rt_free_addr();
+        let (sd, h) = rt_spawn(&addr, HttpAuth::default(), "rtp2");
+        let mut s = TcpStream::connect(&addr).unwrap();
+        s.set_read_timeout(Some(Duration::from_secs(12))).unwrap();
+        s.write_all(b"POST /ingest HTTP/1.1\r\nHost: localhost\r\n").unwrap();
+        let t0 = Instant::now();
+        let mut resp = Vec::new();
+        loop {
+            if t0.elapsed() > Duration::from_secs(9) {
+                break;
+            }
+            std::thread::sleep(Duration::from_secs(1));
+            if s.write_all(b"X").is_err() {
+                break;
+            }
+            let mut b = [0u8; 256];
+            s.set_read_timeout(Some(Duration::from_millis(50))).unwrap();
+            if let Ok(n) = s.read(&mut b) {
+                if n > 0 {
+                    resp.extend_from_slice(&b[..n]);
+                    break;
+                }
+            }
+        }
+        let elapsed = t0.elapsed();
+        assert!(elapsed < Duration::from_secs(8), "elapsed {:?}", elapsed);
+        assert!(String::from_utf8_lossy(&resp).contains("408"), "{}", String::from_utf8_lossy(&resp));
+        sd.store(true, Ordering::Relaxed);
+        let _ = h.join();
     }
 }

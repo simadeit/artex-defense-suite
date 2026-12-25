@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import hashlib
 import hmac
+import io
 import json
 import os
 import queue
@@ -315,9 +316,12 @@ def run_watch_stream(
                 _emit_alert(alert)
 
         def _drain_stderr() -> None:
+            # RT-P3-08: Rust 엔진의 [경고][schema] 및 [anon-salt] 안내는 삼키지 않고 사용자 stderr 로 전달한다.
             assert proc.stderr is not None
-            for _ in proc.stderr:
-                pass
+            for ln in proc.stderr:
+                if "[경고][schema]" in ln or "[anon-salt]" in ln:
+                    sys.stderr.write(ln if ln.endswith("\n") else ln + "\n")
+                    sys.stderr.flush()
 
         t_out = threading.Thread(target=_read_stdout, name="artex-rust-stdout", daemon=True)
         t_err = threading.Thread(target=_drain_stderr, name="artex-rust-stderr", daemon=True)
@@ -330,6 +334,7 @@ def run_watch_stream(
                 summary.processed += 1
                 if len(raw_line.encode("utf-8", errors="replace")) > MAX_LINE_BYTES:
                     summary.dropped += 1
+                    normalizer.oversized_lines += 1
                     continue
                 evs = normalizer.feed_line(raw_line)
                 for ev in evs:
@@ -366,6 +371,7 @@ def run_watch_stream(
             summary.processed += 1
             if len(raw_line.encode("utf-8", errors="replace")) > MAX_LINE_BYTES:
                 summary.dropped += 1
+                normalizer.oversized_lines += 1
                 continue
             evs = normalizer.feed_line(raw_line)
             if evs:
@@ -393,6 +399,10 @@ def run_watch_stream(
     summary.stderr_reclassified = normalizer.stderr_reclassified
     summary.alerts_emitted = len(all_alerts)
 
+    # RT-P3-08: 미정규화/손상 스키마 입력은 조용히 버리지 않고 [경고][schema] 로 stderr 에 알린다.
+    for w in normalizer.schema_warnings():
+        print(f"[경고][schema] {w}", file=sys.stderr)
+
     if out_stream is not None:
         out_stream.flush()
     return all_alerts, summary
@@ -407,18 +417,21 @@ def build_startup_banner(
     hmac_enabled: bool = False,
     dry_run: bool = False,
     webhook_enabled: bool = False,
+    tls_enabled: bool = False,
 ) -> str:
     """3초 안에 복사·실행 가능한 curl 스모크 테스트 배너 및 HITL 1줄 고지를 생성한다."""
+    scheme = "https" if tls_enabled else "http"
+    curl_tls = " --insecure" if tls_enabled else ""
     auth_hdr = " -H 'Authorization: Bearer <YOUR_TOKEN>'" if token else ""
     hmac_note = " (HMAC-SHA256 서명 활성)" if hmac_enabled else ""
     curl_cmd = (
-        f"curl -sS -X POST http://{host}:{port}/ingest"
+        f"curl -sS{curl_tls} -X POST {scheme}://{host}:{port}/ingest"
         f"{auth_hdr} -H 'Content-Type: application/json'"
         ''' -d '{"timestamp":"2026-12-25T00:00:00Z","event_type":"web_access","host":"demo","path":"/api/health","status_code":"200"}' '''.strip()
     )
     lines = [
-        f"ARTEX-Shield Realtime Ingest Server listening on http://{host}:{port} (preset={preset}{hmac_note})",
-        f"Live SSE Dashboard: http://{host}:{port}/  (SSE: /events · loop-back 127.0.0.1 only)",
+        f"ARTEX-Shield Realtime Ingest Server listening on {scheme}://{host}:{port} (preset={preset}{hmac_note})",
+        f"Live SSE Dashboard: {scheme}://{host}:{port}/  (SSE: /events · loop-back 127.0.0.1 only)",
         f"Mode: dry_run={dry_run} | webhook_opt_in={webhook_enabled} | mask_pii=ON(default)",
         HITL_NOTICE,
         f"3-second smoke test: {curl_cmd}",
@@ -541,9 +554,10 @@ def _verify_auth_detailed(
         if not hmac.compare_digest(auth, expected):
             return False, "invalid or missing Bearer token", 401
     if hmac_secret:
-        sig = headers.get("X-Artex-Signature", "")
-        ts_raw = headers.get("X-Artex-Timestamp", "")
-        nonce = headers.get("X-Artex-Nonce", "")
+        # P2-2: 표준 X-Timestamp / X-Signature-256 / X-Nonce 우선, 하위 호환 X-Artex-* 수용.
+        sig = headers.get("X-Signature-256", "") or headers.get("X-Artex-Signature", "")
+        ts_raw = headers.get("X-Timestamp", "") or headers.get("X-Artex-Timestamp", "")
+        nonce = headers.get("X-Nonce", "") or headers.get("X-Artex-Nonce", "")
         if not sig or not ts_raw:
             return False, "missing HMAC headers", 401
         try:
@@ -654,6 +668,10 @@ class IngestServerState:
     request_timeout_sec: float = 10.0
     rate_limit_rps: float = 100.0
     rate_limit_burst: int = 200
+    mtls_allowed_cn: tuple[str, ...] = ()
+    mtls_allowed_san: tuple[str, ...] = ()
+    header_deadline_sec: float = 5.0
+    request_deadline_sec: float = 10.0
     lock: threading.Lock = field(default_factory=threading.Lock)
     ingested: int = 0
     dropped: int = 0
@@ -814,6 +832,103 @@ class IngestServerState:
             return len(norm_events), dropped_oversized, len(new_alerts)
 
 
+class _DeadlineRawIO(io.RawIOBase):
+    """요청 수신에 절대 기한을 적용하는 소켓 리더 (P2-1 drip Slowloris 방어).
+
+    - 헤더(\r\n\r\n) 완료 전: 연결 시작 후 header_deadline_sec 절대 기한.
+    - 헤더 완료 후 본문 수신 중: 연결 시작 후 request_deadline_sec 절대 기한.
+    - 각 읽기 타임아웃은 min(유휴 타임아웃, 남은 절대 기한).
+    - 요청 수신이 끝나면(본문 완료 또는 본문 없는 GET) 절대 기한을 해제해 SSE 장기 연결을 유지한다.
+    """
+
+    def __init__(self, sock: Any, idle_timeout: float, header_deadline: float, request_deadline: float) -> None:
+        super().__init__()
+        self._sock = sock
+        self._idle = max(0.1, float(idle_timeout))
+        self._header_deadline = float(header_deadline)
+        self._request_deadline = float(request_deadline)
+        self._reset()
+
+    def _reset(self) -> None:
+        self._start = time.monotonic()
+        self._hdr = b""
+        self._headers_done = False
+        self._body_remaining: int | None = None
+        self._complete = False
+
+    def readable(self) -> bool:
+        return True
+
+    def _observe(self, data: bytes) -> None:
+        if self._complete:
+            return
+        if not self._headers_done:
+            self._hdr += data
+            pos = self._hdr.find(b"\r\n\r\n")
+            if pos < 0:
+                if len(self._hdr) > 131_072:
+                    self._hdr = self._hdr[-4:]
+                return
+            head = self._hdr[:pos].decode("latin-1", errors="replace")
+            rest = len(self._hdr) - (pos + 4)
+            self._headers_done = True
+            length = 0
+            for line in head.split("\r\n")[1:]:
+                if ":" in line:
+                    k, v = line.split(":", 1)
+                    if k.strip().lower() == "content-length":
+                        try:
+                            length = max(0, int(v.strip()))
+                        except ValueError:
+                            length = 0
+            self._body_remaining = max(0, length - rest)
+            if self._body_remaining == 0:
+                self._complete = True
+            return
+        if self._body_remaining is not None:
+            self._body_remaining -= len(data)
+            if self._body_remaining <= 0:
+                self._complete = True
+
+    def readinto(self, b: Any) -> int | None:
+        if self._complete:
+            # 이전 요청 완료 후 새 요청 시작: 절대 기한 재시작
+            self._reset()
+        now = time.monotonic()
+        limit = self._request_deadline if self._headers_done else self._header_deadline
+        remain = (self._start + limit) - now
+        if remain <= 0:
+            raise TimeoutError("absolute request deadline exceeded")
+        try:
+            self._sock.settimeout(max(0.05, min(self._idle, remain)))
+        except OSError:
+            pass
+        n = self._sock.recv_into(b)
+        if n:
+            self._observe(bytes(memoryview(b)[:n]))
+        return n
+
+
+def _peer_identity_allowed(cert: dict[str, Any] | None, allowed_cn: tuple[str, ...], allowed_san: tuple[str, ...]) -> bool:
+    """mTLS 클라이언트 인증서의 CN/SAN 이 허용목록에 있는지 검사한다(대소문자 무시 정확 일치)."""
+    if not allowed_cn and not allowed_san:
+        return True
+    if not cert:
+        return False
+    cn_set = {c.strip().lower() for c in allowed_cn if c.strip()}
+    san_set = {s.strip().lower() for s in allowed_san if s.strip()}
+    if cn_set:
+        for rdn in cert.get("subject", ()):
+            for k, v in rdn:
+                if k == "commonName" and str(v).strip().lower() in cn_set:
+                    return True
+    if san_set:
+        for typ, val in cert.get("subjectAltName", ()):
+            if str(val).strip().lower() in san_set:
+                return True
+    return False
+
+
 def _build_tls_context(
     tls_cert: Path | str | None,
     tls_key: Path | str | None,
@@ -840,8 +955,14 @@ def create_ingest_server(
     tls_cert: Path | str | None = None,
     tls_key: Path | str | None = None,
     mtls_ca: Path | str | None = None,
+    mtls_allowed_cn: list[str] | tuple[str, ...] | None = None,
+    mtls_allowed_san: list[str] | tuple[str, ...] | None = None,
 ) -> ThreadingHTTPServer:
     """127.0.0.1 루프백 전용 HTTP/HTTPS(mTLS opt-in) 수신 및 실시간 SSE 대시보드 서버를 생성한다."""
+    allowed_cn = tuple(mtls_allowed_cn or ()) or tuple(state.mtls_allowed_cn)
+    allowed_san = tuple(mtls_allowed_san or ()) or tuple(state.mtls_allowed_san)
+    if (allowed_cn or allowed_san) and not mtls_ca:
+        raise ValueError("--mtls-allowed-cn/--mtls-allowed-san 은 --mtls-ca 와 함께 지정해야 합니다(fail-closed).")
     if host not in LOOPBACK_HOSTS:
         raise ValueError(f"보안 정책 위반: 루프백 주소(127.0.0.1/localhost/::1)만 바인딩할 수 있습니다 (요청: {host!r})")
 
@@ -852,6 +973,51 @@ def create_ingest_server(
         server_version = "ARTEXShield"
         sys_version = ""
         timeout = max(0.5, float(state.request_timeout_sec))
+
+        def setup(self) -> None:
+            self.connection = self.request
+            try:
+                self.connection.settimeout(self.timeout)
+            except OSError:
+                pass
+            self.rfile = io.BufferedReader(
+                _DeadlineRawIO(
+                    self.connection,
+                    idle_timeout=float(self.timeout),
+                    header_deadline=float(state.header_deadline_sec),
+                    request_deadline=float(state.request_deadline_sec),
+                )
+            )
+            self.wfile = self.connection.makefile("wb", self.wbufsize)
+
+        def handle_one_request(self) -> None:
+            # P2-1: 헤더 수신 중 절대 기한 초과 시 408 응답 후 연결 종료.
+            try:
+                self.raw_requestline = self.rfile.readline(65537)
+                if len(self.raw_requestline) > 65536:
+                    self.requestline = ""
+                    self.request_version = ""
+                    self.command = ""
+                    self.send_error(414)
+                    return
+                if not self.raw_requestline:
+                    self.close_connection = True
+                    return
+                if not self.parse_request():
+                    return
+                mname = "do_" + self.command
+                if not hasattr(self, mname):
+                    self.send_error(501, "Unsupported method (%r)" % self.command)
+                    return
+                getattr(self, mname)()
+                self.wfile.flush()
+            except TimeoutError:
+                self.close_connection = True
+                try:
+                    self._send_json(408, {"error": "request timeout"})
+                except Exception:
+                    pass
+                return
 
         def log_message(self, format: str, *args: Any) -> None:
             return
@@ -1013,7 +1179,7 @@ def create_ingest_server(
             conn = request
             if ssl_context is not None:
                 try:
-                    conn.settimeout(max(0.5, float(state.request_timeout_sec)))
+                    conn.settimeout(max(0.5, min(float(state.request_timeout_sec), float(state.header_deadline_sec))))
                     conn = ssl_context.wrap_socket(conn, server_side=True)
                 except (ssl.SSLError, TimeoutError, socket.timeout, OSError):
                     try:
@@ -1021,6 +1187,39 @@ def create_ingest_server(
                     except OSError:
                         pass
                     return
+                if mtls_ca and (allowed_cn or allowed_san):
+                    try:
+                        peer = conn.getpeercert()
+                    except (ssl.SSLError, ValueError, OSError):
+                        peer = None
+                    if not _peer_identity_allowed(peer, allowed_cn, allowed_san):
+                        # P1-2: 신뢰 CA 발급이라도 CN/SAN 이 허용목록에 없으면 403 으로 거부(인증서 원문은 기록하지 않음).
+                        print("[경고][mtls] 클라이언트 인증서 CN/SAN 이 허용목록에 없어 거부했습니다(403).", file=sys.stderr, flush=True)
+                        try:
+                            body = b'{"error": "client certificate identity not allowed"}'
+                            conn.sendall(
+                                b"HTTP/1.1 403 Forbidden\r\nContent-Type: application/json\r\nContent-Length: "
+                                + str(len(body)).encode("ascii")
+                                + b"\r\nConnection: close\r\n\r\n"
+                                + body
+                            )
+                        except OSError:
+                            pass
+                        try:
+                            # 클라이언트가 403 응답을 읽을 수 있도록 송신 종료 후 잔여 입력을 짧게 비우고 닫는다(RST 방지).
+                            conn.shutdown(socket.SHUT_WR)
+                            conn.settimeout(1.0)
+                            drain_deadline = time.monotonic() + 1.0
+                            while time.monotonic() < drain_deadline:
+                                if not conn.recv(4096):
+                                    break
+                        except OSError:
+                            pass
+                        try:
+                            conn.close()
+                        except OSError:
+                            pass
+                        return
             try:
                 super().process_request_thread(conn, client_address)
             except (ssl.SSLError, TimeoutError, socket.timeout, OSError):

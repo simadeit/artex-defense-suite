@@ -248,6 +248,7 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 summary.processed += 1
                 if len(raw_line.encode("utf-8", errors="replace")) > MAX_LINE_BYTES:
                     summary.dropped += 1
+                    normalizer.oversized_lines += 1
                     continue
                 for ev in normalizer.feed_line(raw_line):
                     summary.normalized += 1
@@ -267,8 +268,11 @@ def cmd_watch(args: argparse.Namespace) -> int:
                 return proc.returncode
             # RT-P3-04: Rust 엔진의 솔트 분리 저장·자동 순환 안내/경고([anon-salt])는 --quiet 여부와 무관하게 전달한다.
             for ln in (proc.stderr or "").splitlines():
-                if "[anon-salt]" in ln:
+                if "[anon-salt]" in ln or "[경고][schema]" in ln:
                     print(ln, file=sys.stderr)
+            # RT-P3-08: Python 정규화 단계의 미정규화/손상 스키마 입력도 [경고][schema] 로 알린다.
+            for w in normalizer.schema_warnings():
+                print(f"[경고][schema] {w}", file=sys.stderr)
             seq = 0
             for ln in proc.stdout.splitlines():
                 s_ln = ln.strip()
@@ -340,6 +344,16 @@ def cmd_watch(args: argparse.Namespace) -> int:
     return 0
 
 
+def _split_allowlist(values: list[str] | None) -> list[str]:
+    out: list[str] = []
+    for v in values or []:
+        for part in str(v).split(","):
+            part = part.strip()
+            if part:
+                out.append(part)
+    return out
+
+
 def cmd_serve(args: argparse.Namespace) -> int:
     root = ensure_import_path()
     from engine.realtime import IngestServerState, build_startup_banner, create_ingest_server
@@ -378,6 +392,8 @@ def cmd_serve(args: argparse.Namespace) -> int:
             tls_cert=getattr(args, "tls_cert", None),
             tls_key=getattr(args, "tls_key", None),
             mtls_ca=getattr(args, "mtls_ca", None),
+            mtls_allowed_cn=_split_allowlist(getattr(args, "mtls_allowed_cn", None)),
+            mtls_allowed_san=_split_allowlist(getattr(args, "mtls_allowed_san", None)),
         )
     except OSError as exc:
         import errno
@@ -396,9 +412,10 @@ def cmd_serve(args: argparse.Namespace) -> int:
         actual_port,
         preset=args.preset,
         token=args.token,
-        hmac_enabled=bool(args.hmac_secret),
+        hmac_enabled=bool(hmac_secret_val),
         dry_run=bool(args.dry_run),
         webhook_enabled=bool(args.webhook_url and not args.dry_run),
+        tls_enabled=bool(getattr(args, "tls_cert", None) or getattr(args, "tls_key", None) or getattr(args, "mtls_ca", None)),
     )
     print(banner, file=sys.stderr, flush=True)
     try:
@@ -547,6 +564,18 @@ def build_parser() -> argparse.ArgumentParser:
     sv.add_argument("--tls-cert", default=None, help="[Opt-in] 서버 TLS 인증서 PEM 경로")
     sv.add_argument("--tls-key", default=None, help="[Opt-in] 서버 TLS 개인키 PEM 경로")
     sv.add_argument("--mtls-ca", default=None, help="[Opt-in] mTLS 클라이언트 검증용 CA PEM 경로(지정 시 CERT_REQUIRED 강제)")
+    sv.add_argument(
+        "--mtls-allowed-cn",
+        action="append",
+        default=None,
+        help="[Opt-in] mTLS 클라이언트 인증서 subject commonName 허용목록(--mtls-ca 필요, 반복/쉼표 구분). 불일치 시 403",
+    )
+    sv.add_argument(
+        "--mtls-allowed-san",
+        action="append",
+        default=None,
+        help="[Opt-in] mTLS 클라이언트 인증서 subjectAltName(DNS/IP) 허용목록(--mtls-ca 필요, 반복/쉼표 구분). 불일치 시 403",
+    )
     sv.add_argument("--rate-limit-rps", type=float, default=100.0, help="Per-IP 토큰 버킷 초당 허용 요청 수(기본 100)")
     sv.add_argument("--rate-limit-burst", type=int, default=200, help="Per-IP 토큰 버킷 버스트 상한(기본 200)")
     sv.add_argument("--request-timeout-sec", type=float, default=10.0, help="요청 소켓 읽기 타임아웃 초(Slowloris 방어, 기본 10)")
