@@ -132,13 +132,57 @@ def cmd_lab(args: argparse.Namespace) -> int:
 
 
 def cmd_dashboard(args: argparse.Namespace) -> int:
+    from artex_shield.dashboard import serve_shadow_dashboard
+
+    alerts_path = Path(args.alerts) if getattr(args, "alerts", None) else None
+    state_file = Path(args.state_file) if getattr(args, "state_file", None) else None
+    triage_path = Path(args.triage) if getattr(args, "triage", None) else None
+    dfir_graph_path = Path(args.dfir_graph) if getattr(args, "dfir_graph", None) else None
     report = Path(args.report) if args.report else None
-    if report is None:
+    if report is None and not any((alerts_path, state_file, triage_path)):
         for cand in (ROOT / "lab" / "sandbox_output" / "sandbox_report.json", DEFAULT_OUT / "dashboard_report.json"):
             if cand.exists():
                 report = cand
                 break
-    serve_dashboard(report, host=args.host, port=args.port)
+    explicit_non_loopback = args.host not in {"127.0.0.1", "localhost", "::1"}
+    serve_shadow_dashboard(
+        report,
+        alerts_path=alerts_path,
+        state_file=state_file,
+        triage_path=triage_path,
+        dfir_graph_path=dfir_graph_path,
+        host=args.host,
+        port=args.port,
+        allow_non_loopback=explicit_non_loopback,
+    )
+    return 0
+
+
+def cmd_triage(args: argparse.Namespace) -> int:
+    from artex_shield.ai_triage import read_alerts_jsonl, render_triage_markdown, run_triage
+
+    alerts = read_alerts_jsonl(Path(args.alerts))
+    report = run_triage(
+        alerts,
+        provider=args.provider,
+        endpoint=args.endpoint,
+        model=args.model,
+        allow_external_llm=bool(args.allow_external_llm),
+        api_key_env=args.api_key_env,
+        include_all=bool(args.include_all),
+        timeout=float(args.timeout),
+    )
+    payload = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
+    if args.out and args.out != "-":
+        out_path = Path(args.out)
+        out_path.parent.mkdir(parents=True, exist_ok=True)
+        out_path.write_text(payload, encoding="utf-8")
+    else:
+        print(payload, end="")
+    if args.markdown:
+        md_path = Path(args.markdown)
+        md_path.parent.mkdir(parents=True, exist_ok=True)
+        md_path.write_text(render_triage_markdown(report), encoding="utf-8")
     return 0
 
 
@@ -468,11 +512,36 @@ def build_parser() -> argparse.ArgumentParser:
     l.add_argument("--out-dir", default=None)
     l.set_defaults(func=cmd_lab)
 
-    b = sub.add_parser("dashboard", help="로컬 대시보드(127.0.0.1 전용)")
-    b.add_argument("--report", default=None, help="표시할 리포트 JSON")
-    b.add_argument("--host", default="127.0.0.1")
-    b.add_argument("--port", type=int, default=8770)
+    b = sub.add_parser("dashboard", help="로컬 Shadow Mode·DFIR 대시보드(기본 127.0.0.1:8787)")
+    b.add_argument("--report", default=None, help="표시할 배치 리포트 JSON")
+    b.add_argument("--alerts", default=None, help="실시간 경보 JSONL 경로(Shadow Mode)")
+    b.add_argument("--state-file", default=None, help="영속 상태 파일 경로(state.json)")
+    b.add_argument("--triage", default=None, help="AI Triage·증거 영수증 JSON 경로")
+    b.add_argument("--dfir-graph", default=None, help="DFIR 공격 체인 그래프 JSON 경로")
+    b.add_argument("--host", default="127.0.0.1", help="바인딩 호스트(기본 127.0.0.1, 외부 지정 시 경고 출력)")
+    b.add_argument("--port", type=int, default=8787, help="바인딩 포트(기본 8787)")
     b.set_defaults(func=cmd_dashboard)
+
+    tr = sub.add_parser(
+        "triage",
+        help="HIGH/CRITICAL/CORR-* 전용 옵트인 AI Triage 및 결정론적 증거 영수증 생성(기본 offline)",
+    )
+    tr.add_argument("--alerts", required=True, help="입력 경보 JSONL 경로")
+    tr.add_argument(
+        "--provider",
+        default="offline",
+        choices=["offline", "ollama", "openai-compatible"],
+        help="트리아지 프로바이더(기본 offline, 로컬 ollama, 외부 openai-compatible)",
+    )
+    tr.add_argument("--endpoint", default=None, help="LLM 엔드포인트 URL(ollama 기본 http://127.0.0.1:11434/v1/chat/completions)")
+    tr.add_argument("--model", default=None, help="LLM 모델명")
+    tr.add_argument("--api-key-env", default="ARTEX_LLM_API_KEY", help="외부 LLM API 키 환경변수 이름")
+    tr.add_argument("--allow-external-llm", action="store_true", help="[명시적 옵트인] 외부 호스트 LLM 전송 허용")
+    tr.add_argument("--include-all", action="store_true", help="low/medium 경보도 포함(기본: HIGH/CRITICAL/CORR-*만)")
+    tr.add_argument("--timeout", type=float, default=15.0, help="LLM HTTP 타임아웃(초, 기본 15)")
+    tr.add_argument("--out", default="-", help="출력 JSON 경로(기본 stdout)")
+    tr.add_argument("--markdown", default=None, help="선택적 마크다운 요약 보고서 출력 경로")
+    tr.set_defaults(func=cmd_triage)
 
     x = sub.add_parser("export-ecs", help="경보 JSON → ECS/Wazuh 호환 JSONL")
     x.add_argument("--alerts", required=True)
@@ -621,7 +690,7 @@ def main(argv: list[str] | None = None) -> int:
     args = build_parser().parse_args(argv)
     try:
         return int(args.func(args))
-    except ValueError as exc:
+    except (ValueError, FileNotFoundError) as exc:
         print(f"오류: {exc}", file=sys.stderr)
         return 2
 
