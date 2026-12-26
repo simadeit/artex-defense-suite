@@ -493,6 +493,7 @@ def cmd_audit_once(args: argparse.Namespace) -> int:
         rules_dir=Path(args.rules) if args.rules else DEFAULT_RULES,
         thresholds_path=Path(args.thresholds) if args.thresholds else DEFAULT_THRESHOLDS,
         engine=args.engine,
+        asn_db_path=Path(args.asn_db) if getattr(args, "asn_db", None) else None,
     )
     m = report["metrics"]
     sev = m["severity_counts"]
@@ -738,6 +739,11 @@ def build_parser() -> argparse.ArgumentParser:
     ao.add_argument("--rules", default=None, help="Sigma 룰 디렉터리")
     ao.add_argument("--thresholds", default=None, help="임계치 YAML 경로")
     ao.add_argument("--engine", choices=["auto", "rust", "python"], default="auto", help="탐지 엔진 선택 (기본 auto)")
+    ao.add_argument(
+        "--asn-db",
+        default=None,
+        help="[Opt-in] 오프라인 IPLocate 호환 ASN CSV 경로(기본 OFF, 외부 DB 미번들, 메모리 조회 전용 · 평문 IP 0건)",
+    )
     ao.set_defaults(func=cmd_audit_once)
     return p
 

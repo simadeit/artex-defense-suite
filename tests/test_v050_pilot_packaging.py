@@ -163,7 +163,7 @@ def test_dashboard_onboarding_ux_demo_toggle_heartbeat_and_translations(tmp_path
     for rid in ('R01', 'R03', 'R19', 'R25', 'CORR-G04', 'log_gap'):
         tr = translate_rule(rid)
         assert tr['ko'] and tr['en'] and tr['check']
-    assert len(RULE_PLAIN_TRANSLATIONS) >= 28
+    assert len(RULE_PLAIN_TRANSLATIONS) >= 27
 
 
 def test_pilot_docs_and_readme_invariants():

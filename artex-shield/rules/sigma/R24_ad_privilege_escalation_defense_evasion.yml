@@ -23,3 +23,6 @@ tags:
   - attack.defense_evasion
 falsepositives:
   - 정상 서버 인증서 발급·비상 Break-Glass 권한 부여·중앙 보안팀의 승인된 백신 예외 배포(최소 2주 섀도 모드 검증 후 config 예외 적용 필요)
+x_artex_standards:
+  owasp_agentic:
+    - ASI03

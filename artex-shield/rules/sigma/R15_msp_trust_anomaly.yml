@@ -19,3 +19,7 @@ tags:
   - attack.persistence
 falsepositives:
   - 승인된 배포·백업·헬스체크 자동화(최소 2주 섀도 모드 검증 후 config 예외 적용 필요)
+x_artex_standards:
+  owasp_agentic:
+    - ASI03
+    - ASI04

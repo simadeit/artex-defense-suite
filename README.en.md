@@ -15,7 +15,7 @@ English · [한국어](README.md)
 > [!NOTE]
 > **Principle:** "Fight AI with AI" — Open-source the defense engine and general behavioral rules while keeping organization-specific thresholds, decoy paths, and internal allowlists strictly private.
 >
-> **Status:** Local Productization MVP `v0.3.0` (Apache-2.0 Draft — `[외부 변호사 최종 확인 필요]`; kept local until legal and owner approval gates are cleared).
+> **Status:** Public Release `v0.5.0` (Apache License 2.0 — `simadeit/artex-defense-suite`; 100% local & offline-first execution, zero outbound telemetry).
 
 ---
 
@@ -445,7 +445,7 @@ Expand-Archive .\leakledger-rs-windows-x86_64.zip
 .\leakledger-rs-windows-x86_64\leakledger-rs.exe --version
 ```
 
-Note: releases are currently drafts in a private repository, so only users with repository access can download them. Any public release is subject to separate review and approval.
+Note: official public releases are available at [GitHub Releases](https://github.com/simadeit/artex-defense-suite/releases/latest) with `SHA256SUMS.txt` integrity checksums.
 
 </details>
 
@@ -506,8 +506,8 @@ python3 tools/security_static_check.py
 | **v0.2.0 (Phase 1)** | LeakLedger: on-device ledger, masking, S1-S3 guides, micro-business Q&A, local web UI | ✅ Implemented |
 | | ARTEX Shield: 24 general rules + R16 deception slot, correlation, 6-stage damage estimation, triage, Layer-1 deception, dashboard | ✅ Implemented |
 | | Raw log normalization adapter (CloudTrail·Azure·GCP / K8s Audit·registry / web Combined) | ✅ Implemented |
-| | Two Rust single binaries, 3-OS CI, Draft Release + SHA-256 checksums | ✅ Implemented (Draft) |
-| | Finalizing the Apache-2.0 draft, switching the repository to public | ⏳ `[외부 변호사 최종 확인 필요]` · awaiting approval |
+| | Two Rust single binaries, 3-OS CI, Public Release + SHA-256 checksums | ✅ Implemented (Public Release) |
+| | Apache License 2.0 public release and repository publication (`v0.5.0`) | ✅ Completed (`simadeit/artex-defense-suite`) |
 | **v0.3.0 (Phase 2)** | ARTEX Shield real-time defense: Rust zero-dependency real-time streaming core, Falco/auditd/Railway parsers, `watch`/`serve` CLI, opt-in masked webhook, live SSE dashboard | ✅ Implemented (third-party UI/UX QA and red-team verification passed) |
 | **Later (after Phase 2)** | Normalization adapter for AD/Windows security logs (R24) | 🗓️ Future work |
 | | Richer multi-event time correlation | 🗓️ Future work |

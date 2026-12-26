@@ -498,7 +498,7 @@ Expand-Archive .\leakledger-rs-windows-x86_64.zip
 .\leakledger-rs-windows-x86_64\leakledger-rs.exe --version
 ```
 
-※ 현재 릴리스는 비공개 저장소의 Draft 상태이므로 저장소 접근 권한이 있는 사용자만 받을 수 있습니다. 공개 배포 여부는 별도 검토·승인 후 결정합니다.
+※ 공식 공개 릴리스(`simadeit/artex-defense-suite`)는 [GitHub Releases](https://github.com/simadeit/artex-defense-suite/releases/latest)에서 누구나 다운로드할 수 있으며, `SHA256SUMS.txt`로 무결성을 검증할 수 있습니다.
 
 </details>
 
@@ -559,8 +559,8 @@ python3 tools/security_static_check.py
 | **v0.2.0 (1단계)** | 유출장부: 온디바이스 원장, 마스킹, S1~S3 가이드, 영세기업 문답, 로컬 웹 UI | ✅ 구현 |
 | | ARTEX Shield: 일반 룰 24종 + R16 디셉션 예약, 상관, 6단계 피해 추정, 포렌식 수집, 1계층 디셉션, 대시보드 | ✅ 구현 |
 | | 원본 로그 정규화 어댑터 (CloudTrail·Azure·GCP / K8s Audit·레지스트리 / 웹 Combined) | ✅ 구현 |
-| | Rust 단일 바이너리 2종, 3개 OS CI, Draft Release + SHA-256 체크섬 | ✅ 구현 (Draft) |
-| | Apache-2.0 초안 확정, 저장소 공개 전환 | ⏳ `[외부 변호사 최종 확인 필요]` · 승인 대기 |
+| | Rust 단일 바이너리 2종, 3개 OS CI, 공개 릴리스 + SHA-256 체크섬 | ✅ 구현 (공개 릴리스) |
+| | Apache License 2.0 공개 릴리스 및 저장소 공개 전환 (`v0.5.0`) | ✅ 완료 (`simadeit/artex-defense-suite`) |
 | **v0.3.0 (2단계)** | ARTEX Shield 실시간 방어: Rust Zero-Dep 실시간 스트리밍 코어, Falco·auditd·Railway 파서, `watch`/`serve` CLI, Opt-in 마스킹 웹훅, SSE 라이브 대시보드 | ✅ 구현 (제3자 UI/UX QA·레드팀 검증 통과) |
 | **후속 (2단계 이후)** | AD·Windows 보안 로그(R24)용 정규화 어댑터 | 🗓️ 후속 범위 |
 | | 다중 이벤트 시간 상관 고도화 | 🗓️ 후속 범위 |

@@ -24,3 +24,7 @@ tags:
   - attack.persistence
 falsepositives:
   - 클러스터 진단 에이전트·비상 수동 핫픽스 이미지 푸시·승인된 대량 배포 pull(최소 2주 섀도 모드 검증 후 config 예외 적용 필요)
+x_artex_standards:
+  owasp_agentic:
+    - ASI05
+    - ASI04

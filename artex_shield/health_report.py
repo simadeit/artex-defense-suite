@@ -170,30 +170,10 @@ RULE_PLAIN_TRANSLATIONS: dict[str, dict[str, str]] = {
         "en": "Web exploit (SQLi/JNDI/LFI/response spike)",
         "check": "해당 URI 엔드포인트 파라미터 검증 및 응답 본문 이상 유출 여부 점검",
     },
-    "CORR-G01": {
-        "ko": "정찰 → 취약점 탐색으로 이어진 초기 침투 복합 체인 의심",
-        "en": "Correlated recon-to-exploit chain",
-        "check": "동일 출발지 기반 연속 요청 타임라인 및 노출 엔드포인트 점검",
-    },
-    "CORR-G02": {
-        "ko": "침투 → 자격증명 접근으로 이어진 권한 확보 체인 의심",
-        "en": "Correlated intrusion-to-credential chain",
-        "check": "영향 호스트의 환경변수·시크릿 키 로테이션 필요성 검토",
-    },
-    "CORR-G03": {
-        "ko": "지속성 설치 및 측면 이동 복합 공격 체인 의심",
-        "en": "Correlated persistence & lateral movement chain",
-        "check": "인접 내부 호스트 인증 로그 및 신규 스케줄 작업(cron/systemd) 점검",
-    },
     "CORR-G04": {
         "ko": "클라우드 권한 상승 후 비밀 조회·원격 실행으로 이어진 복합 체인 의심",
         "en": "Correlated cloud escalation & secret/exec chain",
         "check": "IAM 정책 변경 주체·세션 토큰 무효화 검토 및 CloudTrail 1시간 이력 확인",
-    },
-    "CORR-G05": {
-        "ko": "데이터 스테이징 → 외부 대량 반출 복합 유출 체인 의심",
-        "en": "Correlated staging-to-exfiltration chain",
-        "check": "압축 아카이브 대상 파일 목록과 아웃바운드 전송량·목적지 확인",
     },
     "CORR-R16": {
         "ko": "디셉션(허니팟) 경로 접촉과 연계된 침입 시도 확인",
@@ -206,6 +186,12 @@ RULE_PLAIN_TRANSLATIONS: dict[str, dict[str, str]] = {
         "check": "로그 수집기 포맷·버퍼 드롭·권한 설정을 점검해 사각지대 해소",
     },
 }
+
+
+# 예약 상관 슬롯(미구현): 현재 Python/Rust 엔진에서 실제 발화되는 상관 룰은 CORR-R16, CORR-G04 2종이다.
+# CORR-G01/G02/G03/G05는 향후 Python·Rust 동등성 구현 시 활성화하며, 유령 라벨 혼선을 막기 위해
+# RULE_PLAIN_TRANSLATIONS에서 제외했다.
+RESERVED_CORRELATION_SLOTS: tuple[str, ...] = ("CORR-G01", "CORR-G02", "CORR-G03", "CORR-G05")
 
 
 def translate_rule(rule_id: str) -> dict[str, str]:
@@ -413,7 +399,7 @@ def _build_checklist(top_signals: list[dict[str, Any]], log_gap_count: int) -> l
     defaults = [
         "[기본 점검 1] 리버스 프록시·SSH 인증 로그 보존 기간과 타임스탬프(UTC/KST) 일관성을 확인하세요.",
         "[기본 점검 2] 관리자 계정 MFA 적용 및 불필요한 공개 포트 노출 여부를 월 1회 점검하세요.",
-        "[기본 점검 3] 지속 모니터링이 필요하면 14일 Shadow Mode(127.0.0.1, 외부 전송 0B)로 오탐 기준선을 확보하세요.",
+        "[기본 점검 3] 지속 모니터링이 필요하면 14일 Shadow Mode(로컬 루프백 전용, 외부 전송 0B)로 오탐 기준선을 확보하세요.",
     ]
     for d in defaults:
         if len(items) >= 3:
@@ -444,6 +430,46 @@ def verify_zero_leakage(text: str, observed_hosts: set[str] | None = None) -> li
     return violations
 
 
+def _aggregate_asn_in_memory(
+    events: list[dict[str, Any]],
+    asn_db_path: Path,
+) -> dict[str, Any]:
+    """오프라인 ASN CSV로 이벤트 출발지 IP를 메모리에서만 조회·집계한다(평문 IP 0건)."""
+    from .asn_lookup import AsnLookup
+
+    lookup = AsnLookup.from_csv(asn_db_path)
+    matched = 0
+    unmatched = 0
+    counts: dict[tuple[str, str, str], int] = {}
+    for ev in events:
+        raw_ip = str(ev.get("src_ip") or ev.get("client_ip") or ev.get("source_ip") or "").strip()
+        if not raw_ip:
+            continue
+        rec = lookup.lookup(raw_ip)
+        if rec is None:
+            unmatched += 1
+            continue
+        matched += 1
+        key = (rec.src_asn, rec.src_asn_org, rec.src_country)
+        counts[key] = counts.get(key, 0) + 1
+    top = [
+        {
+            "src_asn": k[0],
+            "src_asn_org": k[1],
+            "src_country": k[2],
+            "count": v,
+        }
+        for k, v in sorted(counts.items(), key=lambda item: (-item[1], item[0]))[:10]
+    ]
+    return {
+        "enabled": True,
+        "db_entries": lookup.entry_count,
+        "matched_events": matched,
+        "unmatched_events": unmatched,
+        "top_asns": top,
+    }
+
+
 def run_audit_once(
     input_path: Path,
     *,
@@ -454,11 +480,15 @@ def run_audit_once(
     rules_dir: Path = DEFAULT_RULES,
     thresholds_path: Path = DEFAULT_THRESHOLDS,
     engine: str = "auto",
+    asn_db_path: Path | None = None,
 ) -> dict[str, Any]:
     """오프라인 단발 로컬 진단을 수행하고 익명 집계 JSON + A4 1장 HTML 리포트를 생성한다."""
     files = _collect_input_files(input_path)
     total_lines, privacy_counters, observed_hosts = _scan_raw_privacy_counters(files)
     events, skipped_lines, file_count, formats_used = _normalize_all_files(files, fmt)
+    asn_summary: dict[str, Any] | None = (
+        _aggregate_asn_in_memory(events, Path(asn_db_path)) if asn_db_path is not None else None
+    )
     alerts, engine_used = _run_detection(
         events,
         rules_dir=rules_dir,
@@ -587,6 +617,8 @@ def run_audit_once(
         },
         "legal_disclaimer": LEGAL_DISCLAIMER,
     }
+    if asn_summary is not None:
+        report["asn_summary"] = asn_summary
 
     json_text = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
     json_violations = verify_zero_leakage(json_text, observed_hosts)
