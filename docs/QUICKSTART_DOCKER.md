@@ -1,25 +1,36 @@
 # ARTEX-Shield v0.5.0 원클릭 Shadow Mode · 60초 단발 진단 Quickstart
 
-> **`127.0.0.1 ONLY · READ-ONLY · ZERO OUTBOUND · HITL ENFORCED`**
+> **`127.0.0.1 ONLY · READ-ONLY · ZERO OUTBOUND · NO AUTO-BLOCK (HITL)`**
 
 ---
 
-## 0단계 (가장 빠른 검증): 60초 `--network=none` 단발 로컬 진단 (복사-붙여넣기 3줄)
+## 0단계 (가장 빠른 검증): 60초 `--network=none` 단발 로컬 진단 (복사-붙여넣기)
 
-어제자 Nginx / SSH / CloudTrail / Railway 로그 파일 1개만 넣고, 네트워크가 완전히 차단된 컨테이너에서 **A4 1장 HTML 보안 건강검진표**를 즉시 뽑아보세요.
+어제자 Nginx / SSH / CloudTrail / Railway 로그 파일 1개만 넣고, 네트워크가 완전히 차단된 컨테이너에서 **A4 1장 HTML 보안 건강검진표**를 즉시 뽑아보세요. 어제자 로그가 없어도 저장소에 포함된 내장 샘플 로그(`samples/falco_events.jsonl`)로 바로 체험할 수 있습니다.
+
+> 소요 시간: **첫 빌드 1~2분 / 진단 10초**.
 
 ```bash
+# 1) 저장소 받기
+git clone https://github.com/simadeit/artex-defense-suite.git && cd artex-defense-suite
+# 2) 이미지 빌드 (첫 빌드 1~2분)
 docker build -t artex-shield:local .
+# 3-a) 내장 샘플 로그로 즉시 1줄 체험
+mkdir -p out && docker run --rm --network=none --read-only --cap-drop=ALL -v "$(pwd)/samples:/data/logs:ro" -v "$(pwd)/out:/data/out" artex-shield:local python3 -m artex_shield audit-once --input /data/logs/falco_events.jsonl --format auto --out-html /data/out/health-report.html --out-json /data/out/health-report.json
+```
+
+내 어제자 로그로 돌리려면 3-a 대신:
+```bash
 mkdir -p logs out && cp /path/to/your-yesterday.log ./logs/
 docker run --rm --network=none --read-only --cap-drop=ALL -v "$(pwd)/logs:/data/logs:ro" -v "$(pwd)/out:/data/out" artex-shield:local python3 -m artex_shield audit-once --input /data/logs --format auto --out-html /data/out/health-report.html --out-json /data/out/health-report.json
 ```
 
 - 생성물: `./out/health-report.html` (외부 CDN 0건, 브라우저 인쇄 → A4 1장 PDF) + `./out/health-report.json` (평문 IP·호스트명 0건 검증 완료)
-- **완전 철수 (흔적 0 삭제):** `docker compose down -v && rm -rf ./out`
+- **완전 철수 (흔적 0 삭제):** 단발 진단은 `docker run --rm`이라 종료 즉시 컨테이너 자동 삭제 · 결과 파일은 `rm -rf ./out` · 상시 섀도는 `docker compose down -v`
 
 ---
 
-## 1단계: 원클릭 14일 Shadow Mode + 실시간 DFIR 대시보드
+## 1단계: 원클릭 14일 Shadow Mode + 실시간 공격 흐름 상세 (DFIR) 대시보드
 
 ```bash
 mkdir -p logs state

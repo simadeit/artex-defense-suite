@@ -1,6 +1,6 @@
 # ARTEX-Shield 재현 벤치마크 & 14일 섀도 익명 집계 요약
 
-> **127.0.0.1 ONLY · READ-ONLY · ZERO OUTBOUND · HITL ENFORCED**
+> **127.0.0.1 ONLY · READ-ONLY · ZERO OUTBOUND · NO AUTO-BLOCK (HITL)**
 > 외부 크레이트 0건(Rust `std` 전용 Zero-Dep) · 외부 데이터셋 저장소 미포함
 
 ---

@@ -2,9 +2,9 @@
 
 <img src="docs/assets/hero-banner.svg" alt="ARTEX Defense Suite — 유출장부(LeakLedger) · ARTEX Shield" width="100%"/>
 
-<img src="docs/assets/demo-15s.gif" alt="ARTEX Shield 15초 데모 — 60초 --network=none 단발 진단, 0건 상태 라이브 하트비트, 샘플 공격 체인 체험 DEMO, R19 행 클릭 시 우측 DFIR Inspector 공격 체인 그래프, A4 1장 건강검진 리포트와 익명화 Diff 미리보기" width="100%"/>
+<img src="docs/assets/demo-15s.gif" alt="ARTEX Shield 15초 데모 — 60초 --network=none 단발 진단, 0건 상태 라이브 하트비트, 샘플 공격 체인 체험 DEMO, R19 행 클릭 시 우측 공격 흐름 상세 (DFIR) 공격 체인 그래프, A4 1장 건강검진 리포트와 익명화 Diff 미리보기" width="100%"/>
 
-<sub>15초 데모(합성 DEMO 데이터 · 로컬 127.0.0.1 실행 화면): 단발 진단 실행 → 경보 0건 상태 라이브 하트비트(<code>외부 전송 0B</code>) → <code>[샘플 공격 체인 체험]</code> → <code>R19</code> 행 클릭 → DFIR Inspector 공격 체인 그래프 → A4 1장 건강검진 리포트</sub>
+<sub>15초 데모(합성 DEMO 데이터 · 로컬 127.0.0.1 실행 화면): 단발 진단 실행 → 경보 0건 상태 라이브 하트비트(<code>외부 전송 0B</code>) → <code>[샘플 공격 체인 체험]</code> → <code>R19</code> 행 클릭 → 공격 흐름 상세 (DFIR) 공격 체인 그래프 → A4 1장 건강검진 리포트</sub>
 
 [![CI](https://img.shields.io/github/actions/workflow/status/simadeit/artex-defense-suite/ci.yml?branch=main&style=flat-square&label=CI)](https://github.com/simadeit/artex-defense-suite/actions/workflows/ci.yml) [![Release](https://img.shields.io/github/v/release/simadeit/artex-defense-suite?style=flat-square&label=Release&color=0ea5e9)](https://github.com/simadeit/artex-defense-suite/releases/latest) ![Rust](https://img.shields.io/badge/Rust-Zero--Dep-f97316?style=flat-square&logo=rust&logoColor=white) ![Python](https://img.shields.io/badge/Python-3.10%2B-3776ab?style=flat-square&logo=python&logoColor=white) [![License](https://img.shields.io/badge/License-Apache--2.0-22c55e?style=flat-square)](LICENSE) ![Local](https://img.shields.io/badge/100%25%20Local-127.0.0.1-6366f1?style=flat-square) ![HITL](https://img.shields.io/badge/HITL-Enforced-ef4444?style=flat-square)
 
@@ -19,25 +19,37 @@
 > [!NOTE]
 > **원칙:** "AI는 AI로 맞선다" — 엔진과 일반 행위 룰은 오픈소스로 공개하고, 조직별 세부 임계치·실제 미끼 경로·내부 예외 목록은 비공개로 분리합니다.
 >
-> **상태:** 로컬 제품화 MVP `v0.3.0` (Apache-2.0 초안 — `[외부 변호사 최종 확인 필요]`, 외부 공개 전 법무·승인 게이트 대상)
+> **상태:** `v0.5.0` — 60초 `--network=none` 단발 진단 + 14일 로컬 Shadow Mode 대시보드 (Apache-2.0)
 
 ---
 
-> **`127.0.0.1 ONLY · READ-ONLY · ZERO OUTBOUND · HITL ENFORCED`**
+> **`127.0.0.1 ONLY · READ-ONLY · ZERO OUTBOUND · NO AUTO-BLOCK (HITL)`**
 > 95만 건 공개 로그 실측 `362 → 47,505 lps` · ATT&CK 탐지 `30.0% → 86.7%` · 평문 IP `0건` ([재현 벤치마크](./docs/BENCHMARKS.md) · [파일럿 법무 고지](./docs/PILOT_NOTICE.md))
 
-### 60초 `--network=none` 단발 로컬 진단 (복사-붙여넣기 3줄)
+### 60초 `--network=none` 단발 로컬 진단 (복사-붙여넣기)
+> 소요 시간: **첫 빌드 1~2분 / 진단 10초**. 네트워크가 완전히 차단된(`--network=none`) 읽기 전용 컨테이너에서 실행되며, `--rm`으로 종료 즉시 컨테이너가 자동 삭제됩니다.
+
 ```bash
+# 1) 저장소 받기
+git clone https://github.com/simadeit/artex-defense-suite.git && cd artex-defense-suite
+# 2) 이미지 빌드 (첫 빌드 1~2분)
 docker build -t artex-shield:local .
+# 3-a) 내장 샘플 로그로 즉시 1줄 체험 (어제자 로그가 없어도 바로 실행 가능)
+mkdir -p out && docker run --rm --network=none --read-only --cap-drop=ALL -v "$(pwd)/samples:/data/logs:ro" -v "$(pwd)/out:/data/out" artex-shield:local python3 -m artex_shield audit-once --input /data/logs/falco_events.jsonl --format auto --out-html /data/out/health-report.html --out-json /data/out/health-report.json
+```
+
+내 어제자 로그로 돌리려면 3-a 대신:
+```bash
 mkdir -p logs out && cp /path/to/your-yesterday.log ./logs/
 docker run --rm --network=none --read-only --cap-drop=ALL -v "$(pwd)/logs:/data/logs:ro" -v "$(pwd)/out:/data/out" artex-shield:local python3 -m artex_shield audit-once --input /data/logs --format auto --out-html /data/out/health-report.html --out-json /data/out/health-report.json
 ```
+- 결과: `./out/health-report.html` (A4 1장 건강검진 리포트) + `./out/health-report.json` (익명 집계)
 - **14일 Shadow Mode 대시보드:** `docker compose up -d` → `http://127.0.0.1:8787` (경보 0건이어도 `[샘플 공격 체인 체험]` 1-클릭 지원 · [Docker Quickstart](./docs/QUICKSTART_DOCKER.md))
-- **완전 철수 (흔적 0 삭제):** `docker compose down -v`
+- **완전 철수 (흔적 0 삭제):** 단발 진단은 `docker run --rm`이라 종료 즉시 자동 삭제(`rm -rf ./out`로 결과 파일 삭제) · 상시 섀도는 `docker compose down -v`
 
 ### 신뢰 배지 · 첫 5분 온보딩 화면
 
-<img src="docs/assets/dashboard-trust-badge.png" alt="ARTEX Shield 대시보드 — 상단 127.0.0.1 ONLY · READ-ONLY · ZERO OUTBOUND · HITL ENFORCED 배지, 라이브 하트비트(외부 전송 0B), DEMO MODE에서 R19·CORR-G04·log_gap 경보와 CTO 평문 1줄 번역" width="100%"/>
+<img src="docs/assets/dashboard-trust-badge.png" alt="ARTEX Shield 대시보드 — 상단 127.0.0.1 ONLY · READ-ONLY · ZERO OUTBOUND · NO AUTO-BLOCK (HITL) 배지, 라이브 하트비트(외부 전송 0B), DEMO MODE에서 R19·CORR-G04·log_gap 경보와 CTO 평문 1줄 번역" width="100%"/>
 
 <sub>DEMO 모드 화면(내장 합성 데이터): 상단 고정 신뢰 배지는 README 문구와 1:1로 같고, 경보 0건이어도 라이브 하트비트가 <code>정상 감시 중 · 외부 전송 0B</code>를 표시합니다. <code>[샘플 공격 체인 체험]</code>을 누르면 <code>R19</code>·<code>CORR-G04</code>·<code>log_gap</code>이 로드되고, 보안 코드마다 CTO 평문 1줄 번역과 확인 권장 사항이 함께 표시됩니다. 이 이미지는 상단(배지·DEMO 배너·탐지 경보 표)과 하단(평문 번역·권장 점검·완전 철수 안내)의 실제 캡처 2장을 이어 붙인 것입니다.</sub>
 
@@ -175,7 +187,7 @@ artex-defense-suite/
 ├── README.md · README.en.md        # 한국어 · 영문 안내
 ├── LICENSE · NOTICE                # Apache-2.0 및 출처·운영 경계 고지
 ├── SECURITY.md                     # 허용 사용 범위, 취약점 제보, 민감정보·로그 보관 원칙
-├── pyproject.toml                  # Python 패키지 정의 (v0.3.0, 런타임 의존성 0건)
+├── pyproject.toml                  # Python 패키지 정의 (v0.5.0, 런타임 의존성 0건)
 │
 ├── leakledger/                     # 📒 유출장부 — Python 레퍼런스 구현
 │   ├── cli.py                      #   add · list · check · export · guide · smallbiz · serve

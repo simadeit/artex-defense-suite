@@ -549,17 +549,38 @@ def run_audit_once(
             "diff_preview": [
                 {
                     "field": "IPv4 / 출발지 주소",
-                    "before_pattern": "<원본 IPv4 패턴: xxx.xxx.xxx.xxx>",
+                    "measured_count": int(privacy_counters.get("ipv4_patterns", 0)),
+                    "measured_status": (
+                        f"실측 감지 {int(privacy_counters.get('ipv4_patterns', 0)):,}건 · "
+                        "치환 형식 198.51.100.x · 평문 0건 PASS"
+                    ),
                     "after_output": "198.51.100.x (익명화 · 출력 미포함)",
                 },
                 {
                     "field": "호스트명 / 도메인",
-                    "before_pattern": "<원본 호스트·도메인: prod-web-01.internal>",
+                    "measured_count": int(privacy_counters.get("host_fields_masked", 0)),
+                    "measured_status": (
+                        f"실측 {int(privacy_counters.get('host_fields_masked', 0)):,}건 마스킹 제외 · HOST-01"
+                        if int(privacy_counters.get("host_fields_masked", 0)) > 0
+                        else "실측 감지 0건 · 미검출 PASS"
+                    ),
                     "after_output": "HOST-01 (익명화 · 출력 미포함)",
                 },
                 {
                     "field": "이메일 / 인증 토큰",
-                    "before_pattern": "<원본 이메일·Bearer·시크릿 키>",
+                    "measured_count": int(privacy_counters.get("email_patterns", 0))
+                    + int(privacy_counters.get("secret_or_token_patterns", 0)),
+                    "measured_status": (
+                        "실측 감지 "
+                        f"{int(privacy_counters.get('email_patterns', 0)) + int(privacy_counters.get('secret_or_token_patterns', 0)):,}건 · "
+                        + (
+                            "완전 제거 · 평문 0건 PASS"
+                            if int(privacy_counters.get("email_patterns", 0))
+                            + int(privacy_counters.get("secret_or_token_patterns", 0))
+                            > 0
+                            else "미검출 PASS"
+                        )
+                    ),
                     "after_output": "[REDACTED] (완전 제거)",
                 },
             ],
@@ -597,6 +618,8 @@ def render_health_report_html(report: dict[str, Any]) -> str:
     counts = anon["patterns_masked_or_excluded"]
     top_signals = report["top_signals"]
     checklist = report["checklist_3"]
+    norm_pct = (100.0 * m["parsed_events"] / m["total_lines"]) if m["total_lines"] else 100.0
+    norm_pct = min(norm_pct, 100.0)
 
     if m["high_or_critical_count"] == 0:
         signal_badge_html = '<span class="badge ok">14일/단발 주요 이상 없음 · HIGH/CRITICAL 0건</span>'
@@ -639,7 +662,7 @@ def render_health_report_html(report: dict[str, Any]) -> str:
         diff_rows.append(
             "<tr>"
             f'<td><strong>{e(row["field"])}</strong></td>'
-            f'<td class="mono muted">{e(row["before_pattern"])}</td>'
+            f'<td class="mono measured">{e(row.get("measured_status") or row.get("before_pattern") or "")}</td>'
             f'<td class="mono ok-txt">{e(row["after_output"])}</td>'
             "</tr>"
         )
@@ -680,7 +703,10 @@ body {{
   border-bottom:2px solid var(--line); padding-bottom:10px; margin-bottom:12px;
 }}
 h1 {{ margin:0 0 4px 0; font-size:18px; letter-spacing:-0.2px; }}
-.meta {{ font-size:11.5px; color:var(--sub); }}
+.meta {{ font-size:11.5px; color:var(--sub); white-space:nowrap; }}
+.header > div:first-child {{ flex:1 1 auto; min-width:0; }}
+.meta .nw {{ white-space:nowrap; }}
+.measured {{ font-weight:600; }}
 .stamp {{
   border:1px solid var(--ok); background:var(--ok-bg); color:var(--ok);
   padding:5px 9px; border-radius:5px; font-size:11px; font-weight:700; white-space:nowrap;
@@ -747,8 +773,9 @@ footer {{
     <div>
       <h1>ARTEX Shield Security Health Check</h1>
       <div class="meta mono">
-        대상: {e(report["target_label"])} · 분석 시각: {e(report["generated_at_kst"])} ·
-        감시 로그: {m["total_lines"]:,}줄 (정규화 {m["parsed_events"]:,}건) · 엔진: {e(report["engine_used"])}
+        <span class="nw">대상: {e(report["target_label"])}</span> ·
+        <span class="nw">분석 시각: {e(report["generated_at_kst"])}</span> ·
+        <span class="nw">감시 {m["total_lines"]:,}줄 (정규화 {norm_pct:.0f}%) · 엔진 {e(report["engine_used"])}</span>
       </div>
     </div>
     <div class="stamp mono">외부 전송 0B · 프로덕션 영향 0건 (READ-ONLY / OFFLINE)</div>
@@ -797,7 +824,7 @@ footer {{
     </div>
     <table class="tbl">
       <thead>
-        <tr><th>민감 항목</th><th>원본 패턴 (로컬 메모리에서만 처리)</th><th>최종 리포트/JSON 출력</th></tr>
+        <tr><th>민감 항목</th><th>이번 실행 실측 (원본은 로컬 메모리에서만 처리)</th><th>최종 리포트/JSON 출력</th></tr>
       </thead>
       <tbody>
         {diff_html}
@@ -807,7 +834,7 @@ footer {{
 
   <footer>
     <span>{e(report["legal_disclaimer"])}</span>
-    <span class="mono">ARTEX Defense Suite v{e(report["tool_version"])} · docker compose down -v (흔적 0 삭제)</span>
+    <span class="mono">ARTEX Defense Suite v{e(report["tool_version"])} · 단발 실행: docker run --rm (종료 즉시 자동 삭제) · 상시 섀도: docker compose down -v (흔적 0 삭제)</span>
   </footer>
 </main>
 </body>

@@ -3,7 +3,7 @@
 - 표준 라이브러리 http.server 기반 (외부 웹 프레임워크 0건, 외부 CDN/폰트/스크립트 0건).
 - 기본 127.0.0.1:8787 루프백 바인딩 (비루프백은 명시적 허용 또는 컨테이너 예외 시 경고와 함께만 허용).
 - CDO UX 설계 반영:
-  1. 상단 고정 바: 127.0.0.1 ONLY · READ-ONLY · ZERO OUTBOUND · HITL ENFORCED (README와 1:1 일치)
+  1. 상단 고정 바: 127.0.0.1 ONLY · READ-ONLY · ZERO OUTBOUND · NO AUTO-BLOCK (HITL) (README와 1:1 일치)
   2. 라이브 하트비트: 경보 0건이어도 '정상 감시 중 · 수신 이벤트 N건 · 외부 전송 0B' 펄스 표시
   3. 1-클릭 [샘플 공격 체인 체험] DEMO 토글 (내장 합성 R19 + CORR-G04 + log_gap, 1-클릭 실데이터 복귀)
   4. 보안 코드 -> CTO 평문 1줄 번역 + 하단 고정 '자동 차단 없음 · 확인 권장 사항'
@@ -47,7 +47,7 @@ from dashboard.server import (  # noqa: E402
 
 DEFAULT_DASHBOARD_PORT = 8787
 MAX_ALERTS_LIMIT = 500
-TRUST_BAR_BADGE = "127.0.0.1 ONLY · READ-ONLY · ZERO OUTBOUND · HITL ENFORCED"
+TRUST_BAR_BADGE = "127.0.0.1 ONLY · READ-ONLY · ZERO OUTBOUND · NO AUTO-BLOCK (HITL)"
 
 # 내장 합성 DEMO 공격 체인 (실제 IP·회사명 0건, RFC-safe 익명 표기만 사용)
 DEMO_SYNTHETIC_ALERTS: list[dict[str, Any]] = [
@@ -110,7 +110,7 @@ _TOP_TRUST_BAR_HTML = f"""
 </div>
 <div id="demo-mode-banner" style="display:none;background:#451a03;border-bottom:1px solid #f59e0b;color:#fde68a;padding:8px 20px;font-size:12.5px;align-items:center;justify-content:space-between;flex-wrap:wrap;gap:8px;">
   <span><strong>DEMO MODE</strong> — 내장 합성 공격 체인(<code>R19</code> 웹루트 스크립트 생성 + <code>CORR-G04</code> CloudTrail 교차 상관 + <code>log_gap</code>)을 체험 중입니다. 실제 운영 데이터가 아닙니다.</span>
-  <button id="demo-exit-btn" type="button" style="cursor:pointer;padding:3px 9px;border-radius:4px;border:1px solid #fcd34d;background:#78350f;color:#fef3c7;font-weight:700;font-size:12px;">실데이터로 복귀</button>
+  <button id="demo-exit-btn" type="button" style="cursor:pointer;padding:3px 9px;border-radius:4px;border:1px solid #fcd34d;background:#78350f;color:#fef3c7;font-weight:700;font-size:12px;">[실데이터로 복귀]</button>
 </div>
 """
 
@@ -155,18 +155,83 @@ _SHADOW_LIVE_WIDGET = """
 </section>
 <footer id="artex-undo-footer" style="margin:12px 24px 24px 24px;padding:10px 14px;border:1px solid #1f2937;background:#0b0f17;border-radius:6px;display:flex;justify-content:space-between;align-items:center;flex-wrap:wrap;gap:8px;font-size:12px;color:#94a3b8;">
   <span>완전 철수 (흔적 0 삭제): <code style="color:#f8fafc;background:#1e293b;padding:2px 6px;border-radius:4px;">docker compose down -v</code></span>
-  <span>127.0.0.1 ONLY · READ-ONLY · ZERO OUTBOUND · HITL ENFORCED</span>
+  <span>__TRUST_BAR_BADGE__</span>
 </footer>
 <script>
 (function(){
   var demoMode = false;
+  var savedMetrics = null;
+  var METRIC_IDS = ['c-evid','st-eps','st-last','c-rate','c-rows'];
+  function setTxt(id, v){ var el = document.getElementById(id); if(el) el.textContent = v; }
+  function applyDemoMetrics(){
+    if(demoMode){
+      if(!savedMetrics){
+        savedMetrics = {};
+        METRIC_IDS.forEach(function(id){ var el = document.getElementById(id); savedMetrics[id] = el ? el.textContent : '-'; });
+      }
+      setTxt('c-evid', '합성 DEMO');
+      setTxt('st-eps', '42.0 (DEMO)');
+      setTxt('st-last', '방금 전 (DEMO)');
+      setTxt('c-rate', '100% (3/3)');
+      setTxt('c-rows', '0행 (DEMO)');
+    } else if(savedMetrics){
+      METRIC_IDS.forEach(function(id){ setTxt(id, savedMetrics[id]); });
+      savedMetrics = null;
+    }
+  }
+  function decorateAlertRows(){
+    // 행 클릭 힌트('› 상세') + '근거' 칸 평문 1줄 우선 노출(원문 기술 체인은 보조 줄).
+    var headRow = document.querySelector('#alerts thead tr');
+    if(headRow && !headRow.querySelector('th.col-detail')){
+      var th = document.createElement('th');
+      th.className = 'col-detail';
+      th.textContent = '상세';
+      headRow.appendChild(th);
+    }
+    var byId = {};
+    (typeof ALERTS !== 'undefined' ? ALERTS : []).forEach(function(a, i){ byId[alertKeyOf(a, i)] = a; });
+    document.querySelectorAll('#alerts tbody tr').forEach(function(tr){
+      if(tr.classList.contains('empty-row')){
+        var ec = tr.querySelector('td');
+        if(ec) ec.colSpan = 8;
+        return;
+      }
+      var a = byId[tr.dataset.aid] || {};
+      var ev = tr.querySelector('td.col-ev');
+      if(ev && a.plain_ko && !ev.querySelector('.ev-plain')){
+        var raw = ev.textContent;
+        ev.textContent = '';
+        var p1 = document.createElement('span'); p1.className = 'ev-plain'; p1.textContent = a.plain_ko;
+        ev.appendChild(p1);
+        if(raw && raw !== a.plain_ko){
+          var p2 = document.createElement('span'); p2.className = 'ev-raw'; p2.textContent = '원문: ' + raw;
+          ev.appendChild(p2);
+        }
+      }
+      if(!tr.querySelector('td.col-detail')){
+        var td = document.createElement('td');
+        td.className = 'col-detail';
+        td.setAttribute('data-label', '상세');
+        var hint = document.createElement('span');
+        hint.className = 'row-detail-hint';
+        hint.textContent = '› 상세';
+        td.appendChild(hint);
+        tr.appendChild(td);
+      }
+    });
+  }
   function esc(s){return String(s==null?'':s).replace(/[&<>"']/g,function(c){return({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'})[c];});}
   function updateDemoChrome(){
     var banner = document.getElementById('demo-mode-banner');
     var btn = document.getElementById('demo-toggle-btn');
     var modeTag = document.getElementById('shadow-live-mode');
     if(banner) banner.style.display = demoMode ? 'flex' : 'none';
-    if(btn) btn.textContent = demoMode ? '[실데이터로 복귀]' : '[샘플 공격 체인 체험]';
+    if(btn){
+      // DEMO 중 복귀 버튼은 호박색 DEMO 배너 우측 1곳에만 둔다(중복 CTA 제거).
+      btn.style.display = demoMode ? 'none' : '';
+      btn.textContent = '[샘플 공격 체인 체험]';
+    }
+    applyDemoMetrics();
     if(modeTag) modeTag.textContent = demoMode ? 'DEMO' : 'LIVE';
   }
   async function refreshShadow(){
@@ -250,14 +315,14 @@ _SHADOW_LIVE_WIDGET = """
         ALERTS = [];
         document.getElementById('c-alerts').textContent = '-';
         setCritKpi(0);
-        renderFilters(); renderAlerts();
+        renderFilters(); renderAlerts(); decorateAlertRows();
         return;
       }
       if(emptyEl) emptyEl.hidden = true;
       ALERTS = alerts.map(function(a,i){return {a:a,i:i};}).sort(function(x,y){return rank(x.a)-rank(y.a)||x.i-y.i;}).map(function(x){return x.a;}).slice(0,MAX_ROWS);
       document.getElementById('c-alerts').textContent = String(alerts.length);
       setCritKpi(alerts.filter(function(a){return lvl(a)==='critical';}).length);
-      renderFilters(); renderAlerts();
+      renderFilters(); renderAlerts(); decorateAlertRows();
     }catch(_e){}
   }
   var tBtn = document.getElementById('demo-toggle-btn');
@@ -266,10 +331,21 @@ _SHADOW_LIVE_WIDGET = """
   if(eBtn){ eBtn.addEventListener('click', function(){ demoMode = false; updateDemoChrome(); refreshShadow(); refreshMainTable(); }); }
   updateDemoChrome();
   refreshShadow();
+  decorateAlertRows();
+  setTimeout(decorateAlertRows, 800);
   setInterval(refreshShadow, 5000);
 })();
 </script>
 """
+
+
+_ONBOARDING_STYLE = """<style>
+.row-detail-hint{display:inline-block;padding:1px 7px;border:1px solid #334155;border-radius:3px;color:#93c5fd;font-size:11px;white-space:nowrap}
+#alerts tbody tr[data-aid]{cursor:pointer}
+#alerts tbody tr[data-aid]:hover .row-detail-hint{border-color:#60a5fa;color:#dbeafe}
+.ev-plain{display:block;color:#e2e8f0}
+.ev-raw{display:block;margin-top:2px;color:#94a3b8;font-size:11px}
+</style>"""
 
 
 def build_shadow_dashboard_html() -> str:
@@ -278,10 +354,17 @@ def build_shadow_dashboard_html() -> str:
         html_out = html_out.replace("<body>", "<body>\n" + _TOP_TRUST_BAR_HTML, 1)
     else:
         html_out = _TOP_TRUST_BAR_HTML + html_out
+    widget = _SHADOW_LIVE_WIDGET.replace("__TRUST_BAR_BADGE__", TRUST_BAR_BADGE)
     if "</body>" in html_out:
-        html_out = html_out.replace("</body>", _SHADOW_LIVE_WIDGET + "\n</body>", 1)
+        html_out = html_out.replace("</body>", widget + "\n</body>", 1)
     else:
-        html_out = html_out + _SHADOW_LIVE_WIDGET
+        html_out = html_out + widget
+    # 온보딩 평문화: 타이틀 옆 중복 회색 알약 제거 + 'DFIR Inspector' → '공격 흐름 상세 (DFIR)'
+    html_out = html_out.replace('<span class="pill">127.0.0.1 · READ-ONLY · HITL ENFORCED</span>', '', 1)
+    html_out = html_out.replace('경보 행 클릭 → 우측 DFIR Inspector', '경보 행 클릭(› 상세) → 우측 공격 흐름 상세 (DFIR)')
+    html_out = html_out.replace('DFIR Inspector', '공격 흐름 상세 (DFIR)')
+    html_out = html_out.replace('상세 Inspector 열기', '공격 흐름 상세 열기')
+    html_out = html_out.replace('</head>', _ONBOARDING_STYLE + '\n</head>', 1)
     return html_out
 
 
@@ -583,6 +666,7 @@ def make_shadow_dashboard_server(
                             "evidence_summary": mask_sensitive_text(str(a.get("evidence_summary") or "")),
                             "correlated_rules": list(a.get("correlated_rules") or []),
                             "requires_hitl": True,
+                            "plain_ko": translate_rule(str(a.get("rule_id") or "UNKNOWN"))["ko"],
                         }
                         for idx, a in enumerate(live_alerts[-MAX_ALERTS_LIMIT:])
                     ]
