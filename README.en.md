@@ -541,22 +541,22 @@ Please read the allowed-use scope in [SECURITY.md](SECURITY.md) before contribut
 
 ### Safety & legal boundaries
 
-- All legal reporting checklists and license drafts carry `[외부 변호사 최종 확인 필요]` (external legal counsel review required).
+- **General legal notice:** This software is distributed under the Apache License 2.0 (AS-IS). Statutory reporting and notification deadline checklists are technical reference tools only. This document and these tools are general notices for informational purposes and are not individual legal advice; each organization is encouraged to run its own legal and security review before applying them.
 - Neither `smallbiz_qa.py` nor `damage_estimator.py` calculates regulatory fines or monetary damages. Outputs are not legal advice.
 - Layer-1 deception strictly performs detection, alerting, and 4KB-truncated metadata-only JSONL logging (no hack-back, no tarpit, no interactive command emulation).
 - **Limits of results:** Results are estimates, may contain parsing errors and false positives/negatives, are not official evidence for litigation, dispute mediation, or regulatory reporting, and are not legal or loss-adjusting advice. This tool does not determine statutory reporting obligations. If translations differ, the English `LICENSE` controls.
-- **Deception logs:** In Layer-1 deception logs and the deception server access log, the source IP (`src_ip`) is anonymized by default as a salted SHA-256 short hash (`anon:<16hex>`) using a per-process ephemeral salt. Recording the raw IP is allowed only when the operator explicitly opts in (`deception --record-raw-src-ip` or `ARTEX_DECEPTION_RECORD_RAW_SRC_IP=1`). Raw request bodies are not stored; only the length (capped at 4KB) and SHA-256 hash metadata are recorded, and sensitive query parameters are masked. See `SECURITY.md` for log retention/destruction (Personal Information Protection Act Art. 21) and the legal basis for disclosure to investigative authorities or KISA. `[외부 변호사 최종 확인 필요]`
+- **Deception logs:** In Layer-1 deception logs and the deception server access log, the source IP (`src_ip`) is anonymized by default as a salted SHA-256 short hash (`anon:<16hex>`) using a per-process ephemeral salt. Recording the raw IP is allowed only when the operator explicitly opts in (`deception --record-raw-src-ip` or `ARTEX_DECEPTION_RECORD_RAW_SRC_IP=1`). Raw request bodies are not stored; only the length (capped at 4KB) and SHA-256 hash metadata are recorded, and sensitive query parameters are masked. See `SECURITY.md` for log retention/destruction (Personal Information Protection Act Art. 21) and the legal basis for disclosure to investigative authorities or KISA.
 
 ### Open source operating boundary notice
 
 - This repository distributes open source code that users run locally or in their own environment. The project distributor does not collect or receive users' logs, IP addresses, or personal information, and the tools do not send data externally.
-- Compliance with personal information processing, log retention periods, and reporting or disclosure obligations toward investigative authorities or KISA in real operations is the responsibility of the final operator (the party that installs and runs the tools). These tools are not legal advice and do not automatically determine statutory reporting obligations. `[외부 변호사 최종 확인 필요]`
+- Compliance with personal information processing, log retention periods, and reporting or disclosure obligations toward investigative authorities or KISA in real operations is the responsibility of the final operator (the party that installs and runs the tools). These tools are not legal advice and do not automatically determine statutory reporting obligations. Each organization is encouraged to run its own legal review before applying them.
 
 ---
 
 ## License
 
-Prepared under the [Apache License 2.0](LICENSE) (draft). `[외부 변호사 최종 확인 필요]`
+This project is distributed under the [Apache License 2.0](LICENSE).
 
 See [NOTICE](NOTICE) for attribution, references, and the operating boundary.
 

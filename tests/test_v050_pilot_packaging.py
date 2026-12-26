@@ -183,7 +183,10 @@ def test_pilot_docs_and_readme_invariants():
     assert 'Zenodo' in bench
     assert 'wodybody' not in bench.lower()
 
-    assert notice.count('[외부 변호사 최종 확인 필요]') >= 4
+    # 2026-12-26 내부 법무 재검토(조건부 통과) 반영: 차단 표식 대신 상시 일반 면책 문구로 전환
+    assert '[외부 변호사 최종 확인 필요]' not in notice
+    assert '정보 제공 목적의 일반 고지이며 개별 법률 자문이 아닙니다' in notice
+    assert '자체 법무' in notice
     assert '제48조의3' in notice and '24시간' in notice
     assert '제34조' in notice and '72시간' in notice
     assert '즉시 파기' in notice
