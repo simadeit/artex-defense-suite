@@ -143,3 +143,150 @@ jobs:
           "$bin" --data "$data" export --format csv --out "$RUNNER_TEMP/ll/export.csv"
           test -s "$RUNNER_TEMP/ll/export.csv"
           if ls "$RUNNER_TEMP"/ll/.*.tmp-* >/dev/null 2>&1; then echo "임시 파일 잔존"; exit 1; fi
+
+  # Docker 실기동 검증: 실제 Docker 엔진에서 이미지 빌드 → 60초 에어갭 단발 진단 → Compose 섀도 대시보드 → 완전 철수
+  docker-smoke:
+    name: docker-smoke
+    runs-on: ubuntu-latest
+    timeout-minutes: 25
+    steps:
+      - uses: actions/checkout@v7
+
+      - name: Docker engine info
+        run: |
+          docker version
+          docker compose version
+
+      - name: Build image
+        run: docker build -t artex-shield:smoke .
+
+      - name: "Scenario A: 60s air-gapped one-shot audit (README copy-paste commands)"
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/scenario-a"
+          mkdir -p "$work"
+          cp -r samples "$work/samples"
+          cd "$work"
+          # README.md 3-a 복붙 명령어와 동일 (이미지 태그만 smoke)
+          mkdir -p out && chmod 0777 out && docker run --rm --network=none --read-only --cap-drop=ALL -v "$(pwd)/samples:/data/logs:ro" -v "$(pwd)/out:/data/out" artex-shield:smoke python3 -m artex_shield audit-once --input /data/logs/falco_events.jsonl --format auto --out-html /data/out/health-report.html --out-json /data/out/health-report.json
+          test -s out/health-report.html
+          test -s out/health-report.json
+          python3 - <<'PY'
+          import json, re, pathlib
+          html = pathlib.Path("out/health-report.html").read_text(encoding="utf-8")
+          doc = json.loads(pathlib.Path("out/health-report.json").read_text(encoding="utf-8"))
+          assert ("NO AUTO-BLOCK" in html) or ("외부 전송" in html) or ("자동 차단 OFF" in html), "신뢰 문구 누락"
+          urls = re.findall(r"""(?:src|href)\s*=\s*['"]https?://|@import\s+url\(\s*['"]?https?://|url\(\s*['"]?https?://""", html, flags=re.I)
+          assert not urls, f"외부 CDN/리소스 URL 발견: {urls}"
+          assert doc.get("outbound_bytes") == 0, doc.get("outbound_bytes")
+          assert doc.get("auto_action_disabled") is True
+          assert doc["metrics"]["parsed_events"] > 0
+          print("Scenario A README command OK:", doc["metrics"])
+          PY
+          # 음성 대조: 출력 폴더 권한을 열지 않으면 uid 10001이 쓸 수 없어야 함(README chmod 안내의 근거 기록)
+          mkdir -p out-noperm && chmod 0755 out-noperm
+          if docker run --rm --network=none --read-only --cap-drop=ALL -v "$(pwd)/samples:/data/logs:ro" -v "$(pwd)/out-noperm:/data/out" artex-shield:smoke python3 -m artex_shield audit-once --input /data/logs/falco_events.jsonl --out-dir /data/out 2>/dev/null; then
+            echo "::notice::out 권한 0755에서도 쓰기 성공(호스트 권한 정책 차이)"
+          else
+            echo "확인: chmod 없는 0755 출력 폴더는 uid 10001 쓰기 불가 → README의 chmod 0777 필요"
+          fi
+
+      - name: "Scenario A-hardened: --security-opt no-new-privileges + --tmpfs /tmp"
+        shell: bash
+        run: |
+          set -euo pipefail
+          work="$RUNNER_TEMP/scenario-a2"
+          mkdir -p "$work/out"
+          chmod 0777 "$work/out"
+          docker run --rm --network=none --read-only --cap-drop=ALL \
+            --security-opt no-new-privileges:true \
+            --tmpfs /tmp:rw,noexec,nosuid,size=64m \
+            -v "$PWD/samples:/data/logs:ro" \
+            -v "$work/out:/data/out" \
+            artex-shield:smoke python3 -m artex_shield audit-once \
+              --input /data/logs/falco_events.jsonl --format auto \
+              --out-html /data/out/health-report.html --out-json /data/out/health-report.json
+          test -s "$work/out/health-report.html"
+          test -s "$work/out/health-report.json"
+          grep -Eq "외부 전송|NO AUTO-BLOCK|자동 차단 OFF" "$work/out/health-report.html"
+          if grep -Eiq "(src|href)[[:space:]]*=[[:space:]]*['\"]https?://" "$work/out/health-report.html"; then
+            echo "외부 리소스 URL 발견"; exit 1
+          fi
+          left="$(docker ps -aq --filter ancestor=artex-shield:smoke | wc -l)"
+          echo "단발 실행 후 잔여 컨테이너: $left"
+          test "$left" -eq 0
+
+      - name: "Scenario B: Docker Compose shadow mode + live dashboard on 127.0.0.1:8787"
+        shell: bash
+        run: |
+          set -euo pipefail
+          mkdir -p logs state
+          cp samples/falco_events.jsonl logs/
+          docker compose up -d --build
+          ok=0
+          for i in $(seq 1 60); do
+            if curl -fsS -o /dev/null http://127.0.0.1:8787/api/health; then ok=1; break; fi
+            sleep 2
+          done
+          docker compose ps -a
+          test "$ok" -eq 1
+          root_code="$(curl -s -o "$RUNNER_TEMP/root.html" -w '%{http_code}' http://127.0.0.1:8787/)"
+          health_code="$(curl -s -o "$RUNNER_TEMP/health.json" -w '%{http_code}' http://127.0.0.1:8787/api/health)"
+          summary_code="$(curl -s -o "$RUNNER_TEMP/summary.json" -w '%{http_code}' http://127.0.0.1:8787/api/summary)"
+          echo "GET / -> $root_code, /api/health -> $health_code, /api/summary -> $summary_code"
+          test "$root_code" = "200"
+          test "$health_code" = "200"
+          test "$summary_code" = "200"
+          grep -q "NO AUTO-BLOCK (HITL)" "$RUNNER_TEMP/root.html"
+          grep -q "NO AUTO-BLOCK (HITL)" "$RUNNER_TEMP/health.json"
+          cat "$RUNNER_TEMP/health.json"; echo
+          # 호스트 공개 포트는 127.0.0.1 전용
+          docker compose ps --format '{{.Service}} {{.Ports}}'
+          if docker compose ps --format '{{.Ports}}' | grep -E "0\.0\.0\.0:8787|\[::\]:8787"; then
+            echo "호스트 포트가 루프백 외부에 공개됨"; exit 1
+          fi
+          # 대시보드 컨테이너는 internal 네트워크에만 연결 + 외부 경로 없음
+          dash="$(docker compose ps -q artex-shadow-dashboard)"
+          nets="$(docker inspect "$dash" --format '{{range $k, $v := .NetworkSettings.Networks}}{{$k}} {{end}}')"
+          echo "dashboard networks: $nets"
+          test "$nets" = "artex-shadow-mode_shadow-internal "
+          if docker exec "$dash" python3 -c "import socket; socket.create_connection(('1.1.1.1', 443), 3)"; then
+            echo "대시보드 컨테이너에서 외부 연결 가능"; exit 1
+          else
+            echo "대시보드 컨테이너 외부 연결 차단 확인"
+          fi
+          for svc in artex-shadow-dashboard artex-shadow-loopback; do
+            cid="$(docker compose ps -q "$svc")"
+            docker inspect "$cid" --format "$svc user={{.Config.User}} readonly={{.HostConfig.ReadonlyRootfs}} caps={{json .HostConfig.CapDrop}} sec={{json .HostConfig.SecurityOpt}}"
+            test "$(docker inspect "$cid" --format '{{.Config.User}}')" = "10001:10001"
+            test "$(docker inspect "$cid" --format '{{.HostConfig.ReadonlyRootfs}}')" = "true"
+          done
+          # DEMO 시나리오 API (경보 0건 온보딩 경로)
+          curl -fsS "http://127.0.0.1:8787/api/demo/scenario" | grep -q "NO AUTO-BLOCK (HITL)"
+
+      - name: "Scenario B: teardown with docker compose down -v and zero residue"
+        shell: bash
+        run: |
+          set -euo pipefail
+          docker compose down -v
+          containers="$(docker ps -aq --filter label=com.docker.compose.project=artex-shadow-mode | wc -l)"
+          volumes="$(docker volume ls -q --filter label=com.docker.compose.project=artex-shadow-mode | wc -l)"
+          networks="$(docker network ls -q --filter label=com.docker.compose.project=artex-shadow-mode | wc -l)"
+          echo "잔여 컨테이너=$containers 볼륨=$volumes 네트워크=$networks"
+          test "$containers" -eq 0
+          test "$volumes" -eq 0
+          test "$networks" -eq 0
+          if curl -fsS -o /dev/null --max-time 3 http://127.0.0.1:8787/api/health; then
+            echo "철수 후에도 8787 응답"; exit 1
+          fi
+
+      - name: Dump Docker logs on failure
+        if: failure()
+        shell: bash
+        run: |
+          docker compose ps -a || true
+          docker compose logs --no-color || true
+          for c in $(docker ps -aq); do echo "== $c"; docker logs "$c" || true; done
+          docker network ls || true
+          docker volume ls || true

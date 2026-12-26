@@ -35,14 +35,15 @@ git clone https://github.com/simadeit/artex-defense-suite.git && cd artex-defens
 # 2) 이미지 빌드 (첫 빌드 1~2분)
 docker build -t artex-shield:local .
 # 3-a) 내장 샘플 로그로 즉시 1줄 체험 (어제자 로그가 없어도 바로 실행 가능)
-mkdir -p out && docker run --rm --network=none --read-only --cap-drop=ALL -v "$(pwd)/samples:/data/logs:ro" -v "$(pwd)/out:/data/out" artex-shield:local python3 -m artex_shield audit-once --input /data/logs/falco_events.jsonl --format auto --out-html /data/out/health-report.html --out-json /data/out/health-report.json
+mkdir -p out && chmod 0777 out && docker run --rm --network=none --read-only --cap-drop=ALL -v "$(pwd)/samples:/data/logs:ro" -v "$(pwd)/out:/data/out" artex-shield:local python3 -m artex_shield audit-once --input /data/logs/falco_events.jsonl --format auto --out-html /data/out/health-report.html --out-json /data/out/health-report.json
 ```
 
 내 어제자 로그로 돌리려면 3-a 대신:
 ```bash
-mkdir -p logs out && cp /path/to/your-yesterday.log ./logs/
+mkdir -p logs out && chmod 0777 out && cp /path/to/your-yesterday.log ./logs/
 docker run --rm --network=none --read-only --cap-drop=ALL -v "$(pwd)/logs:/data/logs:ro" -v "$(pwd)/out:/data/out" artex-shield:local python3 -m artex_shield audit-once --input /data/logs --format auto --out-html /data/out/health-report.html --out-json /data/out/health-report.json
 ```
+- `chmod 0777 out`: 컨테이너가 비루트 사용자(uid `10001`)로 실행되므로, Linux 호스트에서 결과 폴더에 쓸 수 있도록 출력 폴더에만 쓰기 권한을 엽니다(입력 로그는 `:ro` 읽기 전용 유지). macOS/Windows Docker Desktop에서는 없어도 동작하지만 그대로 두어도 안전합니다.
 - 결과: `./out/health-report.html` (A4 1장 건강검진 리포트) + `./out/health-report.json` (익명 집계)
 - **14일 Shadow Mode 대시보드:** `docker compose up -d` → `http://127.0.0.1:8787` (경보 0건이어도 `[샘플 공격 체인 체험]` 1-클릭 지원 · [Docker Quickstart](./docs/QUICKSTART_DOCKER.md))
 - **완전 철수 (흔적 0 삭제):** 단발 진단은 `docker run --rm`이라 종료 즉시 자동 삭제(`rm -rf ./out`로 결과 파일 삭제) · 상시 섀도는 `docker compose down -v`

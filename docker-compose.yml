@@ -6,7 +6,9 @@
 # Security invariants:
 #   - Non-root (10001:10001), read-only rootfs, cap_drop ALL, no-new-privileges
 #   - Host port bound strictly to 127.0.0.1:8787 (never 0.0.0.0 on host)
-#   - Offline internal network by default (AI Triage OFF unless explicitly opted in)
+#   - Dashboard stays on the offline internal network (AI Triage OFF unless explicitly opted in)
+#   - Docker does not publish host ports for containers on an internal network, so a
+#     hardened loopback relay (same image, blind TCP forwarding only) publishes 127.0.0.1:8787
 #   - Auto-blocking is permanently disabled (HITL approval required)
 name: artex-shadow-mode
 
@@ -33,12 +35,31 @@ services:
     environment:
       ARTEX_ALLOW_CONTAINER_BIND: "1"
       ARTEX_TRIAGE_PROVIDER: "offline"
-    ports:
-      - "127.0.0.1:8787:8787"
     volumes:
       - ./logs:/data/logs:ro
       - ./state:/data/state
     command: ["python3", "-m", "artex_shield", "dashboard", "--host", "0.0.0.0", "--port", "8787", "--alerts", "/data/state/alerts.jsonl", "--state-file", "/data/state/state.json", "--triage", "/data/state/triage.json"]
+    restart: unless-stopped
+
+  # Host 127.0.0.1:8787 -> dashboard (internal network). Blind TCP relay, no payload handling.
+  artex-shadow-loopback:
+    <<: *shadow-hardened
+    depends_on:
+      - artex-shadow-dashboard
+    environment:
+      ARTEX_RELAY_UPSTREAM_HOST: "artex-shadow-dashboard"
+    ports:
+      - "127.0.0.1:8787:8787"
+    networks:
+      - shadow-internal
+      - shadow-loopback
+    command: ["python3", "-m", "artex_shield.loopback_proxy"]
+    healthcheck:
+      test: ["CMD", "python3", "-c", "import urllib.request; urllib.request.urlopen('http://127.0.0.1:8787/api/health', timeout=3)"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
     restart: unless-stopped
 
   artex-shadow-triage:
@@ -53,3 +74,6 @@ services:
 networks:
   shadow-internal:
     internal: true
+  # Only the relay joins this bridge; it exists solely so Docker can publish 127.0.0.1:8787.
+  shadow-loopback:
+    driver: bridge
