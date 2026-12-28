@@ -170,6 +170,11 @@ RULE_PLAIN_TRANSLATIONS: dict[str, dict[str, str]] = {
         "en": "Web exploit (SQLi/JNDI/LFI/response spike)",
         "check": "해당 URI 엔드포인트 파라미터 검증 및 응답 본문 이상 유출 여부 점검",
     },
+    "R27": {
+        "ko": "클라우드 자원 퍼블릭 노출 변경(보안그룹 전체 개방·버킷 공개·스냅샷 공유) 의심",
+        "en": "Cloud public exposure change",
+        "check": "노출된 자원 범위와 변경 승인 티켓 유무 확인, 필요 시 노출 원복 검토(운영자 승인 후)",
+    },
     "CORR-G04": {
         "ko": "클라우드 권한 상승 후 비밀 조회·원격 실행으로 이어진 복합 체인 의심",
         "en": "Correlated cloud escalation & secret/exec chain",

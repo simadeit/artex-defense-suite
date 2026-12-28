@@ -290,7 +290,90 @@ _IAM_POLICY_WRITE_ACTIONS = {
     "AttachRolePolicy",
     "AttachGroupPolicy",
 }
+_PUBLIC_EXPOSURE_ACTIONS = {
+    "AuthorizeSecurityGroupIngress",
+    "PutBucketPolicy",
+    "PutBucketAcl",
+    "ModifySnapshotAttribute",
+    "ModifyImageAttribute",
+}
 _AWS_ACCT_ARN_RE = re.compile(r"arn:aws[a-z-]*:iam::(\d{12}):")
+
+
+def _walk_values(obj: Any, key: str) -> list[Any]:
+    """중첩 dict/list에서 특정 키의 값들을 모은다."""
+    out: list[Any] = []
+    if isinstance(obj, dict):
+        for k, v in obj.items():
+            if k == key:
+                out.append(v)
+            out.extend(_walk_values(v, key))
+    elif isinstance(obj, list):
+        for v in obj:
+            out.extend(_walk_values(v, key))
+    return out
+
+
+def _is_cloudtrail_public_exposure(rec: dict[str, Any], short: str) -> bool:
+    """퍼블릭 노출 변경인지 요청 파라미터 구조까지 확인한다.
+
+    문자열 부분일치로 판단하면 설명(description) 필드나 Deny 정책 같은
+    정상 변경까지 탐지하므로, 필드 단위로만 본다.
+    """
+    if short not in _PUBLIC_EXPOSURE_ACTIONS:
+        return False
+    params = rec.get("requestParameters")
+    if not isinstance(params, dict):
+        return False
+    if short == "AuthorizeSecurityGroupIngress":
+        cidrs = [str(v) for v in _walk_values(params, "cidrIp")]
+        cidrs += [str(v) for v in _walk_values(params, "cidrIpv6")]
+        return "0.0.0.0/0" in cidrs or "::/0" in cidrs
+    if short == "PutBucketPolicy":
+        policy = params.get("bucketPolicy")
+        if isinstance(policy, str):
+            try:
+                policy = json.loads(policy)
+            except json.JSONDecodeError:
+                return False
+        if not isinstance(policy, dict):
+            return False
+        stmts = policy.get("Statement")
+        if isinstance(stmts, dict):
+            stmts = [stmts]
+        if not isinstance(stmts, list):
+            return False
+        for st in stmts:
+            if not isinstance(st, dict):
+                continue
+            # Deny 정책이나 조건부 허용(SourceOrg/VPCE 등)은 퍼블릭 노출이 아니다
+            if str(st.get("Effect", "")).lower() != "allow" or st.get("Condition"):
+                continue
+            principal = st.get("Principal")
+            if principal == "*":
+                return True
+            if isinstance(principal, dict):
+                aws_p = principal.get("AWS")
+                vals = aws_p if isinstance(aws_p, list) else ([aws_p] if aws_p else [])
+                if "*" in [str(v) for v in vals]:
+                    return True
+        return False
+    if short == "PutBucketAcl":
+        uris = [str(v) for v in _walk_values(params, "uri")]
+        return any(
+            u.endswith("groups/global/AllUsers")
+            or u.endswith("groups/global/AuthenticatedUsers")
+            for u in uris
+        )
+    # ModifySnapshotAttribute / ModifyImageAttribute: 'add' 쪽 공개 그룹만 본다
+    # ('remove' 쪽 'all'은 공개 공유 해제로 정상 하드닝이다)
+    for perm_key in ("createVolumePermission", "launchPermission"):
+        perm = params.get(perm_key)
+        if isinstance(perm, dict):
+            add = perm.get("add")
+            if add is not None and "all" in [str(v) for v in _walk_values(add, "group")]:
+                return True
+    return False
 
 
 def _is_cloudtrail_console_login_failure(rec: dict[str, Any], short: str) -> bool:
@@ -499,6 +582,8 @@ def normalize_cloudtrail(text: str, opts: NormalizeOptions | None = None) -> Nor
         elif _is_cloudtrail_admin_policy_escalation(rec, short) or _is_cloudtrail_external_trust_role(rec, short):
             etype = "privilege_change"
             priv_tier = "admin"
+        elif not rec.get("errorCode") and _is_cloudtrail_public_exposure(rec, short):
+            etype = "cloud_public_exposure"
         elif short in IDENTITY_CREATE_ACTIONS or short.startswith(("List", "Describe", "Get", "BatchGet")):
             etype = "cloud_api"
         else:

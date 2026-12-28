@@ -1,0 +1,29 @@
+title: ARTEX-R27 Cloud Public Exposure Change
+id: R27
+status: experimental
+description: 보안그룹 전체 개방(0.0.0.0/0·::/0), 버킷 퍼블릭 정책·ACL, 스냅샷·이미지 공개 공유 등 클라우드 자원을 인터넷에 노출하는 변경 단건 탐지. 파라미터에서 퍼블릭 범위가 확인된 경우에만 정규화 단계에서 분류된다.
+author: ARTEX-Shield Open Source Defense Project
+date: 2026-12-29
+level: high
+requires_hitl: true
+logsource:
+  category: cloud_audit
+  product: cloud
+detection:
+  selection:
+    event_type: "cloud_public_exposure"
+    action_name:
+      - "AuthorizeSecurityGroupIngress"
+      - "PutBucketPolicy"
+      - "PutBucketAcl"
+      - "ModifySnapshotAttribute"
+      - "ModifyImageAttribute"
+  condition: selection
+tags:
+  - attack.defense_evasion
+  - attack.exfiltration
+falsepositives:
+  - 승인된 공개 웹 서비스 배포(최소 2주 섀도 모드 검증 후 config 예외 적용 필요)
+x_artex_standards:
+  owasp_agentic:
+    - ASI03
