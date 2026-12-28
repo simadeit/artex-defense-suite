@@ -123,7 +123,7 @@ def test_correlation_labels_match_emitted_rules_1_to_1():
 def test_all_sigma_rules_load_and_validate_standards_metadata():
     rules_dir = ROOT / "artex-shield" / "rules" / "sigma"
     rules = load_sigma_rules(rules_dir)
-    assert len(rules) == 24
+    assert len(rules) == 25
 
     # Zero-Dep subset parser도 모든 YAML을 동일하게 파싱하는지 확인
     checked_with_meta = 0
@@ -137,7 +137,7 @@ def test_all_sigma_rules_load_and_validate_standards_metadata():
             errs = validate_standards_metadata(meta, rule_id=rid)
             assert errs == [], f"{yml_path.name}: {errs}"
 
-    assert checked_with_meta == 20
+    assert checked_with_meta == 21
 
     # 내장 신호 매핑도 스키마 통과
     for sig_id, meta in BUILTIN_SIGNAL_STANDARDS.items():

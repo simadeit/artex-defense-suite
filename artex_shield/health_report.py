@@ -170,6 +170,11 @@ RULE_PLAIN_TRANSLATIONS: dict[str, dict[str, str]] = {
         "en": "Web exploit (SQLi/JNDI/LFI/response spike)",
         "check": "해당 URI 엔드포인트 파라미터 검증 및 응답 본문 이상 유출 여부 점검",
     },
+    "R28": {
+        "ko": "클라우드 감사 로그 중단·삭제(CloudTrail·Flow Logs) 의심",
+        "en": "Cloud audit log stopped or deleted",
+        "check": "감사 로그 중단 구간과 중단 주체 확인, 로그 무결성·보존 사본 점검",
+    },
     "CORR-G04": {
         "ko": "클라우드 권한 상승 후 비밀 조회·원격 실행으로 이어진 복합 체인 의심",
         "en": "Correlated cloud escalation & secret/exec chain",

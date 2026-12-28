@@ -1,0 +1,26 @@
+title: ARTEX-R28 Cloud Audit Log Stop or Delete
+id: R28
+status: experimental
+description: CloudTrail 로깅 중단·트레일 삭제, VPC Flow Logs 삭제 등 감사 로그를 중단·삭제하는 흔적 제거 행위 단건 탐지.
+author: ARTEX-Shield Open Source Defense Project
+date: 2026-12-29
+level: high
+requires_hitl: true
+logsource:
+  category: cloud_audit
+  product: cloud
+detection:
+  selection:
+    event_type: "cloud_audit_log_tamper"
+    action_name:
+      - "StopLogging"
+      - "DeleteTrail"
+      - "DeleteFlowLogs"
+  condition: selection
+tags:
+  - attack.defense_evasion
+falsepositives:
+  - 승인된 계정 해지·로그 보존 정책 변경 작업(최소 2주 섀도 모드 검증 후 config 예외 적용 필요)
+x_artex_standards:
+  owasp_agentic:
+    - ASI03
