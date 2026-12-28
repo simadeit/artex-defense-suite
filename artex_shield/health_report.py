@@ -170,6 +170,11 @@ RULE_PLAIN_TRANSLATIONS: dict[str, dict[str, str]] = {
         "en": "Web exploit (SQLi/JNDI/LFI/response spike)",
         "check": "해당 URI 엔드포인트 파라미터 검증 및 응답 본문 이상 유출 여부 점검",
     },
+    "R26": {
+        "ko": "클라우드 방어 도구(GuardDuty·Config·SecurityHub·WAF) 비활성화·삭제 의심",
+        "en": "Cloud defense tool disabled or deleted",
+        "check": "방어 도구 상태와 비활성화 주체 IAM 세션의 승인 여부 즉시 확인",
+    },
     "CORR-G04": {
         "ko": "클라우드 권한 상승 후 비밀 조회·원격 실행으로 이어진 복합 체인 의심",
         "en": "Correlated cloud escalation & secret/exec chain",

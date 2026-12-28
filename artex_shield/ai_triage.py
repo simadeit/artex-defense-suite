@@ -188,6 +188,15 @@ RULE_PLAYBOOKS: dict[str, dict[str, Any]] = {
             "개인정보 포함 테이블 접근이 의심되면 유출장부(LeakLedger) 산정 및 신고 기한 검토([법무 확인 필요])",
         ],
     },
+    "R26": {
+        "name": "클라우드 방어 도구 무력화",
+        "meaning": "GuardDuty·Config·SecurityHub·WAF 등 방어 도구가 비활성화·삭제되어 탐지 회피 단계가 의심됩니다.",
+        "actions": [
+            "방어 도구 현재 상태와 비활성화 주체 IAM 세션의 승인 이력 즉시 대조",
+            "미승인 변경이면 도구 재활성화와 해당 자격증명 비활성화 검토(사용자 승인 필수)",
+            "무력화 전후 구간 CloudTrail 쓰기 API 전수 보존",
+        ],
+    },
 }
 
 

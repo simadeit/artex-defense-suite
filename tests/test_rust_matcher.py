@@ -186,7 +186,7 @@ def test_parity_e2e_demo_events(tmp_path: Path) -> None:
     assert len(events) == 18
     py_alerts, rs = _assert_parity(events, tmp_path)
     assert set(rs["detected_rule_ids"]) == {"R03", "R06", "R16", "CORR-R16", "R17", "R18", "R19", "R20", "R21"}
-    assert rs["rules_loaded"] == 24
+    assert rs["rules_loaded"] == 25
     assert rs["all_high_alerts_require_hitl"] is True
 
 

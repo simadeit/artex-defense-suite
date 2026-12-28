@@ -290,6 +290,16 @@ _IAM_POLICY_WRITE_ACTIONS = {
     "AttachRolePolicy",
     "AttachGroupPolicy",
 }
+DEFENSE_DISABLE_ACTIONS = {
+    # AWS GuardDuty / Config / SecurityHub / WAF
+    "DeleteDetector",
+    "StopConfigurationRecorder",
+    "DeleteConfigurationRecorder",
+    "DeleteDeliveryChannel",
+    "DisableSecurityHub",
+    "DeleteWebACL",
+    "DisassociateWebACL",
+}
 _AWS_ACCT_ARN_RE = re.compile(r"arn:aws[a-z-]*:iam::(\d{12}):")
 
 
@@ -499,6 +509,8 @@ def normalize_cloudtrail(text: str, opts: NormalizeOptions | None = None) -> Nor
         elif _is_cloudtrail_admin_policy_escalation(rec, short) or _is_cloudtrail_external_trust_role(rec, short):
             etype = "privilege_change"
             priv_tier = "admin"
+        elif not rec.get("errorCode") and short in DEFENSE_DISABLE_ACTIONS:
+            etype = "cloud_defense_disable"
         elif short in IDENTITY_CREATE_ACTIONS or short.startswith(("List", "Describe", "Get", "BatchGet")):
             etype = "cloud_api"
         else:

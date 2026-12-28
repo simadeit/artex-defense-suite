@@ -1,0 +1,30 @@
+title: ARTEX-R26 Cloud Defense Tool Disable or Delete
+id: R26
+status: experimental
+description: GuardDuty·Config·SecurityHub·WAF 등 클라우드 방어 도구를 비활성화·삭제·연결 해제하는 방어 무력화 행위 단건 탐지.
+author: ARTEX-Shield Open Source Defense Project
+date: 2026-12-29
+level: high
+requires_hitl: true
+logsource:
+  category: cloud_audit
+  product: cloud
+detection:
+  selection:
+    event_type: "cloud_defense_disable"
+    action_name:
+      - "DeleteDetector"
+      - "StopConfigurationRecorder"
+      - "DeleteConfigurationRecorder"
+      - "DeleteDeliveryChannel"
+      - "DisableSecurityHub"
+      - "DeleteWebACL"
+      - "DisassociateWebACL"
+  condition: selection
+tags:
+  - attack.defense_evasion
+falsepositives:
+  - 승인된 계정 해지·서비스 마이그레이션 작업(최소 2주 섀도 모드 검증 후 config 예외 적용 필요)
+x_artex_standards:
+  owasp_agentic:
+    - ASI03
