@@ -1,0 +1,26 @@
+title: ARTEX-R29 Cloud MFA Device Deactivate or Delete
+id: R29
+status: experimental
+description: IAM 사용자의 MFA 디바이스를 비활성화·삭제하는 계정 잠금 해제 행위 단건 탐지. 기기 교체 시에도 발생하나 드물고, 해제 후 재등록이 없으면 계정 장악 신호다.
+author: ARTEX-Shield Open Source Defense Project
+date: 2026-12-29
+level: high
+requires_hitl: true
+logsource:
+  category: cloud_audit
+  product: cloud
+detection:
+  selection:
+    event_type: "cloud_mfa_disable"
+    action_name:
+      - "DeactivateMFADevice"
+      - "DeleteVirtualMFADevice"
+  condition: selection
+tags:
+  - attack.defense_evasion
+  - attack.credential_access
+falsepositives:
+  - 승인된 기기 교체·퇴사자 계정 정리 작업(해제 후 재등록 여부와 승인 티켓 대조 필요, 최소 2주 섀도 모드 검증 후 config 예외 적용)
+x_artex_standards:
+  owasp_agentic:
+    - ASI03

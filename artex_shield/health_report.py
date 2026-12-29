@@ -170,6 +170,11 @@ RULE_PLAIN_TRANSLATIONS: dict[str, dict[str, str]] = {
         "en": "Web exploit (SQLi/JNDI/LFI/response spike)",
         "check": "해당 URI 엔드포인트 파라미터 검증 및 응답 본문 이상 유출 여부 점검",
     },
+    "R29": {
+        "ko": "IAM MFA 디바이스 비활성화·삭제(계정 잠금 해제 의심)",
+        "en": "Cloud MFA device deactivate/delete",
+        "check": "해제 대상 사용자와 승인 티켓 대조, 해제 후 MFA 재등록 여부 즉시 확인",
+    },
     "CORR-G04": {
         "ko": "클라우드 권한 상승 후 비밀 조회·원격 실행으로 이어진 복합 체인 의심",
         "en": "Correlated cloud escalation & secret/exec chain",

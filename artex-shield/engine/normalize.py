@@ -281,6 +281,11 @@ IDENTITY_CREATE_ACTIONS = {
     "CreateKeyPair",
     "ImportKeyPair",
 }
+MFA_DISABLE_ACTIONS = {
+    # AWS IAM MFA 해제·삭제 (EnableMFADevice 재등록은 탐지 대상 아님)
+    "DeactivateMFADevice",
+    "DeleteVirtualMFADevice",
+}
 _IAM_POLICY_WRITE_ACTIONS = {
     "CreatePolicyVersion",
     "PutUserPolicy",
@@ -499,6 +504,8 @@ def normalize_cloudtrail(text: str, opts: NormalizeOptions | None = None) -> Nor
         elif _is_cloudtrail_admin_policy_escalation(rec, short) or _is_cloudtrail_external_trust_role(rec, short):
             etype = "privilege_change"
             priv_tier = "admin"
+        elif not rec.get("errorCode") and short in MFA_DISABLE_ACTIONS:
+            etype = "cloud_mfa_disable"
         elif short in IDENTITY_CREATE_ACTIONS or short.startswith(("List", "Describe", "Get", "BatchGet")):
             etype = "cloud_api"
         else:
@@ -520,6 +527,13 @@ def normalize_cloudtrail(text: str, opts: NormalizeOptions | None = None) -> Nor
         ev["cloud_provider"] = f["provider"]
         if priv_tier:
             ev["privilege_tier"] = priv_tier
+        if etype == "cloud_mfa_disable":
+            params = rec.get("requestParameters")
+            if isinstance(params, dict) and params.get("userName"):
+                # 타인 계정 대상 해제는 더 강한 신호라 대상 사용자를 evidence에 남긴다
+                ev["target_user"] = _clean(str(params["userName"]), 128)
+                if not ev.get("target"):
+                    ev["target"] = ev["target_user"]
         ev["event_source"] = f["service"]
         if etype.startswith("cloud_remote_command"):
             ev["target_vm_count"] = len(set(targets))
