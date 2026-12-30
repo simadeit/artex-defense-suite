@@ -438,6 +438,19 @@ python3 -m artex_shield deception --port 8780
 
 로컬 샌드박스 랩은 한 번 실행으로 ① 디셉션 HTTP 서버를 별도 프로세스에서 루프백 임시 포트에 기동 → ② 합성 공격 트래픽(웹 스캔·SQLi 의심·미끼 경로)을 실제 HTTP로 전송 → ③ 디셉션 JSONL·접근 로그·합성 서버 로그를 탐지·상관(R16↔R03/R06/R21) → ④ 6단계 피해 추정 → ⑤ `collect_triage.sh --test-root` 실행 및 SHA-256 검증 → ⑥ ECS/Wazuh 호환 JSONL 내보내기까지 수행합니다.
 
+### ARTEX Shield: 선택형 AI Triage (로컬 LLM, 기본 오프라인)
+
+AI Triage는 기본적으로 오프라인입니다. 사용자가 직접 활성화하면 `--provider ollama`로 LM Studio(기본 포트 1234), llama.cpp(8080), Ollama(11434)의 OpenAI 호환 서버를 루프백(127.0.0.1)으로 사용할 수 있습니다. AI는 결정론적 경보 심각도를 바꾸지 않으며 자동 조치도 하지 않습니다.
+
+```bash
+python3 -m artex_shield triage --alerts alerts.jsonl --provider ollama \
+  --endpoint http://127.0.0.1:1234/v1/chat/completions --model "MODEL_ID" --timeout 120 --no-think
+```
+
+- 서버가 `json_object` 응답 형식을 HTTP 400으로 거부하면 `json_schema`로, 이마저 HTTP 400이면 형식 지정 없이 다시 요청합니다(최대 3회). 모두 실패하면 오프라인 결정론적 요약을 사용합니다.
+- 속도를 위해 모델의 추론(thinking/reasoning) 모드를 끄는 것을 권장합니다. `--no-think`(기본 OFF)는 시스템 프롬프트에 `/no_think` 힌트를 추가합니다. 지원 여부는 모델마다 다르므로, 효과가 없으면 서버나 모델 설정에서 직접 끄십시오.
+- 지연시간은 모델과 하드웨어에 따라 다릅니다. 24GB M 시리즈 Mac에서 LM Studio로 Qwen 35B-A3B IQ3_XXS 모델을 추론 모드 ON으로 실행한 결과, 합성 경보당 p50이 약 48초였습니다(25건 중 22건의 부분 실행) **[측정값, 1회]**. CLI 기본 타임아웃은 15초이므로 느린 모델에서는 `--timeout`을 늘리십시오.
+
 <details>
 <summary><b>설치형 CLI · Docker 배포 · 자체 보안 점검</b></summary>
 

@@ -557,6 +557,74 @@ def _validate_llm_triage_schema(data: Any) -> dict[str, Any]:
     return result
 
 
+def _parse_llm_content(content: str) -> Any:
+    """추론 블록과 마크다운 코드 펜스를 제외하고 LLM의 최종 JSON을 읽는다."""
+    content = content.strip()
+    try:
+        return json.loads(content)
+    except json.JSONDecodeError:
+        pass
+
+    fence = chr(96) * 3
+    if content.startswith(fence):
+        unfenced = re.sub(r"^\x60{3}(?:json)?\s*|\s*\x60{3}$", "", content, flags=re.IGNORECASE | re.DOTALL).strip()
+        try:
+            return json.loads(unfenced)
+        except json.JSONDecodeError:
+            pass
+
+    decoder = json.JSONDecoder()
+    scanner = re.compile(r"<think>|</think>|[\[{]", re.IGNORECASE)
+    tag_re = re.compile(r"</?think>", re.IGNORECASE)
+    candidates: list[Any] = []
+    invalid = False
+    thinking = False
+    pos = 0
+
+    # 닫는 추론 태그만 있는 출력(채팅 템플릿이 여는 태그를 생략한 경우)도 처리한다.
+    # JSON 문자열 내부의 태그는 JSON 전체를 건너뛰어 보존한다.
+    while pos < len(content):
+        match = (tag_re if thinking else scanner).search(content, pos)
+        if not match:
+            break
+        token = match.group(0).lower()
+        if token == "<think>":
+            thinking = True
+            pos = match.end()
+            continue
+        if token == "</think>":
+            if not thinking:
+                candidates.clear()
+                invalid = False
+            thinking = False
+            pos = match.end()
+            continue
+
+        try:
+            value, end_pos = decoder.raw_decode(content, match.start())
+        except json.JSONDecodeError:
+            # 불완전하거나 잘못된 JSON 내부의 일부를 최종 응답으로 사용하지 않는다.
+            invalid = True
+            # 여는 태그가 생략된 추론 안에서는 닫는 태그 뒤에 최종 응답이 올 수 있다.
+            end = re.compile(r"</think>", re.IGNORECASE).search(content, match.end())
+            if end is None:
+                break
+            candidates.clear()
+            invalid = False
+            pos = end.end()
+            continue
+        candidates.append(value)
+        pos = end_pos
+
+    if thinking:
+        raise ValueError("LLM 응답의 추론 블록이 닫히지 않았습니다.")
+    if invalid or not candidates:
+        raise json.JSONDecodeError("LLM 응답에서 JSON 객체를 찾을 수 없습니다.", content, 0)
+    if len(candidates) != 1:
+        raise ValueError("LLM 응답에 JSON 값이 여러 개 있습니다.")
+    return candidates[0]
+
+
 def call_llm_triage(
     anonymized_alerts: list[dict[str, Any]],
     receipt: dict[str, Any],
@@ -566,6 +634,7 @@ def call_llm_triage(
     model: str,
     api_key: str | None = None,
     timeout: float = 15.0,
+    no_think: bool = False,
 ) -> dict[str, Any]:
     """익명화된 요약 JSON만 LLM(OpenAI-compatible /v1/chat/completions)에 전송해 요약·체크리스트를 받는다."""
     verify_zero_plaintext_sensitive(anonymized_alerts)
@@ -579,6 +648,8 @@ def call_llm_triage(
         "read-only guidance only, never auto-block, include '[법무 확인 필요]' for breach notification), "
         "confidence ('low'|'medium'|'high')."
     )
+    if no_think:
+        system_prompt += "\n/no_think"
     user_payload = {
         "receipt_id": receipt["receipt_id"],
         "payload_sha256": receipt["payload_sha256"],
@@ -588,26 +659,55 @@ def call_llm_triage(
     }
     verify_zero_plaintext_sensitive(user_payload)
 
-    body = json.dumps(
+    request_body: dict[str, Any] = {
+        "model": model,
+        "temperature": 0.0,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
+        ],
+    }
+    response_formats: list[dict[str, Any] | None] = [
+        {"type": "json_object"},
         {
-            "model": model,
-            "temperature": 0.0,
-            "response_format": {"type": "json_object"},
-            "messages": [
-                {"role": "system", "content": system_prompt},
-                {"role": "user", "content": json.dumps(user_payload, ensure_ascii=False)},
-            ],
+            "type": "json_schema",
+            "json_schema": {
+                "name": "artex_triage",
+                "schema": {
+                    "type": "object",
+                    "properties": {
+                        "summary_lines": {"type": "array", "items": {"type": "string"}},
+                        "response_checklist": {"type": "array", "items": {"type": "string"}},
+                        "confidence": {"type": "string", "enum": ["low", "medium", "high"]},
+                    },
+                    "required": ["summary_lines", "response_checklist", "confidence"],
+                    "additionalProperties": False,
+                },
+            },
         },
-        ensure_ascii=False,
-    ).encode("utf-8")
+        None,
+    ]
 
     headers = {"Content-Type": "application/json", "Accept": "application/json"}
     if api_key:
         headers["Authorization"] = f"Bearer {api_key}"
 
-    req = urllib.request.Request(endpoint, data=body, headers=headers, method="POST")
-    with urllib.request.urlopen(req, timeout=timeout) as resp:
-        raw = resp.read().decode("utf-8", errors="replace")
+    raw = ""
+    # HTTP 400에만 다음 형식으로 넘어간다. 모든 시도는 같은 엔드포인트와 타임아웃을 사용한다.
+    for attempt, response_format in enumerate(response_formats):
+        current_body = dict(request_body)
+        if response_format is not None:
+            current_body["response_format"] = response_format
+        body = json.dumps(current_body, ensure_ascii=False).encode("utf-8")
+        req = urllib.request.Request(endpoint, data=body, headers=headers, method="POST")
+        try:
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                raw = resp.read().decode("utf-8", errors="replace")
+            break
+        except urllib.error.HTTPError as exc:
+            if exc.code != 400 or attempt == len(response_formats) - 1:
+                raise
+            exc.close()
 
     parsed = json.loads(raw)
     content = ""
@@ -620,11 +720,7 @@ def call_llm_triage(
     if not content:
         raise ValueError("LLM 응답에 content가 비어 있습니다.")
 
-    fence = "`" * 3
-    if content.startswith(fence):
-        content = re.sub(r"^`{3}(?:json)?\s*|\s*`{3}$", "", content, flags=re.IGNORECASE | re.DOTALL).strip()
-
-    inner = json.loads(content)
+    inner = _parse_llm_content(content)
     return _validate_llm_triage_schema(inner)
 
 
@@ -655,6 +751,7 @@ def run_triage(
     api_key_env: str = DEFAULT_API_KEY_ENV,
     include_all: bool = False,
     timeout: float = 15.0,
+    no_think: bool = False,
 ) -> dict[str, Any]:
     """경보 목록에 대해 필터링 -> Fail-closed 익명화 -> 증거 영수증 -> (옵트인) AI Triage를 실행한다."""
     ep, api_key = validate_llm_endpoint(
@@ -685,6 +782,7 @@ def run_triage(
                 model=resolved_model,
                 api_key=api_key,
                 timeout=timeout,
+                **({"no_think": True} if no_think else {}),
             )
         except PrivacyGuardError:
             raise

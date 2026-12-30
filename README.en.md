@@ -395,6 +395,19 @@ python3 -m artex_shield deception --port 8780
 
 In one run, the local sandbox lab (1) starts the deception HTTP server in a separate process on a temporary loopback port, (2) sends synthetic attack traffic (web scan, suspected SQLi, decoy paths) over real HTTP, (3) detects and correlates the deception JSONL, access log, and synthetic server logs (R16 with R03/R06/R21), (4) runs the 6-stage damage estimation, (5) runs `collect_triage.sh --test-root` and verifies SHA-256, and (6) exports ECS/Wazuh-compatible JSONL.
 
+### ARTEX Shield: Optional AI Triage (local LLM, offline by default)
+
+AI Triage is offline by default. When you enable it, `--provider ollama` can use the OpenAI-compatible servers of LM Studio (default port 1234), llama.cpp (8080), and Ollama (11434) over loopback (127.0.0.1). AI never changes deterministic alert severity or takes automatic action.
+
+```bash
+python3 -m artex_shield triage --alerts alerts.jsonl --provider ollama \
+  --endpoint http://127.0.0.1:1234/v1/chat/completions --model "MODEL_ID" --timeout 120 --no-think
+```
+
+- If the server rejects `json_object` with HTTP 400, the client retries with `json_schema`, and if that also returns HTTP 400, retries without a response format (at most 3 attempts). If all attempts fail, it uses the offline deterministic summary.
+- Disabling the model's thinking/reasoning mode is recommended for speed. `--no-think` (off by default) adds a `/no_think` hint to the system prompt. Support varies by model; if it has no effect, disable thinking in the server or model settings.
+- Latency depends on the model and hardware. With LM Studio on a 24GB M-series Mac running a Qwen 35B-A3B IQ3_XXS model and thinking ON, p50 latency was about 48 seconds per synthetic alert (partial run of 22 of 25 alerts) **[측정값, 1회]**. The CLI default timeout is 15 seconds; increase `--timeout` for slower models.
+
 <details>
 <summary><b>Installable CLI · Docker · static security check</b></summary>
 

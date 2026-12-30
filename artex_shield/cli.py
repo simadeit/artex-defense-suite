@@ -172,6 +172,7 @@ def cmd_triage(args: argparse.Namespace) -> int:
         api_key_env=args.api_key_env,
         include_all=bool(args.include_all),
         timeout=float(args.timeout),
+        no_think=bool(getattr(args, "no_think", False)),
     )
     payload = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
     if args.out and args.out != "-":
@@ -583,6 +584,7 @@ def build_parser() -> argparse.ArgumentParser:
     tr.add_argument("--allow-external-llm", action="store_true", help="[명시적 옵트인] 외부 호스트 LLM 전송 허용")
     tr.add_argument("--include-all", action="store_true", help="low/medium 경보도 포함(기본: HIGH/CRITICAL/CORR-*만)")
     tr.add_argument("--timeout", type=float, default=15.0, help="LLM HTTP 타임아웃(초, 기본 15)")
+    tr.add_argument("--no-think", action="store_true", help="[Opt-in] 시스템 프롬프트에 /no_think 힌트 추가(기본 OFF, 지원 모델에서만 동작)")
     tr.add_argument("--out", default="-", help="출력 JSON 경로(기본 stdout)")
     tr.add_argument("--markdown", default=None, help="선택적 마크다운 요약 보고서 출력 경로")
     tr.set_defaults(func=cmd_triage)
