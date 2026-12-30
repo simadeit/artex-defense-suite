@@ -521,19 +521,9 @@ python3 tools/security_static_check.py
 
 ## Contributing
 
-**We are looking for people to build this AI-automated defense open source project together.**
-
 I am not a security expert, so there is a limit to how far I can raise the quality alone. Careful reviews from security professionals are welcome, and so is help from people who did not specialize in security.
 
-| If you are... | You could help by... |
-|---|---|
-| A security professional or blue teamer | Reviewing rules for false positives and misses, proposing rules (`.github/ISSUE_TEMPLATE/rule_proposal.md`) |
-| A Rust or Python developer | Improving the engines and CLIs, checking builds per platform, adding tests |
-| A planner or designer | Refining the LeakLedger screen flow and wording |
-| A tester | Installing and running it, and telling us where you got stuck (`.github/ISSUE_TEMPLATE/bug_report.md`) |
-| A documentation contributor | Making the install guide and guides understandable to anyone |
-
-Please read the allowed-use scope in [SECURITY.md](SECURITY.md) before contributing. Do not post real logs, personal information, or credentials in public issues. Organization-specific real thresholds and decoy paths must not be included in contributions either.
+You can (1) review security detection rules, (2) help with Rust/Python development, or (3) try the 60-second audit and share feedback. See [CONTRIBUTING.md](CONTRIBUTING.md) for first steps and contribution rules, and [AGENTS.md](AGENTS.md) if you use AI coding agents. Do not post real logs, personal information, or credentials in public issues.
 
 ---
 
