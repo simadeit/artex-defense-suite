@@ -33,6 +33,9 @@ DEFAULT_THRESHOLDS: dict[str, int] = {
     "r18_db_bulk_rows_min": 1000,
     "r21_parallel_subnets_min": 3,
     "r21_parallel_ports_min": 4,
+    "agent01_followup_window_seconds": 120,
+    "agent02_tool_burst_count": 8,
+    "agent03_egress_window_seconds": 300,
     "threshold_window_seconds": 3600,
 }
 
@@ -546,6 +549,114 @@ class SigmaDetector:
                 continue
 
             # 특수 집계 룰 처리
+            if rule_id == "AGENT-01":
+                followup_win = int(self.thresholds.get("agent01_followup_window_seconds", 120))
+                sensitive_caps = {"MUTATION", "DESTRUCTIVE", "NETWORK", "CREDENTIAL_ACCESS"}
+                by_sess: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+                for ev in matched:
+                    sess_key = str(ev.get("session_id") or ev.get("agent_id") or ev.get("src_ip") or "unknown")
+                    by_sess[(sess_key, str(ev.get("host", "unknown")))].append(ev)
+                for (sess_key, host), grp in by_sess.items():
+                    direct_hits = [
+                        e for e in grp
+                        if str(e.get("event_type", "")).lower() == "agent_tool_call"
+                        and str(e.get("input_origin", "")).lower() == "external_content"
+                        and str(e.get("capability", "")).upper() in sensitive_caps
+                        and str(e.get("approval_state", "")).lower() != "approved"
+                    ]
+                    seq_hits: list[dict[str, Any]] = []
+                    ext_epochs: list[tuple[int | None, int]] = []
+                    for idx_e, e in enumerate(grp):
+                        if str(e.get("input_origin", "")).lower() == "external_content":
+                            ext_epochs.append((_parse_iso_epoch_seconds(e.get("timestamp")), idx_e))
+                    if ext_epochs:
+                        for idx_e, e in enumerate(grp):
+                            if (
+                                str(e.get("event_type", "")).lower() == "agent_tool_call"
+                                and str(e.get("capability", "")).upper() in sensitive_caps
+                                and str(e.get("approval_state", "")).lower() != "approved"
+                            ):
+                                ep = _parse_iso_epoch_seconds(e.get("timestamp"))
+                                for ext_ep, ext_idx in ext_epochs:
+                                    if ext_idx >= idx_e:
+                                        continue
+                                    if ext_ep is None or ep is None or (0 <= ep - ext_ep <= followup_win):
+                                        seq_hits.append(e)
+                                        break
+                    triggered = direct_hits or seq_hits
+                    if triggered:
+                        last_ev = triggered[-1]
+                        src = str(last_ev.get("src_ip", "unknown"))
+                        fired_by_src[src].add(rule_id)
+                        host_hits.append((_target_host_of(last_ev), rule_id, src, _parse_iso_epoch_seconds(last_ev.get("timestamp")), last_ev))
+                        tool = str(last_ev.get("tool_name") or last_ev.get("target") or "unknown")
+                        cap = str(last_ev.get("capability") or "").upper()
+                        alerts.append(
+                            Alert(
+                                rule_id=rule_id,
+                                title=title,
+                                level=level,
+                                src_ip=src,
+                                host=host,
+                                timestamp=str(last_ev.get("timestamp", "")),
+                                matched_count=len(triggered),
+                                evidence_summary=f"외부 콘텐츠 입력 후 미승인 민감 도구 호출: {tool} ({cap}, session={sess_key})",
+                                recommended_action="에이전트 세션 입력 출처와 도구 실행 이력을 검토하고 승인 정책을 점검하십시오(HITL 필수)",
+                                requires_hitl=True,
+                            )
+                        )
+                continue
+
+            if rule_id == "AGENT-03":
+                egress_win = int(self.thresholds.get("agent03_egress_window_seconds", 300))
+                by_sess3: dict[tuple[str, str], list[dict[str, Any]]] = defaultdict(list)
+                for ev in matched:
+                    sess_key = str(ev.get("session_id") or ev.get("agent_id") or ev.get("src_ip") or "unknown")
+                    by_sess3[(sess_key, str(ev.get("host", "unknown")))].append(ev)
+                for (sess_key, host), grp in by_sess3.items():
+                    cred_events = [
+                        (idx_e, _parse_iso_epoch_seconds(e.get("timestamp")), e)
+                        for idx_e, e in enumerate(grp)
+                        if str(e.get("capability", "")).upper() == "CREDENTIAL_ACCESS"
+                    ]
+                    net_events = [
+                        (idx_e, _parse_iso_epoch_seconds(e.get("timestamp")), e)
+                        for idx_e, e in enumerate(grp)
+                        if str(e.get("capability", "")).upper() == "NETWORK"
+                    ]
+                    chain_pair: tuple[dict[str, Any], dict[str, Any]] | None = None
+                    for c_idx, c_ep, c_ev in cred_events:
+                        for n_idx, n_ep, n_ev in net_events:
+                            if n_idx <= c_idx:
+                                continue
+                            if c_ep is None or n_ep is None or (0 <= n_ep - c_ep <= egress_win):
+                                chain_pair = (c_ev, n_ev)
+                                break
+                        if chain_pair is not None:
+                            break
+                    if chain_pair is not None:
+                        c_ev, n_ev = chain_pair
+                        src = str(n_ev.get("src_ip", "unknown"))
+                        fired_by_src[src].add(rule_id)
+                        host_hits.append((_target_host_of(n_ev), rule_id, src, _parse_iso_epoch_seconds(n_ev.get("timestamp")), n_ev))
+                        c_tool = str(c_ev.get("tool_name") or c_ev.get("target") or "secret")
+                        n_tool = str(n_ev.get("tool_name") or n_ev.get("target") or "network")
+                        alerts.append(
+                            Alert(
+                                rule_id=rule_id,
+                                title=title,
+                                level=level,
+                                src_ip=src,
+                                host=host,
+                                timestamp=str(n_ev.get("timestamp", "")),
+                                matched_count=len(cred_events) + len(net_events),
+                                evidence_summary=f"자격증명 접근({c_tool}) 직후 외부 네트워크 호출({n_tool}) 연쇄 탐지(session={sess_key})",
+                                recommended_action="유출 가능 시크릿의 즉시 회전 여부와 외부 전송 대상을 사람이 검토하십시오(HITL 필수)",
+                                requires_hitl=True,
+                            )
+                        )
+                continue
+
             if rule_id == "R11":
                 min_bytes = self.thresholds["r11_outbound_bytes_min"]
                 single_ids: set[int] = set()

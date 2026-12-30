@@ -922,7 +922,7 @@ impl StreamEngine {
     /// P0-2: 룰 분류.
     /// 0=일반 임계치 그룹(src,host), 1=R03(그룹+대상호스트), 2=다건 특수(R08/R11/R18/R21), 3=단건 즉시 매칭
     fn rule_kind(rule: &crate::matcher::Rule, detector: &Detector) -> u8 {
-        if matches!(rule.id.as_str(), "R11" | "R18" | "R21" | "R08") {
+        if matches!(rule.id.as_str(), "R11" | "R18" | "R21" | "R08" | "AGENT-01" | "AGENT-03") {
             return 2;
         }
         if let Some(tk) = rule.threshold_key.as_ref() {

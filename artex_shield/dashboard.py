@@ -29,7 +29,8 @@ from artex_shield.ai_triage import (
     mask_sensitive_text,
     run_triage,
 )
-from artex_shield.health_report import RULE_PLAIN_TRANSLATIONS, translate_rule
+from artex_shield.health_report import DEFAULT_RULES, RULE_PLAIN_TRANSLATIONS, translate_rule
+from artex_shield.standards import NON_CERTIFICATION_NOTICE, load_all_rule_standards
 
 ensure_import_path()
 
@@ -120,6 +121,7 @@ _SHADOW_LIVE_WIDGET = """
     <div>
       <strong style="font-size:15px;color:#f8fafc;">Shadow Mode Live · Evidence Receipts &amp; CTO 평문 번역</strong>
       <span id="shadow-live-mode" style="margin-left:8px;font-size:12px;padding:2px 8px;border:1px solid #334155;border-radius:4px;color:#93c5fd;">LIVE</span>
+      <button id="std-toggle-btn" type="button" style="margin-left:8px;font-size:11px;padding:2px 8px;border:1px solid #334155;border-radius:4px;background:#0b0f17;color:#94a3b8;cursor:pointer;">표준·ASN 표시: OFF</button>
     </div>
     <div style="font-size:12px;color:#94a3b8;">
       <span>자동 차단: OFF (HITL 필수)</span> · <span id="shadow-live-updated">갱신 대기</span>
@@ -159,7 +161,29 @@ _SHADOW_LIVE_WIDGET = """
 </footer>
 <script>
 (function(){
-  var demoMode = false;
+  var demoMode = new URLSearchParams(location.search).get('demo') === '1';
+  var showStandards = __SHOW_STANDARDS_INIT__ || new URLSearchParams(location.search).get('show_standards') === '1';
+  var STANDARDS_NOTICE = '__STANDARDS_NOTICE__';
+  function formatStdPills(a){
+    var pills = [];
+    if(showStandards && a && a.standards){
+      (a.standards.owasp_agentic || []).forEach(function(x){ pills.push('OWASP ' + x); });
+      (a.standards.cwe || []).forEach(function(x){ pills.push(x); });
+      (a.standards.opencre_ref || []).forEach(function(x){ pills.push('CRE ' + x); });
+    }
+    if(a && (a.src_asn || a.src_asn_org || a.src_country)){
+      var asnParts = [a.src_asn || '', a.src_asn_org || '', a.src_country ? '(' + a.src_country + ')' : ''].filter(Boolean);
+      if(asnParts.length) pills.push('ASN ' + asnParts.join(' '));
+    }
+    return pills;
+  }
+  function updateStdToggleBtn(){
+    var sb = document.getElementById('std-toggle-btn');
+    if(!sb) return;
+    sb.textContent = '표준·ASN 표시: ' + (showStandards ? 'ON' : 'OFF');
+    sb.style.borderColor = showStandards ? '#60a5fa' : '#334155';
+    sb.style.color = showStandards ? '#dbeafe' : '#94a3b8';
+  }
   var savedMetrics = null;
   var METRIC_IDS = ['c-evid','st-eps','st-last','c-rate','c-rows'];
   function setTxt(id, v){ var el = document.getElementById(id); if(el) el.textContent = v; }
@@ -206,6 +230,26 @@ _SHADOW_LIVE_WIDGET = """
         if(raw && raw !== a.plain_ko){
           var p2 = document.createElement('span'); p2.className = 'ev-raw'; p2.textContent = '원문: ' + raw;
           ev.appendChild(p2);
+        }
+      }
+      if(ev){
+        var oldMeta = ev.querySelector('.ev-std-meta');
+        if(oldMeta) oldMeta.remove();
+        var pills = formatStdPills(a);
+        if(pills.length){
+          var box = document.createElement('div');
+          box.className = 'ev-std-meta';
+          pills.forEach(function(txt){
+            var sp = document.createElement('span');
+            sp.className = 'std-pill';
+            sp.textContent = txt;
+            box.appendChild(sp);
+          });
+          var note = document.createElement('span');
+          note.className = 'std-note';
+          note.textContent = '참고용 식별자(인증 아님)';
+          box.appendChild(note);
+          ev.appendChild(box);
         }
       }
       if(!tr.querySelector('td.col-detail')){
@@ -305,7 +349,10 @@ _SHADOW_LIVE_WIDGET = """
   async function refreshMainTable(){
     // DEMO 토글 시 상단 '탐지 경보' 표(행 클릭 → 우측 DFIR Inspector)도 같은 모드로 다시 불러온다.
     try{
-      var res = await fetch('/api/report' + (demoMode ? '?demo=1' : ''));
+      var qp = [];
+      if(demoMode) qp.push('demo=1');
+      if(showStandards) qp.push('show_standards=1');
+      var res = await fetch('/api/report' + (qp.length ? '?' + qp.join('&') : ''));
       if(!res.ok) return;
       var d = await res.json();
       var emptyEl = document.getElementById('empty');
@@ -329,8 +376,42 @@ _SHADOW_LIVE_WIDGET = """
   if(tBtn){ tBtn.addEventListener('click', function(){ demoMode = !demoMode; updateDemoChrome(); refreshShadow(); refreshMainTable(); }); }
   var eBtn = document.getElementById('demo-exit-btn');
   if(eBtn){ eBtn.addEventListener('click', function(){ demoMode = false; updateDemoChrome(); refreshShadow(); refreshMainTable(); }); }
+  var sBtn = document.getElementById('std-toggle-btn');
+  if(sBtn){
+    sBtn.addEventListener('click', function(){
+      showStandards = !showStandards;
+      updateStdToggleBtn();
+      refreshMainTable();
+    });
+  }
+  // 공격 흐름 상세 (DFIR) 드로어에 표준 식별자·ASN 참고 블록 주입 (데이터 존재 시)
+  var drawerEl = document.getElementById('inspector-drawer');
+  if(drawerEl && typeof MutationObserver !== 'undefined'){
+    var renderDrawerStd = function(){
+      var body = document.getElementById('ins-body');
+      if(!body || drawerEl.hidden) return;
+      var existing = body.querySelector('.ins-std-box');
+      if(existing) existing.remove();
+      var aid = typeof SELECTED_AID !== 'undefined' ? SELECTED_AID : null;
+      if(!aid || typeof ALERTS === 'undefined') return;
+      var match = null;
+      ALERTS.forEach(function(a, i){ if(alertKeyOf(a, i) === aid) match = a; });
+      if(!match) return;
+      var pills = formatStdPills(match);
+      if(!pills.length) return;
+      var box = document.createElement('div');
+      box.className = 'ins-std-box';
+      box.innerHTML = '<div class="ins-std-title">참고 표준 식별자 · ASN (오프라인)</div>' +
+        '<div class="ev-std-meta">' + pills.map(function(p){ return '<span class="std-pill">' + esc(p) + '</span>'; }).join('') + '</div>' +
+        '<div class="std-note">' + esc(STANDARDS_NOTICE) + '</div>';
+      body.insertBefore(box, body.firstChild);
+    };
+    new MutationObserver(renderDrawerStd).observe(drawerEl, { attributes: true, attributeFilter: ['hidden'], childList: true, subtree: true });
+  }
+  updateStdToggleBtn();
   updateDemoChrome();
   refreshShadow();
+  if(demoMode || showStandards){ refreshMainTable(); }
   decorateAlertRows();
   setTimeout(decorateAlertRows, 800);
   setInterval(refreshShadow, 5000);
@@ -345,16 +426,26 @@ _ONBOARDING_STYLE = """<style>
 #alerts tbody tr[data-aid]:hover .row-detail-hint{border-color:#60a5fa;color:#dbeafe}
 .ev-plain{display:block;color:#e2e8f0}
 .ev-raw{display:block;margin-top:2px;color:#94a3b8;font-size:11px}
+.ev-std-meta{display:flex;flex-wrap:wrap;align-items:center;gap:4px;margin-top:4px}
+.std-pill{display:inline-block;padding:1px 6px;border:1px solid #334155;border-radius:3px;background:#0f172a;color:#93c5fd;font-size:10.5px;font-family:ui-monospace,monospace}
+.std-note{font-size:10.5px;color:#94a3b8;margin-left:2px}
+.ins-std-box{margin:0 0 10px 0;padding:8px 10px;border:1px solid #1f2937;border-radius:6px;background:#0b0f17}
+.ins-std-title{font-size:11.5px;font-weight:600;color:#cbd5e1;margin-bottom:4px}
 </style>"""
 
 
-def build_shadow_dashboard_html() -> str:
+def build_shadow_dashboard_html(*, show_standards: bool = False) -> str:
     html_out = BASE_INSPECTOR_HTML
     if "<body>" in html_out:
         html_out = html_out.replace("<body>", "<body>\n" + _TOP_TRUST_BAR_HTML, 1)
     else:
         html_out = _TOP_TRUST_BAR_HTML + html_out
-    widget = _SHADOW_LIVE_WIDGET.replace("__TRUST_BAR_BADGE__", TRUST_BAR_BADGE)
+    widget = (
+        _SHADOW_LIVE_WIDGET
+        .replace("__TRUST_BAR_BADGE__", TRUST_BAR_BADGE)
+        .replace("__SHOW_STANDARDS_INIT__", "true" if show_standards else "false")
+        .replace("__STANDARDS_NOTICE__", NON_CERTIFICATION_NOTICE)
+    )
     if "</body>" in html_out:
         html_out = html_out.replace("</body>", widget + "\n</body>", 1)
     else:
@@ -388,14 +479,28 @@ def _is_demo_query(qs: dict[str, list[str]]) -> bool:
     return val in {"1", "true", "yes", "on"}
 
 
-def _enrich_plain_translations(alerts: list[dict[str, Any]]) -> list[dict[str, Any]]:
+def _enrich_plain_translations(
+    alerts: list[dict[str, Any]],
+    *,
+    raw_alerts: list[dict[str, Any]] | None = None,
+    standards_registry: dict[str, dict[str, list[str]]] | None = None,
+    include_standards: bool = False,
+) -> list[dict[str, Any]]:
     enriched: list[dict[str, Any]] = []
-    for a in alerts:
+    for idx, a in enumerate(alerts):
         item = dict(a)
-        tr = translate_rule(str(item.get("rule_id") or "UNKNOWN"))
+        rid = str(item.get("rule_id") or "UNKNOWN").upper()
+        tr = translate_rule(rid)
         item["plain_ko"] = tr["ko"]
         item["plain_en"] = tr["en"]
         item["recommended_check"] = tr["check"]
+        src_raw = raw_alerts[idx] if raw_alerts and idx < len(raw_alerts) else a
+        for k in ("src_asn", "src_asn_org", "src_country"):
+            val = src_raw.get(k)
+            if val:
+                item[k] = mask_sensitive_text(str(val))
+        if include_standards and standards_registry and rid in standards_registry:
+            item["standards"] = standards_registry[rid]
         enriched.append(item)
     return enriched
 
@@ -487,6 +592,7 @@ def make_shadow_dashboard_server(
     host: str = "127.0.0.1",
     port: int = DEFAULT_DASHBOARD_PORT,
     allow_non_loopback: bool = False,
+    show_standards: bool = False,
 ) -> ThreadingHTTPServer:
     """실시간 Shadow Mode + DFIR Inspector 로컬 대시보드 서버를 생성한다."""
     is_loopback = host in LOOPBACK_HOSTS
@@ -503,7 +609,8 @@ def make_shadow_dashboard_server(
                 "(명시적 --host 지정 또는 ARTEX_ALLOW_CONTAINER_BIND=1 필요)"
             )
 
-    html_bytes = SHADOW_DASHBOARD_HTML.encode("utf-8")
+    standards_registry = load_all_rule_standards(DEFAULT_RULES) if DEFAULT_RULES.exists() else {}
+    html_bytes = build_shadow_dashboard_html(show_standards=show_standards).encode("utf-8")
     live_mode = any(p is not None for p in (alerts_path, state_file, triage_path))
     binding_label = "loopback-only" if is_loopback else "explicit-host"
 
@@ -624,17 +731,24 @@ def make_shadow_dashboard_server(
                     limit = 200
                 limit = max(1, min(limit, MAX_ALERTS_LIMIT))
                 sliced = alerts[-limit:]
-                sanitized = _enrich_plain_translations(anonymize_alerts_for_triage(sliced))
-                self._send_json(
-                    HTTPStatus.OK,
-                    {
-                        "total": len(alerts),
-                        "returned": len(sanitized),
-                        "demo_mode": demo,
-                        "alerts": sanitized,
-                        "auto_action_disabled": True,
-                    },
+                req_std = show_standards or ((qs.get("show_standards") or ["0"])[0].strip().lower() in {"1", "true", "yes", "on"})
+                sanitized = _enrich_plain_translations(
+                    anonymize_alerts_for_triage(sliced),
+                    raw_alerts=sliced,
+                    standards_registry=standards_registry,
+                    include_standards=req_std,
                 )
+                payload_alerts: dict[str, Any] = {
+                    "total": len(alerts),
+                    "returned": len(sanitized),
+                    "demo_mode": demo,
+                    "show_standards": req_std,
+                    "alerts": sanitized,
+                    "auto_action_disabled": True,
+                }
+                if req_std:
+                    payload_alerts["standards_notice"] = NON_CERTIFICATION_NOTICE
+                self._send_json(HTTPStatus.OK, payload_alerts)
                 return
 
             if path == "/api/receipts":
@@ -667,6 +781,17 @@ def make_shadow_dashboard_server(
                             "correlated_rules": list(a.get("correlated_rules") or []),
                             "requires_hitl": True,
                             "plain_ko": translate_rule(str(a.get("rule_id") or "UNKNOWN"))["ko"],
+                            **(
+                                {"standards": standards_registry[str(a.get("rule_id") or "").upper()]}
+                                if (show_standards or ((qs.get("show_standards") or ["0"])[0].strip().lower() in {"1", "true", "yes", "on"}))
+                                and str(a.get("rule_id") or "").upper() in standards_registry
+                                else {}
+                            ),
+                            **{
+                                k: mask_sensitive_text(str(a[k]))
+                                for k in ("src_asn", "src_asn_org", "src_country")
+                                if a.get(k)
+                            },
                         }
                         for idx, a in enumerate(live_alerts[-MAX_ALERTS_LIMIT:])
                     ]
@@ -687,6 +812,12 @@ def make_shadow_dashboard_server(
                 report_data = load_report(report_path)
                 graph_data = load_dfir_graph(dfir_graph_path, report_data=report_data, scenario=scenario)
                 payload = build_inspector_payload(alert_id, report_data, graph_data)
+                req_std_ins = show_standards or ((qs.get("show_standards") or ["0"])[0].strip().lower() in {"1", "true", "yes", "on"})
+                if payload.get("found") and isinstance(payload.get("alert"), dict):
+                    ins_rid = str(payload["alert"].get("rule_id") or "").upper()
+                    if req_std_ins and ins_rid in standards_registry:
+                        payload["standards"] = standards_registry[ins_rid]
+                        payload["standards_notice"] = NON_CERTIFICATION_NOTICE
                 code = HTTPStatus.OK if payload.get("found") else HTTPStatus.NOT_FOUND
                 self._send_json(code, payload)
                 return
@@ -710,6 +841,7 @@ def serve_shadow_dashboard(
     host: str = "127.0.0.1",
     port: int = DEFAULT_DASHBOARD_PORT,
     allow_non_loopback: bool = False,
+    show_standards: bool = False,
 ) -> None:
     server = make_shadow_dashboard_server(
         report_path,
@@ -720,6 +852,7 @@ def serve_shadow_dashboard(
         host=host,
         port=port,
         allow_non_loopback=allow_non_loopback,
+        show_standards=show_standards,
     )
     print(f"ARTEX-Shield Shadow Mode 대시보드: http://{host}:{port}  (종료: Ctrl+C)")
     try:

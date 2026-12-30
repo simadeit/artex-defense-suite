@@ -1,0 +1,27 @@
+title: ARTEX-AGENT-01 Sensitive Agent Tool Call After External Content Ingestion
+id: AGENT-01
+status: experimental
+description: 외부 출처 콘텐츠(external_content)를 입력받은 직후 승인 없이 상태 변경·삭제·네트워크·자격증명 접근 도구를 호출하는 간접 프롬프트 주입 의심 행위 탐지(임계치는 config/thresholds.example.yaml 참조).
+author: ARTEX-Shield Open Source Defense Project
+date: 2026-12-31
+level: high
+requires_hitl: true
+threshold_key: agent01_followup_window_seconds
+logsource:
+  category: agent_mcp
+  product: generic
+detection:
+  selection:
+    event_type:
+      - "agent_tool_call"
+      - "agent_tool_result"
+  condition: selection
+tags:
+  - attack.execution
+falsepositives:
+  - 외부 문서 요약을 자동 티켓 생성으로 연결하는 승인된 업무 워크플로(approval_state=approved 표기 또는 2주 섀도 모드 후 예외 적용)
+x_artex_standards:
+  owasp_agentic:
+    - ASI01
+  cwe:
+    - CWE-74

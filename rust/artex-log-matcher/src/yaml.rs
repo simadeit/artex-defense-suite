@@ -243,7 +243,7 @@ mod tests {
             }
         }
         ids.sort();
-        assert_eq!(ids.len(), 24, "{:?}", ids);
+        assert_eq!(ids.len(), 28, "{:?}", ids);
         assert!(!ids.contains(&"R16".to_string()));
     }
 }

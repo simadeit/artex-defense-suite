@@ -63,7 +63,7 @@ def _rust_bin() -> Path:
 
 def test_new_rule_files_follow_existing_schema() -> None:
     rules = {r["id"]: r for r in load_sigma_rules(RULES)}
-    assert len(rules) == 24
+    assert len(rules) == 28
     base_keys = set(rules["R20"].keys()) - {"_source_file"}
     for rid, fname in NEW_RULE_FILES.items():
         assert (RULES / fname).exists(), fname
@@ -123,7 +123,7 @@ def test_parity_python_rust_on_r22_r25_fixture(tmp_path: Path) -> None:
         check=True, capture_output=True,
     )
     rs = json.loads(out.read_text(encoding="utf-8"))
-    assert rs["rules_loaded"] == 24
+    assert rs["rules_loaded"] == 28
     assert set(NEW_RULES) <= set(rs["detected_rule_ids"])
     assert py_alerts == rs["alerts"], "R22~R25 경보가 Python과 Rust에서 다릅니다"
     assert [a["requires_hitl"] for a in py_alerts] == [a["requires_hitl"] for a in rs["alerts"]]

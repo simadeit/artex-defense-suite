@@ -1,0 +1,30 @@
+title: ARTEX-AGENT-02 Abnormal Agent Tool-Call Burst or Repeated Invocation
+id: AGENT-02
+status: experimental
+description: 단일 AI 에이전트가 짧은 시간 창 안에 미승인 도구 호출을 비정상적으로 반복·폭주하는 오남용 또는 무한 루프 징후 탐지(임계치는 config/thresholds.example.yaml 참조).
+author: ARTEX-Shield Open Source Defense Project
+date: 2026-12-31
+level: medium
+requires_hitl: true
+threshold_key: agent02_tool_burst_count
+logsource:
+  category: agent_mcp
+  product: generic
+detection:
+  selection:
+    event_type: "agent_tool_call"
+    approval_state:
+      - "none"
+      - "requested"
+      - "denied"
+      - ""
+  condition: selection
+tags:
+  - attack.impact
+falsepositives:
+  - 대량 일괄 조회 배치 작업(approval_state=approved 표기 또는 조직별 임계치 조정 필요)
+x_artex_standards:
+  owasp_agentic:
+    - ASI02
+  cwe:
+    - CWE-400

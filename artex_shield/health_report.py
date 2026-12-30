@@ -180,6 +180,26 @@ RULE_PLAIN_TRANSLATIONS: dict[str, dict[str, str]] = {
         "en": "Deception decoy hit correlation",
         "check": "정상 사용자가 접근할 수 없는 디코이 경로 접근 경위 즉시 확인",
     },
+    "AGENT-01": {
+        "ko": "외부 콘텐츠 입력 직후 AI 에이전트가 미승인 민감 도구(변경·삭제·네트워크·시크릿)를 호출함 [실험]",
+        "en": "Agent invoked unapproved sensitive tool after external content [experimental]",
+        "check": "해당 에이전트 세션의 외부 입력 출처와 실행된 도구 승인 정책을 확인",
+    },
+    "AGENT-02": {
+        "ko": "단일 AI 에이전트가 짧은 시간에 미승인 도구 호출을 비정상적으로 반복·폭주함 [실험]",
+        "en": "Abnormal agent tool-call burst or repeated invocation [experimental]",
+        "check": "에이전트 루프·폭주 원인과 도구 호출 상한(rate limit) 설정을 점검",
+    },
+    "AGENT-03": {
+        "ko": "AI 에이전트가 자격증명·시크릿 접근 직후 외부 네트워크 도구를 연쇄 호출함 [실험]",
+        "en": "Agent secret/credential access followed by outbound network call [experimental]",
+        "check": "접근된 시크릿 회전 여부와 외부 전송 대상 호스트를 사람이 즉시 확인",
+    },
+    "AGENT-04": {
+        "ko": "미승인 MCP 서버 연결 또는 연결된 MCP 서버의 도구 목록·설명 변경 감지 [실험]",
+        "en": "Unapproved MCP server connection or tool definition mutation [experimental]",
+        "check": "MCP 서버 허용 목록과 도구 정의 변경 이력을 검토하고 미승인 연결 차단 여부 결정",
+    },
     "log_gap": {
         "ko": "로그 파이프라인 누락·파싱 실패(사각지대) 발생 — 해당 구간 추정 등급",
         "en": "Log pipeline gap (unparsed or dropped lines)",
@@ -481,6 +501,7 @@ def run_audit_once(
     thresholds_path: Path = DEFAULT_THRESHOLDS,
     engine: str = "auto",
     asn_db_path: Path | None = None,
+    show_standards: bool = False,
 ) -> dict[str, Any]:
     """오프라인 단발 로컬 진단을 수행하고 익명 집계 JSON + A4 1장 HTML 리포트를 생성한다."""
     files = _collect_input_files(input_path)
@@ -525,19 +546,27 @@ def run_audit_once(
         by_rule.values(),
         key=lambda x: (-sev_rank.get(x["severity"], 0), -x["count"], x["rule_id"]),
     )
+    standards_reg: dict[str, dict[str, list[str]]] = {}
+    standards_notice: str | None = None
+    if show_standards:
+        from .standards import NON_CERTIFICATION_NOTICE, load_all_rule_standards
+        standards_reg = load_all_rule_standards(Path(rules_dir))
+        standards_notice = NON_CERTIFICATION_NOTICE
+
     top_signals: list[dict[str, Any]] = []
     for item in sorted_rules[:5]:
         tr = translate_rule(item["rule_id"])
-        top_signals.append(
-            {
-                "rule_id": item["rule_id"],
-                "severity": item["severity"],
-                "count": item["count"],
-                "plain_ko": tr["ko"],
-                "plain_en": tr["en"],
-                "recommended_check": tr["check"],
-            }
-        )
+        sig_entry: dict[str, Any] = {
+            "rule_id": item["rule_id"],
+            "severity": item["severity"],
+            "count": item["count"],
+            "plain_ko": tr["ko"],
+            "plain_en": tr["en"],
+            "recommended_check": tr["check"],
+        }
+        if show_standards and item["rule_id"] in standards_reg:
+            sig_entry["standards"] = standards_reg[item["rule_id"]]
+        top_signals.append(sig_entry)
 
     high_or_critical = sev_counts["critical"] + sev_counts["high"]
     review_or_fp_candidates = sev_counts["medium"] + sev_counts["low"]
@@ -619,6 +648,9 @@ def run_audit_once(
     }
     if asn_summary is not None:
         report["asn_summary"] = asn_summary
+    if show_standards and standards_notice is not None:
+        report["show_standards"] = True
+        report["standards_notice"] = standards_notice
 
     json_text = json.dumps(report, ensure_ascii=False, indent=2) + "\n"
     json_violations = verify_zero_leakage(json_text, observed_hosts)
@@ -664,12 +696,23 @@ def render_health_report_html(report: dict[str, Any]) -> str:
         rows_html = []
         for sig in top_signals:
             sev_cls = e(sig["severity"])
+            std_html = ""
+            if report.get("show_standards") and isinstance(sig.get("standards"), dict):
+                pills: list[str] = []
+                for asi in sig["standards"].get("owasp_agentic", []):
+                    pills.append(f'<span class="std-pill">OWASP {e(str(asi))}</span>')
+                for cwe in sig["standards"].get("cwe", []):
+                    pills.append(f'<span class="std-pill">{e(str(cwe))}</span>')
+                for cre in sig["standards"].get("opencre_ref", []):
+                    pills.append(f'<span class="std-pill">CRE {e(str(cre))}</span>')
+                if pills:
+                    std_html = '<div class="std-tags mono">' + "".join(pills) + "</div>"
             rows_html.append(
                 "<tr>"
                 f'<td class="mono"><strong>{e(sig["rule_id"])}</strong></td>'
                 f'<td><span class="sev {sev_cls}">{e(sig["severity"].upper())}</span></td>'
                 f'<td class="mono num">{sig["count"]}</td>'
-                f'<td><div>{e(sig["plain_ko"])}</div><div class="sub">{e(sig["plain_en"])}</div></td>'
+                f'<td><div>{e(sig["plain_ko"])}</div><div class="sub">{e(sig["plain_en"])}</div>{std_html}</td>'
                 "</tr>"
             )
         signals_block = (
@@ -685,6 +728,40 @@ def render_health_report_html(report: dict[str, Any]) -> str:
             "<strong>탐지된 이상 징후가 없습니다 (0건).</strong> "
             "입력 로그 전체가 오프라인으로 정상 분석되었으며, 아래 기본 운영 점검 3줄만 확인하시면 됩니다."
             "</div>"
+        )
+
+    standards_notice_html = ""
+    if report.get("show_standards") and report.get("standards_notice"):
+        standards_notice_html = (
+            f'<div class="std-notice">{e(str(report["standards_notice"]))}</div>'
+        )
+
+    asn_section_html = ""
+    asn_data = report.get("asn_summary")
+    if isinstance(asn_data, dict) and asn_data.get("top_asns"):
+        asn_rows = []
+        for row in asn_data["top_asns"][:8]:
+            asn_rows.append(
+                "<tr>"
+                f'<td class="mono"><strong>{e(str(row.get("src_asn") or "-"))}</strong></td>'
+                f'<td>{e(str(row.get("src_asn_org") or "-"))}</td>'
+                f'<td class="mono">{e(str(row.get("src_country") or "-"))}</td>'
+                f'<td class="mono num">{int(row.get("count") or 0):,}</td>'
+                "</tr>"
+            )
+        asn_section_html = (
+            "<section>"
+            "<h2>"
+            "<span>출발지 ASN 요약 (선택형 오프라인 조회)</span>"
+            f'<span class="badge ok mono">매칭 {int(asn_data.get("matched_events") or 0):,}건 · 평문 IP 0건</span>'
+            "</h2>"
+            '<table class="tbl"><thead><tr>'
+            "<th>ASN</th><th>조직 (Org)</th><th>국가</th><th class='num'>건수</th>"
+            "</tr></thead><tbody>"
+            + "".join(asn_rows)
+            + "</tbody></table>"
+            '<div class="std-notice">오프라인 로컬 ASN CSV 메모리 조회 참고 정보이며, 평문 IP는 저장·출력되지 않습니다.</div>'
+            "</section>"
         )
 
     checklist_html = "".join(f"<li>{e(item)}</li>" for item in checklist)
@@ -769,6 +846,9 @@ h2 {{
 .sub {{ font-size:11px; color:var(--sub); }}
 .sev {{ font-size:10.5px; font-weight:700; padding:1px 6px; border-radius:3px; }}
 .sev.critical,.sev.high {{ background:var(--warn-bg); color:var(--warn); }}
+.std-tags {{ display:flex; flex-wrap:wrap; gap:4px; margin-top:4px; }}
+.std-pill {{ font-size:10px; padding:1px 5px; border-radius:3px; border:1px solid var(--line); color:var(--sub); background:var(--bg); }}
+.std-notice {{ margin-top:5px; font-size:11px; color:var(--sub); }}
 .sev.medium {{ background:var(--med-bg); color:var(--med); }}
 .sev.low,.sev.informational {{ background:var(--ok-bg); color:var(--ok); }}
 .empty-ok {{
@@ -837,10 +917,12 @@ footer {{
       {signal_badge_html}
     </h2>
     {signals_block}
+    {standards_notice_html}
     <ol class="checklist">
       {checklist_html}
     </ol>
   </section>
+  {asn_section_html}
 
   <section>
     <h2>

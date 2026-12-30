@@ -494,6 +494,7 @@ def cmd_audit_once(args: argparse.Namespace) -> int:
         thresholds_path=Path(args.thresholds) if args.thresholds else DEFAULT_THRESHOLDS,
         engine=args.engine,
         asn_db_path=Path(args.asn_db) if getattr(args, "asn_db", None) else None,
+        show_standards=bool(getattr(args, "show_standards", False)),
     )
     m = report["metrics"]
     sev = m["severity_counts"]
@@ -558,6 +559,11 @@ def build_parser() -> argparse.ArgumentParser:
     b.add_argument("--dfir-graph", default=None, help="DFIR 공격 체인 그래프 JSON 경로")
     b.add_argument("--host", default="127.0.0.1", help="바인딩 호스트(기본 127.0.0.1, 외부 지정 시 경고 출력)")
     b.add_argument("--port", type=int, default=8787, help="바인딩 포트(기본 8787)")
+    b.add_argument(
+        "--show-standards",
+        action="store_true",
+        help="[Opt-in] 대시보드 경보 상세에 참고용 표준 식별자(OWASP Agentic/CWE/OpenCRE) 기본 표시 (기본 OFF, 인증 아님)",
+    )
     b.set_defaults(func=cmd_dashboard)
 
     tr = sub.add_parser(
@@ -596,7 +602,7 @@ def build_parser() -> argparse.ArgumentParser:
         "민감 쿼리 파라미터 값은 [REDACTED]로 마스킹합니다. 집계 기준값 기본값은 예시 출발값([가정])입니다.",
     )
     n.add_argument("--input", nargs="+", required=True, help="원본 로그 파일(복수 가능)")
-    n.add_argument("--format", default="auto", choices=["auto", "cloudtrail", "k8s-audit", "web-access", "railway-http", "railway-logs", "railway_http", "railway_logs", "falco", "auditd", "syslog-auth", "auth-log", "auth_log", "syslog", "openssh"])
+    n.add_argument("--format", default="auto", choices=["auto", "cloudtrail", "k8s-audit", "web-access", "railway-http", "railway-logs", "railway_http", "railway_logs", "falco", "auditd", "syslog-auth", "auth-log", "auth_log", "syslog", "openssh", "agent-mcp", "agent_mcp"])
     n.add_argument("--out", default="-", help="정규화 JSONL 출력 경로(기본: 표준출력)")
     n.add_argument("--approved-actor", action="append", default=[], help="승인된 작업 주체(여러 번 지정 가능)")
     n.add_argument("--approved-src-ip", action="append", default=[], help="승인된 출발지 IP(여러 번 지정 가능)")
@@ -619,7 +625,7 @@ def build_parser() -> argparse.ArgumentParser:
     w.add_argument(
         "--preset",
         default="jsonl",
-        choices=["jsonl", "railway", "falco", "auditd"],
+        choices=["jsonl", "railway", "falco", "auditd", "agent-mcp"],
         help="로그 프리셋 (jsonl|railway|falco|auditd). Falco™ is a CNCF trademark (non-affiliated parser).",
     )
     w.add_argument("--ignore-path", action="append", default=[], help="제외할 경로 프리픽스(복수 지정 가능)")
@@ -670,7 +676,7 @@ def build_parser() -> argparse.ArgumentParser:
     sv.add_argument(
         "--preset",
         default="jsonl",
-        choices=["jsonl", "railway", "falco", "auditd"],
+        choices=["jsonl", "railway", "falco", "auditd", "agent-mcp"],
         help="수신 로그 프리셋 (jsonl|railway|falco|auditd). Falco™ is a CNCF trademark (non-affiliated parser).",
     )
     sv.add_argument("--ignore-path", action="append", default=[], help="제외할 경로 프리픽스(복수 지정 가능)")
@@ -730,7 +736,7 @@ def build_parser() -> argparse.ArgumentParser:
     ao.add_argument(
         "--format",
         default="auto",
-        help="입력 로그 형식 (auto|normalized|cloudtrail|k8s-audit|web-access|railway-http|railway-logs|falco|auditd|syslog-auth)",
+        help="입력 로그 형식 (auto|normalized|cloudtrail|k8s-audit|web-access|railway-http|railway-logs|falco|auditd|syslog-auth|agent-mcp)",
     )
     ao.add_argument("--out-html", default=None, help="A4 1장 단일 HTML 건강검진 리포트 저장 경로")
     ao.add_argument("--out-json", default=None, help="순수 익명 집계 JSON 저장 경로 (원본 로그·평문 IP 0건)")
@@ -743,6 +749,11 @@ def build_parser() -> argparse.ArgumentParser:
         "--asn-db",
         default=None,
         help="[Opt-in] 오프라인 IPLocate 호환 ASN CSV 경로(기본 OFF, 외부 DB 미번들, 메모리 조회 전용 · 평문 IP 0건)",
+    )
+    ao.add_argument(
+        "--show-standards",
+        action="store_true",
+        help="[Opt-in] A4 리포트·JSON에 참고용 표준 식별자(OWASP Agentic/CWE/OpenCRE) 표시 (기본 OFF, 인증 아님)",
     )
     ao.set_defaults(func=cmd_audit_once)
     return p

@@ -743,6 +743,114 @@ def normalize_railway_record(rec: dict[str, Any], host_override: str | None = No
     return None
 
 
+
+_AGENT_MCP_EVENT_KINDS = frozenset({
+    "tool_call",
+    "tool_result",
+    "mcp_connect",
+    "mcp_tool_list_change",
+    "memory_write",
+    "approval_request",
+    "approval_decision",
+    "agent_message",
+})
+_AGENT_MCP_CAPABILITIES = frozenset({
+    "READ_ONLY",
+    "MUTATION",
+    "DESTRUCTIVE",
+    "NETWORK",
+    "CREDENTIAL_ACCESS",
+})
+_AGENT_MCP_APPROVAL_STATES = frozenset({"none", "requested", "approved", "denied"})
+_AGENT_MCP_INPUT_ORIGINS = frozenset({"user", "external_content", "tool_output", "agent"})
+
+
+def normalize_agent_mcp_record(
+    rec: dict[str, Any],
+    *,
+    host_override: str | None = None,
+) -> dict[str, Any] | None:
+    """AI 에이전트·MCP JSONL 단일 레코드를 정규화 스키마로 변환한다(오프라인·합성/운영 로그 공용)."""
+    if not isinstance(rec, dict):
+        return None
+    raw_kind = str(rec.get("event_kind") or "").strip().lower()
+    raw_et = str(rec.get("event_type") or "").strip().lower()
+    if raw_kind in _AGENT_MCP_EVENT_KINDS:
+        event_type = f"agent_{raw_kind}"
+        event_kind = raw_kind
+    elif raw_et.startswith("agent_") and raw_et[6:] in _AGENT_MCP_EVENT_KINDS:
+        event_type = raw_et
+        event_kind = raw_et[6:]
+    else:
+        return None
+
+    agent_id = str(rec.get("agent_id") or rec.get("actor") or "unknown-agent").strip()[:128] or "unknown-agent"
+    session_id = str(rec.get("session_id") or "default-session").strip()[:128] or "default-session"
+    tool_name = str(rec.get("tool_name") or "").strip()[:128]
+    mcp_server = str(rec.get("mcp_server") or "").strip()[:256]
+    cap_raw = str(rec.get("capability") or "READ_ONLY").strip().upper()
+    capability = cap_raw if cap_raw in _AGENT_MCP_CAPABILITIES else "READ_ONLY"
+    app_raw = str(rec.get("approval_state") or "none").strip().lower()
+    approval_state = app_raw if app_raw in _AGENT_MCP_APPROVAL_STATES else "none"
+    orig_raw = str(rec.get("input_origin") or "user").strip().lower()
+    input_origin = orig_raw if orig_raw in _AGENT_MCP_INPUT_ORIGINS else "user"
+    outcome = str(rec.get("outcome") or "success").strip().lower()[:64] or "success"
+    host = host_override or str(rec.get("host") or "agent-runtime").strip()[:256] or "agent-runtime"
+    src_ip = str(rec.get("src_ip") or f"agent:{agent_id}").strip()[:128] or f"agent:{agent_id}"
+    timestamp = str(rec.get("timestamp") or rec.get("time") or "").strip()[:64]
+    target = mcp_server or tool_name or "unknown"
+
+    ev: dict[str, Any] = {
+        "event_type": event_type,
+        "event_kind": event_kind,
+        "timestamp": timestamp,
+        "agent_id": agent_id,
+        "session_id": session_id,
+        "actor": agent_id,
+        "target": target,
+        "tool_name": tool_name,
+        "mcp_server": mcp_server,
+        "capability": capability,
+        "approval_state": approval_state,
+        "input_origin": input_origin,
+        "outcome": outcome,
+        "host": host,
+        "src_ip": src_ip,
+        "approved": "true" if approval_state == "approved" else "false",
+        "source_format": "agent-mcp",
+    }
+    return normalize_event_for_ingest(ev)
+
+
+def normalize_agent_mcp(
+    text: str,
+    *,
+    host_override: str | None = None,
+) -> tuple[list[dict[str, Any]], int, int]:
+    """AI 에이전트·MCP JSONL 텍스트를 배치 정규화한다."""
+    events: list[dict[str, Any]] = []
+    total = 0
+    skipped = 0
+    for raw in text.splitlines():
+        line = raw.strip()
+        if not line:
+            continue
+        total += 1
+        try:
+            obj = json.loads(line)
+        except json.JSONDecodeError:
+            skipped += 1
+            continue
+        recs = obj if isinstance(obj, list) else [obj]
+        for rec in recs:
+            ev = normalize_agent_mcp_record(rec, host_override=host_override) if isinstance(rec, dict) else None
+            if ev is None:
+                skipped += 1
+            else:
+                events.append(ev)
+    return events, total, skipped
+
+
 class StreamNormalizer:
     """실시간 watch/serve용 프리셋별 라인 단위 정규화기 (railway | falco | auditd | jsonl)."""
 
@@ -753,9 +861,10 @@ class StreamNormalizer:
         ignore_paths: list[str] | tuple[str, ...] | None = None,
         host_override: str | None = None,
     ) -> None:
-        self.preset = preset.lower().strip()
-        if self.preset not in ("jsonl", "railway", "falco", "auditd"):
-            raise ValueError(f"지원하지 않는 프리셋: {preset!r} (jsonl|railway|falco|auditd)")
+        raw_preset = preset.lower().strip()
+        self.preset = "agent-mcp" if raw_preset == "agent_mcp" else raw_preset
+        if self.preset not in ("jsonl", "railway", "falco", "auditd", "agent-mcp"):
+            raise ValueError(f"지원하지 않는 프리셋: {preset!r} (jsonl|railway|falco|auditd|agent-mcp)")
         self.host_override = host_override
         merged_ignores: list[str] = []
         if self.preset == "railway":
@@ -840,6 +949,8 @@ class StreamNormalizer:
                     ev = normalize_railway_record(rec, host_override=self.host_override)
                     if ev and ev.get("stream_level") == "error" and ev.get("level") in ("info", "debug"):
                         self.stderr_reclassified += 1
+                elif self.preset == "agent-mcp":
+                    ev = normalize_agent_mcp_record(rec, host_override=self.host_override)
                 else:
                     if "event_type" not in rec:
                         if "output_fields" in rec and ("rule" in rec or "priority" in rec):

@@ -13,3 +13,7 @@ r12_cloud_identity_create_count: 3
 r18_db_bulk_rows_min: 1000
 r21_parallel_subnets_min: 3
 r21_parallel_ports_min: 4
+# AI 에이전트·MCP 실험 룰 출발값 ([가정], 2주 섀도 모드 검증 후 조정)
+agent01_followup_window_seconds: 120
+agent02_tool_burst_count: 8
+agent03_egress_window_seconds: 300

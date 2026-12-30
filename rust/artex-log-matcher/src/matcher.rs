@@ -233,6 +233,9 @@ pub fn default_thresholds() -> BTreeMap<String, i64> {
         ("r18_db_bulk_rows_min", 1000),
         ("r21_parallel_subnets_min", 3),
         ("r21_parallel_ports_min", 4),
+        ("agent01_followup_window_seconds", 120),
+        ("agent02_tool_burst_count", 8),
+        ("agent03_egress_window_seconds", 300),
         ("threshold_window_seconds", 3600),
     ]
     .iter()
@@ -1163,6 +1166,151 @@ impl Detector {
                 requires_hitl: hitl,
                 correlated_rules: vec![],
             };
+
+            if rule_id == "AGENT-01" {
+                let followup_win = self.th("agent01_followup_window_seconds") as i64;
+                let is_sensitive_cap = |cap: &str| {
+                    matches!(cap, "MUTATION" | "DESTRUCTIVE" | "NETWORK" | "CREDENTIAL_ACCESS")
+                };
+                let mut by_sess: OrderedGroups<(String, String)> = OrderedGroups::new();
+                for &i in &matched {
+                    let ev = &events[i];
+                    let s1 = field_str(ev, "session_id", "");
+                    let s2 = if !s1.is_empty() { s1 } else { field_str(ev, "agent_id", "") };
+                    let sess_key = if !s2.is_empty() { s2 } else { field_str(ev, "src_ip", "unknown") };
+                    by_sess.add((sess_key, field_str(ev, "host", "unknown")), i);
+                }
+                for ((sess_key, host), grp) in by_sess.keys.iter().zip(by_sess.groups.iter()) {
+                    let mut direct_hits: Vec<usize> = Vec::new();
+                    let mut ext_epochs: Vec<(Option<i64>, usize)> = Vec::new();
+                    for (pos, &i) in grp.iter().enumerate() {
+                        let ev = &events[i];
+                        let origin = field_str(ev, "input_origin", "").to_lowercase();
+                        if origin == "external_content" {
+                            ext_epochs.push((parse_iso_epoch_seconds(&field_str(ev, "timestamp", "")), pos));
+                        }
+                        let et = field_str(ev, "event_type", "").to_lowercase();
+                        let cap = field_str(ev, "capability", "").to_uppercase();
+                        let app = field_str(ev, "approval_state", "").to_lowercase();
+                        if et == "agent_tool_call" && origin == "external_content" && is_sensitive_cap(&cap) && app != "approved" {
+                            direct_hits.push(i);
+                        }
+                    }
+                    let mut seq_hits: Vec<usize> = Vec::new();
+                    if !ext_epochs.is_empty() {
+                        for (pos, &i) in grp.iter().enumerate() {
+                            let ev = &events[i];
+                            let et = field_str(ev, "event_type", "").to_lowercase();
+                            let cap = field_str(ev, "capability", "").to_uppercase();
+                            let app = field_str(ev, "approval_state", "").to_lowercase();
+                            if et == "agent_tool_call" && is_sensitive_cap(&cap) && app != "approved" {
+                                let ep = parse_iso_epoch_seconds(&field_str(ev, "timestamp", ""));
+                                for &(ext_ep, ext_pos) in &ext_epochs {
+                                    if ext_pos >= pos {
+                                        continue;
+                                    }
+                                    let within = match (ext_ep, ep) {
+                                        (Some(a), Some(b)) => b >= a && (b - a) <= followup_win,
+                                        _ => true,
+                                    };
+                                    if within {
+                                        seq_hits.push(i);
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    let triggered = if !direct_hits.is_empty() { direct_hits } else { seq_hits };
+                    if !triggered.is_empty() {
+                        let last_i = *triggered.last().unwrap();
+                        let last_ev = &events[last_i];
+                        let src = field_str(last_ev, "src_ip", "unknown");
+                        fired.add(&src, rule_id);
+                        host_hits.push((target_host_of(last_ev), rule_id.to_string(), src.clone(), parse_iso_epoch_seconds(&field_str(last_ev, "timestamp", "")), last_i));
+                        let t1 = field_str(last_ev, "tool_name", "");
+                        let tool = if !t1.is_empty() { t1 } else { field_str(last_ev, "target", "unknown") };
+                        let cap = field_str(last_ev, "capability", "").to_uppercase();
+                        let mut a = base(
+                            last_ev,
+                            rule.level.clone(),
+                            triggered.len() as i128,
+                            format!("외부 콘텐츠 입력 후 미승인 민감 도구 호출: {} ({}, session={})", tool, cap, sess_key),
+                            "에이전트 세션 입력 출처와 도구 실행 이력을 검토하고 승인 정책을 점검하십시오(HITL 필수)",
+                            true,
+                        );
+                        a.host = host.clone();
+                        a.timestamp = field_str(last_ev, "timestamp", "");
+                        alerts.push(a);
+                    }
+                }
+                continue;
+            }
+
+            if rule_id == "AGENT-03" {
+                let egress_win = self.th("agent03_egress_window_seconds") as i64;
+                let mut by_sess3: OrderedGroups<(String, String)> = OrderedGroups::new();
+                for &i in &matched {
+                    let ev = &events[i];
+                    let s1 = field_str(ev, "session_id", "");
+                    let s2 = if !s1.is_empty() { s1 } else { field_str(ev, "agent_id", "") };
+                    let sess_key = if !s2.is_empty() { s2 } else { field_str(ev, "src_ip", "unknown") };
+                    by_sess3.add((sess_key, field_str(ev, "host", "unknown")), i);
+                }
+                for ((sess_key, host), grp) in by_sess3.keys.iter().zip(by_sess3.groups.iter()) {
+                    let mut cred_events: Vec<(usize, Option<i64>, usize)> = Vec::new();
+                    let mut net_events: Vec<(usize, Option<i64>, usize)> = Vec::new();
+                    for (pos, &i) in grp.iter().enumerate() {
+                        let ev = &events[i];
+                        let cap = field_str(ev, "capability", "").to_uppercase();
+                        let ep = parse_iso_epoch_seconds(&field_str(ev, "timestamp", ""));
+                        if cap == "CREDENTIAL_ACCESS" {
+                            cred_events.push((pos, ep, i));
+                        } else if cap == "NETWORK" {
+                            net_events.push((pos, ep, i));
+                        }
+                    }
+                    let mut chain_pair: Option<(usize, usize)> = None;
+                    'outer: for &(c_pos, c_ep, c_i) in &cred_events {
+                        for &(n_pos, n_ep, n_i) in &net_events {
+                            if n_pos <= c_pos {
+                                continue;
+                            }
+                            let within = match (c_ep, n_ep) {
+                                (Some(a), Some(b)) => b >= a && (b - a) <= egress_win,
+                                _ => true,
+                            };
+                            if within {
+                                chain_pair = Some((c_i, n_i));
+                                break 'outer;
+                            }
+                        }
+                    }
+                    if let Some((c_i, n_i)) = chain_pair {
+                        let c_ev = &events[c_i];
+                        let n_ev = &events[n_i];
+                        let src = field_str(n_ev, "src_ip", "unknown");
+                        fired.add(&src, rule_id);
+                        host_hits.push((target_host_of(n_ev), rule_id.to_string(), src.clone(), parse_iso_epoch_seconds(&field_str(n_ev, "timestamp", "")), n_i));
+                        let ct1 = field_str(c_ev, "tool_name", "");
+                        let c_tool = if !ct1.is_empty() { ct1 } else { field_str(c_ev, "target", "secret") };
+                        let nt1 = field_str(n_ev, "tool_name", "");
+                        let n_tool = if !nt1.is_empty() { nt1 } else { field_str(n_ev, "target", "network") };
+                        let mut a = base(
+                            n_ev,
+                            rule.level.clone(),
+                            (cred_events.len() + net_events.len()) as i128,
+                            format!("자격증명 접근({}) 직후 외부 네트워크 호출({}) 연쇄 탐지(session={})", c_tool, n_tool, sess_key),
+                            "유출 가능 시크릿의 즉시 회전 여부와 외부 전송 대상을 사람이 검토하십시오(HITL 필수)",
+                            true,
+                        );
+                        a.host = host.clone();
+                        a.timestamp = field_str(n_ev, "timestamp", "");
+                        alerts.push(a);
+                    }
+                }
+                continue;
+            }
 
             if rule_id == "R11" {
                 let min_bytes = self.th("r11_outbound_bytes_min");

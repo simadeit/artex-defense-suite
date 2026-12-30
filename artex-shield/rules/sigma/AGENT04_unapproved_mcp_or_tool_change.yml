@@ -1,0 +1,32 @@
+title: ARTEX-AGENT-04 Unapproved MCP Server Connection or Tool Definition Change
+id: AGENT-04
+status: experimental
+description: 승인되지 않은 MCP 서버에 새로 연결하거나, 연결된 MCP 서버의 도구 목록·설명이 승인 없이 변경되는 공급망 변조 의심 행위 탐지.
+author: ARTEX-Shield Open Source Defense Project
+date: 2026-12-31
+level: high
+requires_hitl: true
+logsource:
+  category: agent_mcp
+  product: generic
+detection:
+  selection:
+    event_type:
+      - "agent_mcp_connect"
+      - "agent_mcp_tool_list_change"
+    approval_state:
+      - "none"
+      - "requested"
+      - "denied"
+      - ""
+  condition: selection
+tags:
+  - attack.persistence
+  - attack.defense_evasion
+falsepositives:
+  - 사전 공지된 MCP 서버 정기 업데이트(approval_state=approved 표기 필요)
+x_artex_standards:
+  owasp_agentic:
+    - ASI04
+  cwe:
+    - CWE-494

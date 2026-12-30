@@ -29,10 +29,11 @@ from pathlib import Path
 from typing import Any, Iterable
 from urllib.parse import unquote_plus
 
-FORMATS = ("cloudtrail", "k8s-audit", "web-access", "railway-http", "railway-logs", "falco", "auditd", "syslog-auth")
+FORMATS = ("cloudtrail", "k8s-audit", "web-access", "railway-http", "railway-logs", "falco", "auditd", "syslog-auth", "agent-mcp")
 FORMAT_ALIASES = {
     "railway_http": "railway-http",
     "railway_logs": "railway-logs",
+    "agent_mcp": "agent-mcp",
     "auth-log": "syslog-auth",
     "auth_log": "syslog-auth",
     "syslog": "syslog-auth",
@@ -241,6 +242,13 @@ def detect_format(path: str | Path) -> str:
                     return "railway-logs"
                 if "output_fields" in keys and ("rule" in keys or "priority" in keys):
                     return "falco"
+                if "event_kind" in keys and str(first.get("event_kind") or "").lower() in {
+                    "tool_call", "tool_result", "mcp_connect", "mcp_tool_list_change",
+                    "memory_write", "approval_request", "approval_decision", "agent_message",
+                }:
+                    return "agent-mcp"
+                if "agent_id" in keys and ({"tool_name", "mcp_server", "capability"} & keys):
+                    return "agent-mcp"
         except (json.JSONDecodeError, IndexError):
             pass
         return "cloudtrail"
@@ -1285,6 +1293,10 @@ def normalize_file(
         from .parsers import normalize_auditd
         evs, total, skipped = normalize_auditd(text, host_override=(opts.host or None) if opts else None)
         return NormalizeResult(evs, "auditd", total, skipped)
+    if fmt == "agent-mcp":
+        from .parsers import normalize_agent_mcp
+        evs, total, skipped = normalize_agent_mcp(text, host_override=(opts.host or None) if opts else None)
+        return NormalizeResult(evs, "agent-mcp", total, skipped)
     return normalize_web_access(text, opts)
 
 
