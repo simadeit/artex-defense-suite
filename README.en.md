@@ -1,3 +1,6 @@
+처음 오셨다면 먼저 [프로젝트 현황](docs/PROJECT_STATUS.md)을 읽어 주세요. 현재 상태, 약점, 계획, 운영 방식을 한곳에 정리했습니다.  
+New here? Start with [Project Status](docs/PROJECT_STATUS.md) for the project's current state, weaknesses, plans, and how it is run.
+
 <div align="center">
 
 <img src="docs/assets/hero-banner.svg" alt="ARTEX Defense Suite — LeakLedger · ARTEX Shield" width="100%"/>
