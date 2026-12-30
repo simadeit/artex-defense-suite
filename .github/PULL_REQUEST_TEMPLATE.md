@@ -37,3 +37,4 @@ AI 에이전트가 작성했거나 AI 에이전트를 활용해 작성한 PR은 
 - [ ] 외부 런타임 의존성(새 Rust 크레이트 포함)과 새로운 외부 네트워크 호출을 추가하지 않았습니다. / No new runtime dependencies or outbound network calls.
 - [ ] Python↔Rust 출력 동등성을 유지했거나, 해당 사항이 없습니다. / Python–Rust output parity preserved or not applicable.
 - [ ] 법적 판단 문구는 기존 검토 표기를 유지했습니다. / Existing legal review markers are preserved.
+- [ ] OWASP 표준이나 그 밖의 CC BY-SA 문서의 원문을 복사하지 않았고 CSA MAESTRO를 재현·번역하지 않았습니다. 표준 매핑은 참고용으로만 표시했으며, 기본으로 켜진 외부 API 호출(opencre.org 등)을 추가하지 않았습니다.
