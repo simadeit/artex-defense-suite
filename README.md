@@ -22,7 +22,7 @@ New here? Start with [Project Status](docs/PROJECT_STATUS.md) for the project's 
 > [!NOTE]
 > **원칙:** "AI는 AI로 맞선다" — 엔진과 일반 행위 룰은 오픈소스로 공개하고, 조직별 세부 임계치·실제 미끼 경로·내부 예외 목록은 비공개로 분리합니다.
 >
-> **상태:** `v0.5.0` — 60초 `--network=none` 단발 진단 + 14일 로컬 Shadow Mode 대시보드 (Apache-2.0)
+> **상태:** `v0.6.0` — 60초 `--network=none` 단발 진단 + 14일 로컬 Shadow Mode 대시보드 (Apache-2.0)
 
 ---
 
@@ -191,7 +191,7 @@ artex-defense-suite/
 ├── README.md · README.en.md        # 한국어 · 영문 안내
 ├── LICENSE · NOTICE                # Apache-2.0 및 출처·운영 경계 고지
 ├── SECURITY.md                     # 허용 사용 범위, 취약점 제보, 민감정보·로그 보관 원칙
-├── pyproject.toml                  # Python 패키지 정의 (v0.5.0, 런타임 의존성 0건)
+├── pyproject.toml                  # Python 패키지 정의 (v0.6.0, 런타임 의존성 0건)
 │
 ├── leakledger/                     # 📒 유출장부 — Python 레퍼런스 구현
 │   ├── cli.py                      #   add · list · check · export · guide · smallbiz · serve
@@ -448,8 +448,10 @@ python3 -m artex_shield triage --alerts alerts.jsonl --provider ollama \
 ```
 
 - 서버가 `json_object` 응답 형식을 HTTP 400으로 거부하면 `json_schema`로, 이마저 HTTP 400이면 형식 지정 없이 다시 요청합니다(최대 3회). 모두 실패하면 오프라인 결정론적 요약을 사용합니다.
-- 속도를 위해 모델의 추론(thinking/reasoning) 모드를 끄는 것을 권장합니다. `--no-think`(기본 OFF)는 시스템 프롬프트에 `/no_think` 힌트를 추가합니다. 지원 여부는 모델마다 다르므로, 효과가 없으면 서버나 모델 설정에서 직접 끄십시오.
-- 지연시간은 모델과 하드웨어에 따라 다릅니다. 24GB M 시리즈 Mac에서 LM Studio로 Qwen 35B-A3B IQ3_XXS 모델을 추론 모드 ON으로 실행한 결과, 합성 경보당 p50이 약 48초였습니다(25건 중 22건의 부분 실행) **[측정값, 1회]**. CLI 기본 타임아웃은 15초이므로 느린 모델에서는 `--timeout`을 늘리십시오.
+- 속도를 위해 모델의 추론(thinking/reasoning) 모드를 끄는 것을 권장합니다. `--no-think`(기본 OFF)는 요청의 시스템 프롬프트에 `/no_think` 힌트를 추가하며, **이 힌트를 따르는 모델에서만 동작하는 최선의 노력(best-effort) 옵션**입니다. 테스트에서 LM Studio의 Qwen 모델은 `--no-think`로 추론 모드가 꺼지지 않았습니다. 추론 모드는 서버 또는 모델 설정에서 직접 꺼야 하며, LM Studio에서는 모델 설정의 thinking 토글을 끄십시오.
+- 지연시간은 모델과 하드웨어에 따라 다릅니다. CLI 기본 타임아웃은 15초이므로 느린 모델에서는 `--timeout`을 늘리십시오.
+  - **[측정값, 1회, 합성 경보 25건]** 24GB M 시리즈 Mac, LM Studio의 Qwen 35B-A3B IQ3_XXS, 추론 모드 OFF: p50 약 5.9초, p95 약 6.8초. 안전 불변식 25/25 유지. JSON 파싱 실패 0건.
+  - **[측정값, 1회]** 같은 환경에서 추론 모드 ON: 합성 경보당 p50 약 48초(25건 중 22건의 부분 실행).
 
 <details>
 <summary><b>설치형 CLI · Docker 배포 · 자체 보안 점검</b></summary>

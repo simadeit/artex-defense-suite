@@ -37,11 +37,11 @@ def _http_get(url: str):
 
 def test_version_sync_pass_and_mismatch_detection(tmp_path: Path):
     script = ROOT / 'tools' / 'check_version_sync.py'
-    ok = subprocess.run([sys.executable, str(script), '--tag', 'v0.5.0'], capture_output=True, text=True, check=False)
+    ok = subprocess.run([sys.executable, str(script), '--tag', 'v0.6.0'], capture_output=True, text=True, check=False)
     assert ok.returncode == 0, ok.stderr
-    assert '0.5.0' in ok.stdout
+    assert '0.6.0' in ok.stdout
 
-    bad_tag = subprocess.run([sys.executable, str(script), '--tag', 'v0.4.0'], capture_output=True, text=True, check=False)
+    bad_tag = subprocess.run([sys.executable, str(script), '--tag', 'v0.5.0'], capture_output=True, text=True, check=False)
     assert bad_tag.returncode == 1
     assert '일치하지 않습니다' in bad_tag.stderr
 

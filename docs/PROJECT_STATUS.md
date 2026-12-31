@@ -6,7 +6,7 @@
 **한 줄 목표:** 공격이 AI로 자동화된 만큼 방어도 누구나 AI로 자동화할 수 있게.
 
 ## 현실적인 현재 위치
-보안 전문가가 아닌 개인 개발자가 운영하는 초기 프로젝트입니다. 현재 검증은 메인테이너의 익명화 로그를 하루 2,000건씩 다시 실행한 자체 섀도 테스트와 [공개 로그 벤치마크](BENCHMARKS.md)뿐입니다. 1일 차는 MEDIUM 경보 5건, 2일 차는 0건이었고, 이틀 모두 HIGH/CRITICAL 경보와 평문 IP는 0건이었습니다. 공개 공격 데이터 30개 시나리오 중 26개를 탐지했습니다. **외부 사용자로 검증한 적은 아직 없습니다.**
+보안 전문가가 아닌 개인 개발자가 운영하는 초기 프로젝트입니다. 현재 검증은 메인테이너의 익명화 로그를 하루 2,000건씩 다시 실행한 자체 섀도 테스트, [공개 로그 벤치마크](BENCHMARKS.md), 합성 경보로 한 로컬 AI 경보 분류 검증뿐입니다. 1일 차는 MEDIUM 경보 5건, 2일 차는 0건이었고, 이틀 모두 HIGH/CRITICAL 경보와 평문 IP는 0건이었습니다. 공개 공격 데이터 30개 시나리오 중 26개를 탐지했습니다. AI 경보 분류는 합성 경보 25건으로 로컬 LLM에서 1회 검증했습니다 [측정값, 1회, 합성 경보 25건]. **외부 사용자로 검증한 적은 아직 없습니다.**
 
 ## 약점
 - 탐지는 규칙 기반이라 오탐과 미탐이 있습니다. AI는 사용자가 직접 켜는 경보 분류에만 쓰여, 목표에 비해 실제 AI 비중이 작습니다.
@@ -16,13 +16,16 @@
 
 ## 지금까지 구현된 것
 - **[v0.5.0 릴리스](https://github.com/simadeit/artex-defense-suite/releases/tag/v0.5.0):** 인터넷을 끊은 60초 단발 진단(첫 Docker 빌드는 1~2분 별도), A4 건강검진 리포트, 14일 Docker Compose 모니터링 대시보드, 선택형 AI 경보 분류와 그 입력 기록, 탐지 규칙의 쉬운 설명. Linux·macOS·Windows 및 Docker CI를 실행합니다.
-- **`main`에만 있는 v0.6.0 작업:**
+- **[v0.6.0 릴리스](https://github.com/simadeit/artex-defense-suite/releases/tag/v0.6.0)** (2026-12-31 공개):
   - OWASP Agentic Top 10·CWE·OpenCRE 표준 식별자 연결(참고용이며 인증 아님), AI 경보 분류에 들어가는 로그 텍스트 정제, 선택형 오프라인 `--asn-db` 조회
   - 합성 샘플 기반 AI 에이전트·MCP 로그 정규화 프리셋(`agent-mcp`)과 실험 탐지 규칙 4종(`AGENT-01`~`AGENT-04`, Python·Rust 동등성 검증 완료)
   - A4 건강검진 리포트와 대시보드 경보 상세의 선택형 표준 식별자(`--show-standards`, 기본 OFF) 및 오프라인 ASN 요약 표시(비인증 고지 포함)
+  - AI 경보 분류의 로컬 LLM 호환성 개선: 응답 형식 자동 전환(`json_object` → `json_schema` → 형식 없음), 응답의 추론 텍스트 제거, 선택형 `--no-think`
 
 ## 단기 완료 예정 (일정 미정)
-- **[예정]** 메인테이너 승인 후 v0.6.0 버전 승격 및 릴리스
+- **[예정]** 섀도 실행 결과로 `AGENT-*` 탐지 규칙의 임계값 보정
+- **[예정]** AI 경보 분류 입력 정제에서 한국어 프롬프트 인젝션 문구 무력화
+- **[예정]** 확인된 로컬 LLM 서버에는 처음부터 `json_schema` 형식으로 요청
 
 ## 검증 지표
 - 60초 진단을 실행하고 집계 피드백을 남긴 외부 사용자 수
@@ -47,4 +50,4 @@ CC BY-SA·GPL·AGPL 자료와 규칙은 포함하거나 이식하지 않으며, 
 **처음이라면:** [60초 진단을 샘플 로그로 돌려](../README.md#60초---networknone-단발-로컬-진단-복사-붙여넣기) 보고, 집계 결과만 Discussions([Q&A](https://github.com/simadeit/artex-defense-suite/discussions/categories/q-a) 또는 [Ideas](https://github.com/simadeit/artex-defense-suite/discussions/categories/ideas))에 남겨 주세요.
 
 ## English summary
-An early-stage project run by an individual developer who is not a security expert. It has been tested only on the maintainer's own anonymized logs and public-log benchmarks, with no external user validation yet. Detection is rule-based; AI is optional triage. v0.5.0 is released, and v0.6.0 work is in progress. The maintainer approves all merges and releases. Fixed safety principles are separate from strategy choices, which are open to proposals in Discussions → Ideas with a `[방향 제안]` title prefix. To start, run the 60-second audit on the sample log and share only aggregate results in Discussions.
+An early-stage project run by an individual developer who is not a security expert. It has been tested only on the maintainer's own anonymized logs, public-log benchmarks, and a single local-LLM run on 25 synthetic alerts, with no external user validation yet. Detection is rule-based; AI is optional triage. v0.6.0 is released. The maintainer approves all merges and releases. Fixed safety principles are separate from strategy choices, which are open to proposals in Discussions → Ideas with a `[방향 제안]` title prefix. To start, run the 60-second audit on the sample log and share only aggregate results in Discussions.

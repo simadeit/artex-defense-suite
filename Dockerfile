@@ -1,4 +1,4 @@
-# ARTEX Defense Suite v0.5.0 — One-Click Shadow Mode Multi-Stage Image
+# ARTEX Defense Suite v0.6.0 — One-Click Shadow Mode Multi-Stage Image
 # - Rust artex-log-matcher: external crates 0 (offline release build)
 # - Python artex-shield: stdlib only (external pip packages 0)
 # - Non-root user (10001:10001), loopback-published via docker-compose.yml (127.0.0.1:8787)

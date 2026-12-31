@@ -1,4 +1,4 @@
-# ARTEX-Shield v0.5.0 원클릭 Shadow Mode · 60초 단발 진단 Quickstart
+# ARTEX-Shield v0.6.0 원클릭 Shadow Mode · 60초 단발 진단 Quickstart
 
 > **`127.0.0.1 ONLY · READ-ONLY · ZERO OUTBOUND · NO AUTO-BLOCK (HITL)`**
 

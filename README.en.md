@@ -18,7 +18,7 @@ English · [한국어](README.md)
 > [!NOTE]
 > **Principle:** "Fight AI with AI" — Open-source the defense engine and general behavioral rules while keeping organization-specific thresholds, decoy paths, and internal allowlists strictly private.
 >
-> **Status:** Public Release `v0.5.0` (Apache License 2.0 — `simadeit/artex-defense-suite`; 100% local & offline-first execution, zero outbound telemetry).
+> **Status:** Public Release `v0.6.0` (Apache License 2.0 — `simadeit/artex-defense-suite`; 100% local & offline-first execution, zero outbound telemetry).
 
 ---
 
@@ -405,8 +405,10 @@ python3 -m artex_shield triage --alerts alerts.jsonl --provider ollama \
 ```
 
 - If the server rejects `json_object` with HTTP 400, the client retries with `json_schema`, and if that also returns HTTP 400, retries without a response format (at most 3 attempts). If all attempts fail, it uses the offline deterministic summary.
-- Disabling the model's thinking/reasoning mode is recommended for speed. `--no-think` (off by default) adds a `/no_think` hint to the system prompt. Support varies by model; if it has no effect, disable thinking in the server or model settings.
-- Latency depends on the model and hardware. With LM Studio on a 24GB M-series Mac running a Qwen 35B-A3B IQ3_XXS model and thinking ON, p50 latency was about 48 seconds per synthetic alert (partial run of 22 of 25 alerts) **[측정값, 1회]**. The CLI default timeout is 15 seconds; increase `--timeout` for slower models.
+- Disabling the model's thinking/reasoning mode is recommended for speed. `--no-think` (off by default) adds a `/no_think` hint to the system prompt of each request. **This is a best-effort option that works only with models that honor the hint.** In testing, `--no-think` did not disable reasoning for the Qwen model on LM Studio. Turn thinking off in the server or model settings; in LM Studio, use the thinking toggle in the model settings.
+- Latency depends on the model and hardware. The CLI default timeout is 15 seconds; increase `--timeout` for slower models.
+  - **[측정값, 1회, 합성 경보 25건]** 24GB M-series Mac, Qwen 35B-A3B IQ3_XXS on LM Studio, thinking OFF: p50 about 5.9s, p95 about 6.8s. Safety invariants held in 25/25 cases. 0 JSON parsing failures (single run on 25 synthetic alerts).
+  - **[측정값, 1회]** Same environment with thinking ON: p50 latency about 48 seconds per synthetic alert (partial run of 22 of 25 alerts).
 
 <details>
 <summary><b>Installable CLI · Docker · static security check</b></summary>
